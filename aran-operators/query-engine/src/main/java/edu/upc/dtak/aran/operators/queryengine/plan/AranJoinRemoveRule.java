@@ -18,6 +18,7 @@ import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.rex.RexShuttle;
 import org.apache.calcite.sql.SqlKind;
+import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.tools.RelBuilder;
 import org.apache.calcite.util.ImmutableBitSet;
 import org.apache.calcite.util.ImmutableIntList;
@@ -43,7 +44,7 @@ import java.util.Set;
  * key (so no rows are duplicated) — exactly the two facts Phase 4B tracks, and exactly what stock
  * Calcite does not consult. Hence this rule.
  *
- * <h2>The gates (all four required; every other case leaves the plan byte-identical)</h2>
+ * <h2>The gates (all seven required; every other case leaves the plan byte-identical)</h2>
  *
  * <ol>
  *   <li><b>Unprojected side.</b> The removed side {@code B} contributes no column read above the
@@ -59,7 +60,36 @@ import java.util.Set;
  *       so removing it changes row multiplicities.</li>
  *   <li><b>Inner equi-join only.</b> A non-INNER join, or one with a residual (non-equi) predicate,
  *       is left alone: the residual would vanish with the join node.</li>
+ *   <li><b>{@code B} hands over every row.</b> The foreign key speaks of the referenced
+ *       <em>table</em>; the join is against {@code B}'s {@code u_} view, which applies the
+ *       class's enforced denial constraints and whatever the user-editable wrapper SQL does. A
+ *       {@code B} row the view drops takes its referencing {@code A} rows out of the join, and
+ *       the rewrite would return them. So a class with an enforced constraint, or a wrapper that
+ *       is not a plain projection, keeps its join ({@link WrapperTable#mayDropRows}).</li>
+ *   <li><b>Both key columns are the snapshot's own.</b> The declared key and the profiled unique
+ *       key are facts about snapshot columns. A wrapper on either side that computes its key
+ *       ({@code UPPER("id")}, a constant) or publishes another column under the key's name joins
+ *       on values neither fact describes ({@link WrapperTable#passesThrough}). {@code A}'s
+ *       wrapper may still filter: rows it drops are gone from both plans. Only a wrapper that
+ *       is one SELECT straight off its snapshot can be read this way; any other keeps its
+ *       join.</li>
+ *   <li><b>Integer keys.</b> Both key columns are BIGINT, and {@code B}'s is stored as an
+ *       integer in the copy its key evidence measured ({@link WrapperTable#isIntegerKey}).
+ *       Nothing else keeps the source's notion of equal through the copy and the {@code u_}
+ *       view's cast. A text column does not: the lake copies a PostgreSQL {@code numeric} or
+ *       {@code char(n)} as text, where {@code 1.50} and {@code 1.5}, or a padded and an
+ *       unpadded string, are two keys the source calls one. A decimal does not: the view casts
+ *       to {@code DECIMAL(38,9)}, which rounds two keys that differ past the ninth digit into
+ *       one. Two different types do not: {@code 2.5} stays {@code 2.5} as a decimal and
+ *       becomes {@code 3} as an integer. An integer type over a text copy does not: {@code 1}
+ *       and {@code 01} are two keys to the profile and one to the join.</li>
  * </ol>
+ *
+ * <h2>Off unless a deployment opts in</h2>
+ *
+ * <p>The gates cannot see one thing: whether the declared key holds on the lake copies a query
+ * reads, which were taken by separate imports. {@link AranRules#JOIN_ELIMINATION} says why that
+ * keeps the rule out of the default rule set.
  *
  * <h2>Null-rejection is part of correctness</h2>
  *
@@ -75,7 +105,7 @@ import java.util.Set;
  * <p>{@code Project(Join(TableScan, TableScan))}. Both sides are bare scans because that is where
  * the evidence lives: the referential edge is read off {@code A}'s {@link org.apache.calcite.plan
  * .RelOptTable} (the tier survives that path — pinned by
- * {@code AranStatisticTest.tierSurvivesTheRelOptTableScanPath}), and the key off {@code B}'s. This
+ * {@code WrapperStatisticTest.tierSurvivesTheRelOptTableScanPath}), and the key off {@code B}'s. This
  * is the single-source referential-join shape OQL produces; {@code JOIN_COMMUTE} is registered
  * (see {@link AranRules}) and OQL can name either class first, so the referenced side may be either
  * physical input — both orientations are tried.
@@ -182,6 +212,35 @@ final class AranJoinRemoveRule extends RelRule<RelRule.Config> implements Transf
             return false;
         }
 
+        // A table that is not a union member cannot answer gates 5 to 7, so it keeps its join.
+        WrapperTable a = aScan.getTable().unwrap(WrapperTable.class);
+        WrapperTable b = bScan.getTable().unwrap(WrapperTable.class);
+        if (a == null || b == null) {
+            return false;
+        }
+
+        // Gate 7 — every key column is typed as an integer, and B's is stored as one (see the
+        // class javadoc for what text and decimal keys do to equality between the source, its
+        // copy and the view's cast).
+        for (int i = 0; i < aKeys.size(); i++) {
+            if (!isInteger(aScan, aKeys.get(i)) || !isInteger(bScan, bKeys.get(i))
+                    || !b.isIntegerKey(bKeys.get(i))) {
+                return false;
+            }
+        }
+
+        // Gates 5 and 6 — B hands over every row of its snapshot, and every key column on both
+        // sides is the snapshot's own (see the class javadoc). Asked last: they plan the wrapper
+        // SQL.
+        if (b.mayDropRows()) {
+            return false;
+        }
+        for (int i = 0; i < aKeys.size(); i++) {
+            if (!a.passesThrough(aKeys.get(i)) || !b.passesThrough(bKeys.get(i))) {
+                return false;
+            }
+        }
+
         // All gates pass. Rewrite to σ(aKeys IS NOT NULL)(A), then re-home the Project onto A.
         final RelBuilder relBuilder = call.builder();
         relBuilder.push(aScan);
@@ -232,6 +291,11 @@ final class AranJoinRemoveRule extends RelRule<RelRule.Config> implements Transf
             }
         }
         return false;
+    }
+
+    private static boolean isInteger(TableScan scan, int ordinal) {
+        return scan.getRowType().getFieldList().get(ordinal).getType().getSqlTypeName()
+                == SqlTypeName.BIGINT;
     }
 
     private static String lastName(List<String> qualifiedName) {

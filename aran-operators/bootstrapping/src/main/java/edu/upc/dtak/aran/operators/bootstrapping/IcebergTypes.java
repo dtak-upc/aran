@@ -30,8 +30,8 @@ final class IcebergTypes {
             case "int", "long" -> XSD.integer;
             case "float", "double" -> XSD.xdouble;
             case "date" -> XSD.date;
-            // Both with and without zone: xsd:dateTime is the widest the engine types to
-            // (query-processing.md §6), and TIMESTAMP is what DuckDB reads either as.
+            // Both with and without zone: xsd:dateTime is the widest the engine types to, and
+            // TIMESTAMP is what DuckDB reads either as.
             case "timestamp", "timestamptz", "timestamp_ns", "timestamptz_ns" -> XSD.dateTime;
             default -> t.startsWith("decimal") ? XSD.decimal : XSD.xstring;
             // string, uuid, time, binary, fixed(n), struct, list, map → xsd:string.

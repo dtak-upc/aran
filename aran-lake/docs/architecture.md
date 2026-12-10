@@ -42,8 +42,8 @@ The lake is a **thin data plane**:
 
 * It stores bytes in object storage (any format).
 * It runs SQL queries against those bytes via DuckDB (format-aware).
-* It runs typed async jobs (materialize today; imports + future
-  operators-as-jobs later).
+* It runs typed async jobs: today, remote-source imports
+  (`import.from_postgres`).
 * It mints presigned URLs for direct byte access when callers need them.
 
 Everything else lives in Aran:
@@ -71,10 +71,15 @@ FastAPI routers, one per resource. Every endpoint depends on:
 * `require_bearer` — returns a `CallerIdentity` containing the
   caller-id (the entry in `ARAN_LAKE_SHARED_SECRETS` whose secret matched).
 * `require_tenant` — extracts and validates the X-Tenant-Id UUID.
-* `require_actor` — optional X-Actor-Id for audit.
+* `require_actor` — optional X-Actor-Id for audit, on the routes that record
+  it only (snapshot init and complete, imports); the others ignore the header.
 
 The `CallerIdentity` propagates into the catalog: snapshots and jobs
-record `created_by_caller`. Logs include both caller-id and tenant.
+record `created_by_caller`, and `created_by` when an X-Actor-Id was sent
+(attribution from an authenticated caller, never checked). Logs include both
+caller-id and tenant, and `correlation_id` when the request carried an
+`X-Correlation-ID` — `CorrelationIdMiddleware` binds it into structlog's
+context for the request.
 
 ### Auth & tenancy
 
@@ -98,8 +103,9 @@ Postgres-backed via SQLAlchemy 2.x async. Four tables (v0.2):
 * `dataset` — `id`, `tenant_id`, `created_at`. **Nothing else.** Aran
   owns the name/description/schema.
 * `snapshot` — content-hashed parquet/CSV/JSON/xlsx artifacts; carries
-  `content_type` + `format_options` + `derived_from_snapshot_id` for
-  materialize lineage.
+  `content_type` + `format_options` + lineage via `derived_via_job_id`
+  (set by imports). `derived_from_snapshot_id` is unused since the
+  materializer was deleted on 2026-08-27.
 * `snapshot_upload` — in-flight upload state between presigned-PUT and
   /complete.
 * `job` — async work units. Type-tagged; payload + result are JSONB.
@@ -131,9 +137,18 @@ executes caller SQL — the materialize handler, which bypassed the screen
 by constructing its own COPY around a wrapped SELECT, was deleted on
 2026-08-27 and its statement-boundary check moved into the screen.
 
-Results return as Arrow IPC stream by default (zero-copy in pyarrow /
-Polars / Arrow-Java), or as JSON when `Accept: application/json` is set
-(small results only, type fidelity lost).
+Caller SQL is not only Aran's own: freyja profiles a wrapper's output by
+posting the wrapper SQL a user wrote, composed around the `snapshot` view. So
+the screen is depth, not the boundary. The boundary is the engine: the S3
+secret is scoped to the bound object's URL (a prefix match), and once the
+view is bound the connection may read that exact object only (`allowed_paths`,
+`enable_external_access=false`) and its configuration is locked
+(`lock_configuration=true`). DuckDB still lets a connection read its own
+temporary directory, so each query gets a private `temp_directory`: the
+default `.tmp` under the working directory holds every query's spill files.
+
+Results return as an Arrow IPC stream (zero-copy in pyarrow / Polars /
+Arrow-Java), the endpoint's only response format.
 
 ### Job runner (`src/aran_lake/jobs/`)
 
@@ -167,9 +182,13 @@ The runner is unchanged from v0.1; new operators land as new
 ## Lifecycle
 
 The FastAPI lifespan initializes the async DB engine and starts the
-in-process job worker. On shutdown the worker drains in-flight jobs
-cleanly and the engine is disposed.
+in-process job worker. Before the worker claims anything, every job still
+RUNNING is marked FAILED: one process runs the jobs, so such a job was left
+by a previous run that stopped or died mid-job. On shutdown the worker is
+cancelled; the job it was running is marked FAILED rather than finished,
+and the engine is disposed.
 
-For scale, the worker can move to dedicated containers without a code
-change — `FOR UPDATE SKIP LOCKED` makes concurrent workers correct by
-construction. ADR 001 documents the sidecar-over-library decision.
+For scale, the worker can move to dedicated containers — `FOR UPDATE SKIP
+LOCKED` makes concurrent workers correct by construction — once the startup
+sweep can tell a live peer's job from a dead one, which it cannot today.
+ADR 001 documents the sidecar-over-library decision.

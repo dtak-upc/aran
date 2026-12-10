@@ -23,7 +23,7 @@ class CredentialsTest {
     }
 
     // `tail` is what a whitespace-bounded scrub leaves behind: the rest of a quoted value after its
-    // first space or an escaped quote. The value spellings are PostgresEngine.dsn's.
+    // first space or an escaped quote. The value spellings are libpq's quoting.
     @ParameterizedTest(name = "{0}")
     @CsvSource(delimiter = '|', quoteCharacter = '"', value = {
         "a space and an escaped quote | ... password='p w\\'d' host='h' ...      | w\\'d",

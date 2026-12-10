@@ -1,4 +1,4 @@
-import type { DashboardSummary } from '@/services/types'
+import type { DashboardSummary, ProjectSchema } from '@/services/types'
 
 /** Where a step's link goes; `state` rides along as router state (e.g. open the create dialog). */
 export interface StepLink {
@@ -8,11 +8,17 @@ export interface StepLink {
 }
 
 export interface OrientationStep {
-  key: 'project' | 'repository' | 'dataset' | 'integrate' | 'promote' | 'query'
+  key: 'project' | 'repository' | 'dataset' | 'enrol' | 'align' | 'compile' | 'promote' | 'query'
   title: string
   detail: string
   done: boolean
   link: StepLink
+  /**
+   * Whether the step is done inside a project — so following it makes the person's project the
+   * working one first, and the page it opens has it preselected (J1-F2: "each step deep-linked
+   * with the project preselected"). Only creating the first project is not.
+   */
+  inProject: boolean
 }
 
 export interface Orientation {
@@ -23,9 +29,18 @@ export interface Orientation {
   current: number
   /** The one primary action. */
   primary: StepLink | null
-  /** A sentence for the case the steps do not cover (a member in no project). */
+  /** A sentence for what the steps cannot say (no project chosen, so no schema to describe). */
   note: string | null
 }
+
+/** The schema versions of one project from the summary; null with no project or none reported for it. */
+export function projectSchemaOf(s: DashboardSummary, projectId: string | null): ProjectSchema | null {
+  return projectId ? s.projectSchemas.find((p) => p.projectId === projectId) ?? null : null
+}
+
+/** What the checklist says when the person reads several projects and has chosen none. */
+export const NO_PROJECT_CHOSEN_NOTE =
+  'No project is chosen: each project has a schema of its own. Choose one to see whether its schema is promoted.'
 
 /**
  * The dashboard's first-run orientation, from the server's own counts (UI audit J1-F2, J1-F3).
@@ -37,57 +52,82 @@ export interface Orientation {
  *
  * Now: the steps start at what an empty tenant can do (create a project), each is ticked from a
  * real count, the list stays until a schema is promoted, and a promoted schema is never
- * described as locked.
+ * described as locked. C5 finished it (J1-F2 in full): the old "Align and compile" step is the
+ * three the audit named — enrol, align, compile — each ticked from what the server counts
+ * (`enrolledDatasets`, `acceptedAlignments`, `draftSchemaVersion`), and every step inside a
+ * project says so, so the page that follows it opens on that project.
+ *
+ * A later step being done implies the earlier optional ones: a compiled schema needs no accepted
+ * alignment (a single source folds into classes by itself), so it never leaves "Review alignments"
+ * as the next thing to do.
+ *
+ * Each project has a schema of its own, so the compile and promote steps read `projectId`'s entry,
+ * the project the person works in. With projects and none chosen, the list stays with a note that
+ * says why it cannot tell whether a schema is promoted.
  */
-export function orientation(s: DashboardSummary): Orientation {
-  const promoted = s.activeSchemaVersion !== null && s.activeSchemaVersion !== undefined
-  const draft = s.draftSchemaVersion ?? null
+export function orientation(s: DashboardSummary, projectId: string | null): Orientation {
+  const schema = projectSchemaOf(s, projectId)
+  const draft = schema?.draftSchemaVersion ?? null
 
-  if (promoted) {
-    // The workspace is set up; a member who belongs to no project is the one left without a way
-    // in — the tenant-wide schema is queryable, their own sources are not reachable yet.
-    if (s.projects > 0) {
-      return { show: false, steps: [], current: -1, primary: null, note: null }
-    }
-    return {
-      show: true,
-      steps: [],
-      current: -1,
-      primary: { label: `Query the active schema (v${s.activeSchemaVersion})`, to: '/oql' },
-      note: 'You are not in a project yet. Create one to add your own sources, or ask an owner to add you to an existing project.',
-    }
+  if (schema?.activeSchemaVersion != null) {
+    return { show: false, steps: [], current: -1, primary: null, note: null }
   }
 
+  const compiled = draft !== null
   const steps: OrientationStep[] = [
     {
       key: 'project',
       title: 'Create a project',
       detail: 'A project holds the sources, alignments and products you work on together.',
       done: s.projects > 0,
-      link: { label: 'Create a project', to: '/projects', state: { create: true } },
+      link: { label: 'Create project', to: '/projects', state: { create: true } },
+      inProject: false,
     },
     {
       key: 'repository',
       title: 'Connect a source',
       detail: 'Register a repository: a database, an Iceberg catalog, or a place to upload files.',
-      done: s.repositories > 0,
+      done: s.repositories > 0 || s.datasets > 0,
       link: { label: 'Register a repository', to: '/repositories' },
+      inProject: true,
     },
     {
       key: 'dataset',
       title: 'Add a dataset',
       detail: s.datasets > 0
-        ? `${s.readyDatasets} of ${s.datasets} bootstrapped — its schema is read when it lands.`
+        ? `${s.readyDatasets} of ${s.datasets} ready: Aran reads its schema when it lands.`
         : 'Upload a file or pick a table; Aran reads its schema when it lands.',
       done: s.datasets > 0,
-      link: { label: 'Register a dataset', to: '/datasets' },
+      link: { label: 'Add datasets', to: '/datasets' },
+      inProject: true,
     },
     {
-      key: 'integrate',
-      title: 'Align and compile',
-      detail: 'Enrol the datasets, review the suggested alignments, and compile one schema.',
-      done: draft !== null,
-      link: { label: 'Open Alignments', to: '/alignments' },
+      key: 'enrol',
+      title: 'Enroll your datasets',
+      detail: s.enrolledDatasets > 0
+        ? `${s.enrolledDatasets} of ${s.datasets} enrolled in the integration model.`
+        : 'Choose which datasets feed the integrated schema: in Alignments › Enroll, press “Enroll” on a dataset’s row.',
+      done: s.enrolledDatasets > 0 || compiled,
+      link: { label: 'Open Alignments', to: '/alignments?stage=sources' },
+      inProject: true,
+    },
+    {
+      key: 'align',
+      title: 'Review alignments',
+      detail: s.acceptedAlignments > 0
+        ? `${s.acceptedAlignments} accepted so far.`
+        : 'Aran suggests which classes and properties mean the same thing; accept the ones that do.',
+      done: s.acceptedAlignments > 0 || compiled,
+      link: { label: 'Review alignments', to: '/alignments?stage=review' },
+      inProject: true,
+    },
+    {
+      key: 'compile',
+      title: 'Compile the schema',
+      detail: 'Build one integrated schema from the accepted alignments. Queries do not change until you promote it.',
+      done: compiled,
+      link: { label: 'Compile in Alignments', to: '/alignments?stage=compile' },
+      inProject: true,
     },
     {
       key: 'promote',
@@ -96,7 +136,8 @@ export function orientation(s: DashboardSummary): Orientation {
       done: false,
       // The link opens the page the promote happens on; it does not promote. A label naming the
       // act ("Promote v3") promised a tenant-wide change a click would not make (J4-F1).
-      link: { label: draft !== null ? `Open Alignments to promote v${draft}` : 'Open Alignments', to: '/alignments' },
+      link: { label: draft !== null ? `Open Alignments to promote v${draft}` : 'Open Alignments', to: '/alignments?stage=compile' },
+      inProject: true,
     },
     {
       key: 'query',
@@ -104,8 +145,10 @@ export function orientation(s: DashboardSummary): Orientation {
       detail: 'Query the schema in the workbench, save products, serve them over JDBC or to agents.',
       done: false,
       link: { label: 'Open the workbench', to: '/oql' },
+      inProject: true,
     },
   ]
   const current = steps.findIndex((step) => !step.done)
-  return { show: true, steps, current, primary: steps[current].link, note: null }
+  const unchosen = s.projects > 0 && projectId === null
+  return { show: true, steps, current, primary: steps[current].link, note: unchosen ? NO_PROJECT_CHOSEN_NOTE : null }
 }

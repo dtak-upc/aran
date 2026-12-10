@@ -2,10 +2,10 @@ package edu.upc.dtak.aran.core.fake;
 
 import edu.upc.dtak.aran.core.domain.AuditEvent;
 import edu.upc.dtak.aran.core.domain.AuditPort;
+import edu.upc.dtak.aran.core.domain.AuditSearch;
 import edu.upc.dtak.aran.core.service.AuditService;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Comparator;
 import java.util.List;
 import java.util.UUID;
@@ -44,13 +44,21 @@ public final class RecordingAuditPort implements AuditPort {
     }
 
     @Override
-    public synchronized List<AuditEvent> recentForProjects(TenantContext tenant,
-                                                           Collection<UUID> projectIds, int limit) {
+    public synchronized List<AuditEvent> search(TenantContext tenant, AuditSearch search) {
         return recent(tenant, Integer.MAX_VALUE).stream()
-                .filter(e -> ("project".equals(e.targetType()) && projectIds.contains(e.targetId()))
-                        || projectIds.stream().anyMatch(id ->
+                .sorted(Comparator.comparing(AuditEvent::occurredAt).thenComparing(AuditEvent::id).reversed())
+                .filter(e -> search.projectIds() == null
+                        || ("project".equals(e.targetType()) && search.projectIds().contains(e.targetId()))
+                        || search.projectIds().stream().anyMatch(id ->
                                 id.toString().equals(e.metadata().get(AuditService.PROJECT_ID_KEY))))
-                .limit(limit)
+                .filter(e -> search.actions().isEmpty() || search.actions().contains(e.action()))
+                .filter(e -> search.actorId() == null || search.actorId().equals(e.actorId()))
+                .filter(e -> search.from() == null || !e.occurredAt().isBefore(search.from()))
+                .filter(e -> search.to() == null || e.occurredAt().isBefore(search.to()))
+                .filter(e -> search.beforeAt() == null
+                        || e.occurredAt().isBefore(search.beforeAt())
+                        || (e.occurredAt().equals(search.beforeAt()) && e.id().compareTo(search.beforeId()) < 0))
+                .limit(search.limit())
                 .toList();
     }
 

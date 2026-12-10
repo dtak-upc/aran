@@ -63,17 +63,17 @@ public class FakeGraphStore implements GraphStore {
     }
 
     @Override
-    public GraphVersion replaceDraft(TenantContext tenant, Model fullGraph, AuditedActor actor) {
+    public GraphVersion replaceDraft(TenantContext tenant, UUID projectId, Model fullGraph, AuditedActor actor) {
         throw new UnsupportedOperationException();
     }
 
     @Override
-    public GraphVersion promote(TenantContext tenant, UUID draftVersionId, AuditedActor actor) {
+    public GraphVersion promote(TenantContext tenant, UUID projectId, UUID draftVersionId, AuditedActor actor) {
         throw new UnsupportedOperationException();
     }
 
     @Override
-    public GraphVersion currentVersion(TenantContext tenant) {
+    public GraphVersion currentVersion(TenantContext tenant, UUID projectId) {
         throw new UnsupportedOperationException();
     }
 

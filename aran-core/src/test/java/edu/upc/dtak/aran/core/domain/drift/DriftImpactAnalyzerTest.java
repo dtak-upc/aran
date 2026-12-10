@@ -49,7 +49,7 @@ class DriftImpactAnalyzerTest {
         assertThat(impacts).singleElement().satisfies(i -> {
             assertThat(i.severity()).isEqualTo(DriftSeverity.BREAKING);
             assertThat(i.affected()).hasSize(1);
-            assertThat(i.reason()).contains("1 accepted mapping");
+            assertThat(i.reason()).contains("1 accepted alignment depends on this");
         });
     }
 
@@ -61,7 +61,7 @@ class DriftImpactAnalyzerTest {
 
         assertThat(impacts).singleElement().satisfies(i -> {
             assertThat(i.severity()).isEqualTo(DriftSeverity.WARNING);
-            assertThat(i.reason()).contains("accepting one would fail");
+            assertThat(i.reason()).contains("1 undecided alignment points here; accepting it would fail");
         });
     }
 
@@ -163,9 +163,15 @@ class DriftImpactAnalyzerTest {
         DriftImpact removal = DriftImpactAnalyzer.analyse(List.of(venueRemoved()),
                 List.of(mapping(MappingKinds.DATATYPE, VENUE, ModelMapping.ACCEPTED))).get(0);
 
-        assertThat(rename.repairable()).isTrue();
-        assertThat(rename.reason()).contains("Repairable");
-        assertThat(removal.repairable()).isFalse();
+        DriftImpact renameOfTwo = DriftImpactAnalyzer.analyse(
+                List.of(SchemaChange.columnRenamed(CLS, VENUE, CLS + "/conference",
+                        "venue", "conference", 0.85, "the only column dropped and the only one added")),
+                List.of(mapping(MappingKinds.DATATYPE, VENUE, ModelMapping.ACCEPTED),
+                        mapping(MappingKinds.JOIN, VENUE, ModelMapping.ACCEPTED))).get(0);
+
+        assertThat(rename.reason()).endsWith(" Repairable: Aran knows the new name and can update the alignment.");
+        assertThat(renameOfTwo.reason()).endsWith(" Repairable: Aran knows the new name and can update the alignments.");
+        assertThat(removal.reason()).doesNotContain("Repairable");
     }
 
     @Test
@@ -191,5 +197,34 @@ class DriftImpactAnalyzerTest {
         assertThat(report.isBaseline()).isTrue();
         assertThat(report.breaking()).isFalse();
         assertThat(report.verdict()).isEqualTo(DriftSeverity.INFO);
+    }
+
+    @Test
+    @DisplayName("a column whose identifier moved is BREAKING even when no mapping names it")
+    void movedIdentifierIsAlwaysBreaking() {
+        SchemaChange moved = SchemaChange.columnIriChanged(CLS, CLS + "/_____", CLS + "/______2", "Город");
+
+        assertThat(DriftImpactAnalyzer.analyse(List.of(moved), List.of())).singleElement().satisfies(i -> {
+            assertThat(i.severity()).isEqualTo(DriftSeverity.BREAKING);
+            assertThat(i.affected()).isEmpty();
+            assertThat(i.reason()).contains("read other columns").contains("rename the colliding columns");
+        });
+    }
+
+    @Test
+    @DisplayName("a moved identifier affects a mapping that names its old IRI or its new one")
+    void movedIdentifierMatchesOldAndNewIri() {
+        SchemaChange moved = SchemaChange.columnIriChanged(CLS, CLS + "/_____", CLS + "/______2", "Город");
+        List<ModelMapping> mappings = List.of(
+                mapping(MappingKinds.DATATYPE, CLS + "/_____", ModelMapping.SUGGESTED),
+                mapping(MappingKinds.DATATYPE, CLS + "/______2", ModelMapping.ACCEPTED),
+                mapping(MappingKinds.DATATYPE, CLS + "/______3", ModelMapping.ACCEPTED));
+
+        assertThat(DriftImpactAnalyzer.analyse(List.of(moved), mappings)).singleElement().satisfies(i -> {
+            assertThat(i.severity()).isEqualTo(DriftSeverity.BREAKING);
+            assertThat(i.affected()).extracting(DriftImpact.AffectedMapping::matchedIri)
+                    .containsExactlyInAnyOrder(CLS + "/_____", CLS + "/______2");
+            assertThat(i.reason()).startsWith("2 alignments name").contains("read other columns");
+        });
     }
 }

@@ -38,10 +38,7 @@ import org.springframework.stereotype.Component;
  * JPA-backed implementation of the core {@link IntegrationModelRepository} port.
  *
  * <p><b>Tenant scoping is explicit here</b>, mirroring {@code JpaJobRepository}: every
- * finder names {@code tenantId} in its predicate rather than trusting the shared
- * {@code tenantFilter} Hibernate filter alone, because that filter is not consulted on a
- * load by primary key. The filter is still applied (this class is named in
- * {@code TenantFilterAspect}) and stays as defence in depth for the list queries.
+ * finder names {@code tenantId} in its predicate.
  *
  * <p>Children are flat entities keyed by {@code model_id} (not JPA associations); the DB
  * enforces {@code ON DELETE CASCADE}, so removing a model would drop them, but v1 never
@@ -74,13 +71,13 @@ class JpaIntegrationModelRepository implements IntegrationModelRepository {
 
     @Override
     public IntegrationModel getOrCreate(TenantContext tenant, UUID projectId) {
-        UUID tenantId = tenantId(tenant);
+        UUID tenantId = tenant.uuid();
         return models.findByTenantIdAndProjectId(tenantId, projectId)
                 .map(this::toDomain)
                 .orElseGet(() -> {
                     Instant now = Instant.now();
                     IntegrationModelEntity entity = new IntegrationModelEntity(
-                            UUID.randomUUID(), tenantId, projectId, now, now, null, false);
+                            UUID.randomUUID(), tenantId, projectId, now, now, null, false, 0L);
                     return toDomain(models.save(entity));
                 });
     }
@@ -88,26 +85,26 @@ class JpaIntegrationModelRepository implements IntegrationModelRepository {
     @Override
     public ModelBundle load(TenantContext tenant, UUID projectId) {
         IntegrationModel model = getOrCreate(tenant, projectId);
-        UUID tenantId = tenantId(tenant);
+        UUID tenantId = tenant.uuid();
         List<ModelSource> src = sources.findAllByTenantIdAndModelId(tenantId, model.id())
                 .stream().map(this::toDomain).toList();
         List<ModelMapping> map = mappings.findAllByTenantIdAndModelId(tenantId, model.id())
                 .stream().map(this::toDomain).toList();
-        List<ModelConstraint> con = constraints.findAllByTenantIdAndModelId(tenantId, model.id())
+        List<ModelConstraint> con = constraints.findAllByTenantIdAndModelIdOrderByCreatedAtAscIdAsc(tenantId, model.id())
                 .stream().map(this::toDomain).toList();
         return new ModelBundle(model, src, map, con);
     }
 
     @Override
     public List<IntegrationModel> findAllModels(TenantContext tenant) {
-        return models.findAllByTenantId(tenantId(tenant)).stream().map(this::toDomain).toList();
+        return models.findAllByTenantId(tenant.uuid()).stream().map(this::toDomain).toList();
     }
 
     // ── sources ───────────────────────────────────────────────────────────────
 
     @Override
     public ModelSource addSource(TenantContext tenant, ModelSource source) {
-        UUID tenantId = tenantId(tenant);
+        UUID tenantId = tenant.uuid();
         return sources.findByTenantIdAndModelIdAndDatasetIdAndClassIri(
                         tenantId, source.modelId(), source.datasetId(), source.classIri())
                 .map(this::toDomain)
@@ -120,7 +117,7 @@ class JpaIntegrationModelRepository implements IntegrationModelRepository {
 
     @Override
     public int removeSource(TenantContext tenant, UUID modelId, UUID datasetId) {
-        UUID tenantId = tenantId(tenant);
+        UUID tenantId = tenant.uuid();
         List<ModelSourceEntity> rows = sources.findAllByTenantIdAndModelIdAndDatasetId(
                 tenantId, modelId, datasetId);
         sources.deleteAll(rows);
@@ -129,13 +126,13 @@ class JpaIntegrationModelRepository implements IntegrationModelRepository {
 
     @Override
     public int downgradeExpandedWrappers(TenantContext tenant, UUID datasetId, String reason) {
-        UUID tenantId = tenantId(tenant);
+        UUID tenantId = tenant.uuid();
         List<ModelSourceEntity> rows = sources.findAllByTenantIdAndDatasetId(tenantId, datasetId)
                 .stream()
-                .filter(e -> "EXPANDED".equals(e.getExpansionStatus()))
+                .filter(e -> ModelSource.EXPANDED.equals(e.getExpansionStatus()))
                 .toList();
         for (ModelSourceEntity e : rows) {
-            e.setExpansionStatus("OPAQUE");
+            e.setExpansionStatus(ModelSource.OPAQUE);
             e.setExpansionReason(reason);
             sources.save(e);
         }
@@ -146,7 +143,7 @@ class JpaIntegrationModelRepository implements IntegrationModelRepository {
     public void upsertSourceWrapper(TenantContext tenant, UUID modelId, UUID datasetId,
                                     String classIri, @Nullable String sql,
                                     @Nullable String expansionStatus, @Nullable String expansionReason) {
-        UUID tenantId = tenantId(tenant);
+        UUID tenantId = tenant.uuid();
         ModelSourceEntity entity = sources
                 .findByTenantIdAndModelIdAndDatasetIdAndClassIri(tenantId, modelId, datasetId, classIri)
                 .orElseGet(() -> new ModelSourceEntity(
@@ -163,9 +160,22 @@ class JpaIntegrationModelRepository implements IntegrationModelRepository {
     }
 
     @Override
+    public void updateWrapperVerdict(TenantContext tenant, UUID modelId, UUID datasetId,
+                                     String classIri, @Nullable String expansionStatus,
+                                     @Nullable String expansionReason) {
+        sources.findByTenantIdAndModelIdAndDatasetIdAndClassIri(
+                        tenant.uuid(), modelId, datasetId, classIri)
+                .ifPresent(entity -> {
+                    entity.setExpansionStatus(expansionStatus);
+                    entity.setExpansionReason(expansionReason);
+                    sources.save(entity);
+                });
+    }
+
+    @Override
     public int reseedUneditedWrappers(TenantContext tenant, UUID datasetId,
                                       Map<String, String> wrapperByClassIri) {
-        UUID tenantId = tenantId(tenant);
+        UUID tenantId = tenant.uuid();
         int reseeded = 0;
         for (ModelSourceEntity entity : sources.findAllByTenantIdAndDatasetId(tenantId, datasetId)) {
             if (entity.isWrapperEdited()) {
@@ -190,7 +200,7 @@ class JpaIntegrationModelRepository implements IntegrationModelRepository {
 
     @Override
     public ModelMapping addMapping(TenantContext tenant, ModelMapping mapping) {
-        UUID tenantId = tenantId(tenant);
+        UUID tenantId = tenant.uuid();
         return mappings.findByTenantIdAndModelIdAndKindAndSourceIriAndTargetIri(
                         tenantId, mapping.modelId(), mapping.kind(),
                         mapping.sourceIri(), mapping.targetIri())
@@ -204,22 +214,37 @@ class JpaIntegrationModelRepository implements IntegrationModelRepository {
 
     @Override
     public void updateMappingStatus(TenantContext tenant, UUID mappingId, String status) {
-        ModelMappingEntity entity = mappings.findByIdAndTenantId(mappingId, tenantId(tenant))
-                .orElseThrow(() -> new IllegalArgumentException("mapping not found: " + mappingId));
+        ModelMappingEntity entity = mappings.findByIdAndTenantId(mappingId, tenant.uuid())
+                .orElseThrow(() -> new IllegalArgumentException("alignment not found: " + mappingId));
         entity.setStatus(status);
         mappings.save(entity);
     }
 
     @Override
+    public void updateMappingReview(TenantContext tenant, UUID mappingId, String status,
+                                    @Nullable String label, @Nullable String comment) {
+        ModelMappingEntity entity = mappings.findByIdAndTenantId(mappingId, tenant.uuid())
+                .orElseThrow(() -> new IllegalArgumentException("alignment not found: " + mappingId));
+        entity.setStatus(status);
+        if (label != null) {
+            entity.setLabel(label);
+        }
+        if (comment != null) {
+            entity.setComment(comment);
+        }
+        mappings.save(entity);
+    }
+
+    @Override
     public void deleteMapping(TenantContext tenant, UUID mappingId) {
-        mappings.findByIdAndTenantId(mappingId, tenantId(tenant)).ifPresent(mappings::delete);
+        mappings.findByIdAndTenantId(mappingId, tenant.uuid()).ifPresent(mappings::delete);
     }
 
     // ── constraints ─────────────────────────────────────────────────────────────
 
     @Override
     public ModelConstraint addConstraint(TenantContext tenant, ModelConstraint constraint) {
-        UUID tenantId = tenantId(tenant);
+        UUID tenantId = tenant.uuid();
         return toDomain(constraints.save(new ModelConstraintEntity(
                 constraint.id(), tenantId, constraint.modelId(), constraint.classIri(),
                 constraint.expression(), constraint.enforced(), constraint.createdAt(),
@@ -228,7 +253,7 @@ class JpaIntegrationModelRepository implements IntegrationModelRepository {
 
     @Override
     public void setConstraintEnforced(TenantContext tenant, UUID constraintId, boolean enforced) {
-        ModelConstraintEntity entity = constraints.findByIdAndTenantId(constraintId, tenantId(tenant))
+        ModelConstraintEntity entity = constraints.findByIdAndTenantId(constraintId, tenant.uuid())
                 .orElseThrow(() -> new IllegalArgumentException("constraint not found: " + constraintId));
         entity.setEnforced(enforced);
         constraints.save(entity);
@@ -236,25 +261,29 @@ class JpaIntegrationModelRepository implements IntegrationModelRepository {
 
     @Override
     public void deleteConstraint(TenantContext tenant, UUID constraintId) {
-        constraints.findByIdAndTenantId(constraintId, tenantId(tenant)).ifPresent(constraints::delete);
+        constraints.findByIdAndTenantId(constraintId, tenant.uuid()).ifPresent(constraints::delete);
     }
 
     @Override
-    public List<ModelConstraint> findEnforcedConstraints(TenantContext tenant) {
-        return constraints.findAllByTenantIdAndEnforcedTrue(tenantId(tenant))
-                .stream().map(this::toDomain).toList();
+    public List<ModelConstraint> findEnforcedConstraints(TenantContext tenant, UUID projectId) {
+        UUID tenantId = tenant.uuid();
+        return models.findByTenantIdAndProjectId(tenantId, projectId)
+                .map(model -> constraints.findAllByTenantIdAndModelIdAndEnforcedTrue(tenantId, model.getId())
+                        .stream().map(this::toDomain).toList())
+                .orElse(List.of());
     }
 
     // ── integration runs ────────────────────────────────────────────────────────
 
     @Override
     public IntegrationRun startRun(TenantContext tenant, UUID modelId, IntegrationRunMode mode,
-                                   @Nullable UUID baseVersionId, @Nullable UUID datasetId) {
+                                   @Nullable UUID baseVersionId, @Nullable UUID datasetId,
+                                   @Nullable Long modelRebuildSeq) {
         Instant now = Instant.now();
         IntegrationRunEntity e = new IntegrationRunEntity(
-                UUID.randomUUID(), tenantId(tenant), modelId, mode.name(),
+                UUID.randomUUID(), tenant.uuid(), modelId, mode.name(),
                 IntegrationRunStatus.RUNNING.name(), baseVersionId, datasetId,
-                null, null, null, null, now, now);
+                null, null, null, null, modelRebuildSeq, now, now);
         return toDomain(runs.save(e));
     }
 
@@ -286,39 +315,47 @@ class JpaIntegrationModelRepository implements IntegrationModelRepository {
         runs.save(e);
     }
 
+    /** Runs at startup with no tenant bound; see the port's javadoc. */
+    @Override
+    @org.springframework.transaction.annotation.Transactional
+    public int failRunningRuns(String code, String message) {
+        return runs.failRunning(IntegrationRunStatus.RUNNING.name(), IntegrationRunStatus.FAILED.name(),
+                code, message, Instant.now());
+    }
+
     @Override
     public Optional<IntegrationRun> findRun(TenantContext tenant, UUID runId) {
-        return runs.findByIdAndTenantId(runId, tenantId(tenant)).map(this::toDomain);
+        return runs.findByIdAndTenantId(runId, tenant.uuid()).map(this::toDomain);
     }
 
     @Override
     public Optional<IntegrationRun> latestPromotedRun(TenantContext tenant, UUID modelId) {
-        return runs.findAllByTenantIdAndModelIdAndStatusOrderByUpdatedAtDesc(
-                        tenantId(tenant), modelId, IntegrationRunStatus.PROMOTED.name())
-                .stream().findFirst().map(this::toDomain);
+        return runs.findFirstByTenantIdAndModelIdAndStatusOrderByUpdatedAtDesc(
+                        tenant.uuid(), modelId, IntegrationRunStatus.PROMOTED.name())
+                .map(this::toDomain);
     }
 
     @Override
     public Optional<IntegrationRun> findRunByDraftVersion(TenantContext tenant, UUID draftVersionId) {
-        return runs.findFirstByTenantIdAndDraftVersionId(tenantId(tenant), draftVersionId).map(this::toDomain);
+        return runs.findFirstByTenantIdAndDraftVersionId(tenant.uuid(), draftVersionId).map(this::toDomain);
     }
 
     @Override
     public Optional<IntegrationRun> latestDraftRun(TenantContext tenant, UUID modelId) {
-        return runs.findAllByTenantIdAndModelIdAndStatusOrderByUpdatedAtDesc(
-                        tenantId(tenant), modelId, IntegrationRunStatus.DRAFT.name())
-                .stream().findFirst().map(this::toDomain);
+        return runs.findFirstByTenantIdAndModelIdAndStatusOrderByUpdatedAtDesc(
+                        tenant.uuid(), modelId, IntegrationRunStatus.DRAFT.name())
+                .map(this::toDomain);
     }
 
     @Override
     public List<MappingApplication> findMappingApplications(TenantContext tenant, UUID modelId) {
-        return applications.findAllByTenantIdAndModelId(tenantId(tenant), modelId)
+        return applications.findAllByTenantIdAndModelId(tenant.uuid(), modelId)
                 .stream().map(this::toDomain).toList();
     }
 
     @Override
     public void supersedeDraftRuns(TenantContext tenant, UUID modelId) {
-        UUID tenantId = tenantId(tenant);
+        UUID tenantId = tenant.uuid();
         Instant now = Instant.now();
         for (IntegrationRunEntity run : runs.findAllByTenantIdAndModelIdAndStatusOrderByUpdatedAtDesc(
                 tenantId, modelId, IntegrationRunStatus.DRAFT.name())) {
@@ -340,7 +377,7 @@ class JpaIntegrationModelRepository implements IntegrationModelRepository {
     }
 
     private IntegrationRunEntity requireRun(TenantContext tenant, UUID runId) {
-        return runs.findByIdAndTenantId(runId, tenantId(tenant))
+        return runs.findByIdAndTenantId(runId, tenant.uuid())
                 .orElseThrow(() -> new IllegalArgumentException("run not found: " + runId));
     }
 
@@ -348,7 +385,7 @@ class JpaIntegrationModelRepository implements IntegrationModelRepository {
 
     @Override
     public void upsertMappingApplicationPending(TenantContext tenant, UUID modelId, UUID mappingId) {
-        UUID tenantId = tenantId(tenant);
+        UUID tenantId = tenant.uuid();
         ModelMappingApplicationEntity e = applications.findByTenantIdAndMappingId(tenantId, mappingId)
                 .orElseGet(() -> new ModelMappingApplicationEntity(
                         UUID.randomUUID(), tenantId, modelId, mappingId,
@@ -388,33 +425,33 @@ class JpaIntegrationModelRepository implements IntegrationModelRepository {
 
     @Override
     public Optional<MappingApplication> findMappingApplication(TenantContext tenant, UUID mappingId) {
-        return applications.findByTenantIdAndMappingId(tenantId(tenant), mappingId).map(this::toDomain);
+        return applications.findByTenantIdAndMappingId(tenant.uuid(), mappingId).map(this::toDomain);
     }
 
     @Override
     public List<ModelMapping> findMappingsUnderIri(TenantContext tenant, String iriPrefix) {
-        return mappings.findAllByTenantIdAndIriPrefix(tenantId(tenant), iriPrefix)
+        return mappings.findAllByTenantIdAndIriPrefix(tenant.uuid(), iriPrefix)
                 .stream().map(this::toDomain).toList();
     }
 
     @Override
     public List<ModelMapping> acceptedPendingMappings(TenantContext tenant, UUID modelId) {
         return applications.findAcceptedMappingsInState(
-                        tenantId(tenant), modelId, MappingApplicationState.PENDING.name())
+                        tenant.uuid(), modelId, MappingApplicationState.PENDING.name())
                 .stream().map(this::toDomain).toList();
     }
 
     @Override
     public List<ModelMapping> acceptedDeferredMappings(TenantContext tenant, UUID modelId) {
         return applications.findAcceptedMappingsInState(
-                        tenantId(tenant), modelId, MappingApplicationState.DEFERRED.name())
+                        tenant.uuid(), modelId, MappingApplicationState.DEFERRED.name())
                 .stream().map(this::toDomain).toList();
     }
 
     private ModelMappingApplicationEntity requireApplication(TenantContext tenant, UUID mappingId) {
-        return applications.findByTenantIdAndMappingId(tenantId(tenant), mappingId)
+        return applications.findByTenantIdAndMappingId(tenant.uuid(), mappingId)
                 .orElseThrow(() -> new IllegalArgumentException(
-                        "mapping application not found for mapping: " + mappingId));
+                        "alignment application not found for alignment: " + mappingId));
     }
 
     // ── model-level flags ─────────────────────────────────────────────────────────
@@ -428,21 +465,39 @@ class JpaIntegrationModelRepository implements IntegrationModelRepository {
     }
 
     @Override
-    public void setRebuildRequired(TenantContext tenant, UUID modelId, boolean value) {
-        IntegrationModelEntity e = requireModel(tenant, modelId);
-        e.setRebuildRequired(value);
-        e.setUpdatedAt(Instant.now());
-        models.save(e);
+    @org.springframework.transaction.annotation.Transactional
+    public void recordModelChange(TenantContext tenant, UUID modelId, boolean requireRebuild) {
+        if (models.recordChange(modelId, tenant.uuid(), requireRebuild, Instant.now()) != 1) {
+            throw new IllegalArgumentException("model not found: " + modelId);
+        }
+    }
+
+    @Override
+    public long modelRebuildSeq(TenantContext tenant, UUID modelId) {
+        return requireModel(tenant, modelId).getRebuildSeq();
+    }
+
+    @Override
+    @org.springframework.transaction.annotation.Transactional
+    public boolean settleRebuildRequired(TenantContext tenant, UUID modelId, @Nullable Long builtAtSeq) {
+        UUID tenantId = tenant.uuid();
+        Instant now = Instant.now();
+        if (builtAtSeq == null) {
+            models.setRebuildRequired(modelId, tenantId, false, now);
+            return false;
+        }
+        // One statement decides: a change counted after the run read the model makes it match
+        // nothing, and then the mark is set, whatever an earlier promote left in it.
+        if (models.clearIfUnchanged(modelId, tenantId, builtAtSeq, now) == 1) {
+            return false;
+        }
+        models.setRebuildRequired(modelId, tenantId, true, now);
+        return true;
     }
 
     private IntegrationModelEntity requireModel(TenantContext tenant, UUID modelId) {
-        UUID tenantId = tenantId(tenant);
-        IntegrationModelEntity e = models.findById(modelId)
+        return models.findByIdAndTenantId(modelId, tenant.uuid())
                 .orElseThrow(() -> new IllegalArgumentException("model not found: " + modelId));
-        if (!e.getTenantId().equals(tenantId)) {
-            throw new IllegalArgumentException("model not found: " + modelId);
-        }
-        return e;
     }
 
     // ── mapping ───────────────────────────────────────────────────────────────
@@ -474,16 +529,13 @@ class JpaIntegrationModelRepository implements IntegrationModelRepository {
         return new IntegrationRun(e.getId(), e.getTenantId(), e.getModelId(),
                 IntegrationRunMode.valueOf(e.getMode()), IntegrationRunStatus.valueOf(e.getStatus()),
                 e.getBaseVersionId(), e.getDatasetId(), e.getDraftVersionId(), e.getPromotedVersionId(),
-                e.getErrorCode(), e.getErrorMessage(), e.getStartedAt(), e.getUpdatedAt());
+                e.getErrorCode(), e.getErrorMessage(), e.getModelRebuildSeq(), e.getStartedAt(),
+                e.getUpdatedAt());
     }
 
     private MappingApplication toDomain(ModelMappingApplicationEntity e) {
         return new MappingApplication(e.getId(), e.getTenantId(), e.getModelId(), e.getMappingId(),
                 MappingApplicationState.valueOf(e.getState()), e.getRunId(), e.getVersionId(),
                 e.getReason(), e.getUpdatedAt());
-    }
-
-    private static UUID tenantId(TenantContext tenant) {
-        return UUID.fromString(tenant.value());
     }
 }

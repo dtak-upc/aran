@@ -2,9 +2,9 @@
 Pytest fixtures for the lake's test suite.
 
 We use testcontainers-python to spin up Postgres in a Docker container
-for the integration tests. Garage is *not* spun up — we mock the
-``ObjectStore`` for unit tests, and the Garage integration is covered
-end-to-end via the docker-compose dev stack rather than the test suite.
+for the integration tests. These fixtures start no Garage — we mock the
+``ObjectStore`` for unit tests. The one Garage in the suite is
+``test_query_confinement``'s own, for reads through the query runner.
 
 v0.2 changes:
   * ``test_settings`` configures the auth using the v0.2 multi-secret
@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from uuid import uuid4
 
@@ -133,13 +134,21 @@ def database_url() -> Iterator[str]:
         )
 
 
-@pytest.fixture(scope="session", autouse=True)
-def _run_migrations(database_url: str) -> None:
-    """Apply alembic migrations once per session, before any test runs."""
+def alembic_config(database_url: str) -> AlembicConfig:
+    """
+    The repo's Alembic config, aimed at ``database_url``. The URL travels through
+    ``ARAN_LAKE_DATABASE_URL``, which alembic/env.py reads, so this sets it.
+    """
     cfg = AlembicConfig(str(REPO_ROOT / "alembic.ini"))
     cfg.set_main_option("script_location", str(REPO_ROOT / "alembic"))
     os.environ["ARAN_LAKE_DATABASE_URL"] = database_url
-    command.upgrade(cfg, "head")
+    return cfg
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _run_migrations(database_url: str) -> None:
+    """Apply alembic migrations once per session, before any test runs."""
+    command.upgrade(alembic_config(database_url), "head")
 
 
 # --- Settings + engine, per-test wiring -----------------------------------
@@ -186,6 +195,21 @@ async def db_session(db_engine: None) -> AsyncIterator[AsyncSession]:
         yield session
 
 
+@asynccontextmanager
+async def private_session(database_url: str) -> AsyncIterator[AsyncSession]:
+    """
+    A session on its own NullPool engine, disposed on exit. See ``seed_session`` for why
+    code on a loop other than the app's must not use the process-wide engine.
+    """
+    engine = create_async_engine(database_url, poolclass=NullPool)
+    factory = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+    try:
+        async with factory() as session:
+            yield session
+    finally:
+        await engine.dispose()
+
+
 @pytest_asyncio.fixture
 async def seed_session(database_url: str) -> AsyncIterator[AsyncSession]:
     """
@@ -200,13 +224,8 @@ async def seed_session(database_url: str) -> AsyncIterator[AsyncSession]:
     own loop. NullPool keeps it to a single connection with nothing pooled behind
     it.
     """
-    engine = create_async_engine(database_url, poolclass=NullPool)
-    factory = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
-    try:
-        async with factory() as session:
-            yield session
-    finally:
-        await engine.dispose()
+    async with private_session(database_url) as session:
+        yield session
 
 
 # --- A clean tenant per test, so tests don't see each other's data --------
@@ -233,12 +252,10 @@ def http_client(test_settings: Settings) -> Iterator[TestClient]:
     by name at import time, so they keep calling the original, which builds a
     ``Settings()`` from a bare environment and dies on the required S3 fields.
     """
-    from aran_lake.auth.bearer import _settings_dep
     from aran_lake.main import create_app
 
     app = create_app(test_settings)
     app.dependency_overrides[get_settings] = lambda: test_settings
-    app.dependency_overrides[_settings_dep] = lambda: test_settings
 
     with TestClient(app) as client:
         yield client

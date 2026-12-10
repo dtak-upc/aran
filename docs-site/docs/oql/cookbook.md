@@ -1,14 +1,13 @@
 ---
 title: 'OQL cookbook'
 sidebar_label: 'Cookbook'
-sidebar_position: 4
 description: 'Worked query patterns in both OQL and SQL mode, each with a note on when to reach for it.'
 # Diátaxis mode: how-to
 ---
 
 Each pattern answers a common question, in OQL where the language can express
 it and in SQL mode where it cannot, and notes why it is shaped that way. The
-examples use the [walkthrough's](../getting-started/walkthrough.md) schema:
+examples use the [walkthrough's](../start-here/walkthrough.md) schema:
 `IPaper` (a union of two paper sources, the ACM CSV and the Semantic Scholar
 JSON), `Int_researchers`, joined by `hasAuthor`.
 
@@ -35,16 +34,16 @@ and Semantic Scholar's 44.
 
 ### Find the real column names
 
-```
-SELECT IPaper.*
-LIMIT 1
+```sql
+SELECT * FROM int_IPaper LIMIT 1
 ```
 
-**Why this pattern.** The workbench shows each column under its local name,
-but for a `Class.*` query over one class the result's `headers` field carries
-the full property IRIs (`headerNames` carries the local names). In SQL mode,
-`SELECT * FROM int_IPaper LIMIT 1` shows the full IRIs as the headers. You need
-those full IRIs for any SQL recipe below.
+**Why this pattern.** An OQL query names each column by its property's local
+name, `IPaper.*` included. The `int_` views name their columns by the full
+property IRI, and you need those full IRIs for any SQL recipe below. Run this
+in SQL mode: the result's `headers` field carries the full IRIs (`headerNames`
+carries the local names), and the workbench shows each IRI when you hover its
+header.
 
 ---
 
@@ -148,8 +147,9 @@ WHERE IPaper.year > 2023 AND Int_researchers.h_index >= 15
 ```
 
 **Why this pattern.** `AND` binds tighter than `OR`, and **there are no
-parentheses**. `A AND B OR C` means `(A AND B) OR C`. If you need any other
-grouping, write a SQL query instead.
+parentheses**. `A AND B OR C` means `(A AND B) OR C`. For any other
+grouping, repeat the shared condition in each alternative: `A AND (B OR C)` is
+`A AND B OR A AND C`.
 
 ### Rows a source did not contribute
 
@@ -235,7 +235,7 @@ virtual product's rows are computed live for this statement, so an enforced
 denial constraint on an underlying class applies on this very read, while
 the materialised side answers from its stored snapshot. Column names here
 are the product's own output names, not IRIs. Run it over
-[JDBC](../programmatic-access/jdbc.md), whose `products` schema serves both
+[JDBC](../tools/jdbc.md), whose `products` schema serves both
 modes as ordinary tables.
 
 ---
@@ -274,7 +274,7 @@ POST /api/query/export
 Content-Type: application/json
 Authorization: Bearer <token>
 
-{ "oql": "SELECT IPaper.* FROM IPaper", "format": "PARQUET" }
+{ "projectId": "<project id>", "oql": "SELECT IPaper.* FROM IPaper", "format": "PARQUET" }
 ```
 
 **Why this pattern.** The cap stops a broad `SELECT` from producing an
@@ -284,15 +284,16 @@ response into a file. It takes **OQL, not SQL**. `format` is `CSV` or
 true row count. The export runs the query-engine operator's `materialize-oql`
 operation, which writes the whole result to a file on the server; invoking
 that operation directly returns only the server-side path, so use the export
-endpoint from a client. See [Export query results](../how-to/export-query-results.md).
+endpoint from a client. See [Export query results](../use/export-query-results.md).
 
 ### Check the plan before running
 
 ```http
 POST /api/operators/query-engine/invoke
-{ "operation": "rewrite-oql", "parameters": { "oql": "…" } }
+{ "operation": "rewrite-oql", "parameters": { "projectId": "<project id>", "oql": "…" } }
 ```
 
 **Why this pattern.** `rewrite-oql` returns the generated SQL without
-executing it. Use it to see which views a query touches, or as the
+executing it. Like every query-engine operation, it names the project whose
+schema it plans against. Use it to see which views a query touches, or as the
 starting point when you rewrite a query into SQL by hand.

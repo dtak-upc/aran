@@ -3,6 +3,8 @@
 
 # Production
 /build
+# The build made for the published base path (the docs workflow's second build)
+/build-pages
 
 # Generated files
 .docusaurus

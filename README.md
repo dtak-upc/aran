@@ -24,15 +24,15 @@ between versions and constrain, and compiles it into SQL. It runs as one self-ho
 Docker Compose stack.
 
 ```
-SELECT IPaper.title, IResearcher.name
-FROM IPaper -[hasAuthor]-> IResearcher
-WHERE IResearcher.affiliation = 'UPC'
+SELECT IPaper.title, IPaper.year, Int_researchers.full_name
+FROM IPaper -[hasAuthor]-> Int_researchers
+WHERE Int_researchers.affiliation = 'UPC'
 ```
 
 > **Research preview.** Aran is pre-1.0 research software from the
 > [DTAK](https://dtak.upc.edu/en) group at Universitat Politècnica de Catalunya. Run
 > it self-hosted, for users you trust, on a network you trust. See
-> [Status and limitations](docs-site/docs/overview/status.md) and [Security](#security).
+> [Status and limitations](docs-site/docs/reference/status.md) and [Security](#security).
 
 ## Quickstart
 
@@ -46,29 +46,30 @@ Open http://localhost:8080 and sign in as `alice`. The first start prints a one-
 administrator password to the application log:
 
 ```bash
-docker compose -f compose.standalone.yml logs aran-app | grep -A3 'first-run administrator'
+docker compose -f compose.standalone.yml logs aran-app | grep -A3 -E 'first-run administrator|Bootstrapped tenant'
 ```
 
 Keycloak asks you to change it at first login. Set `ARAN_ADMIN_PASSWORD` before the
-first start to choose it yourself. The [quickstart](docs-site/docs/getting-started/quickstart.md)
-and [standalone guide](docs-site/docs/administration/standalone.md) cover the rest, and
-the [walkthrough](docs-site/docs/getting-started/walkthrough.md) integrates three datasets
-in about 45 minutes.
+first start to choose it yourself; then no password is printed
+([first-run password](docs-site/docs/run/standalone.md#the-first-run-administrator-password)). [Install](docs-site/docs/start-here/install.md)
+walks through these steps, the [standalone guide](docs-site/docs/run/standalone.md)
+covers the rest, and the [walkthrough](docs-site/docs/start-here/walkthrough.md)
+integrates three datasets in about 45 minutes.
 
 ## What it does
 
 | | Capability | What you get |
 | --- | --- | --- |
-| 1 | [**Connect**](docs-site/docs/capabilities/connect.md) | Files (CSV, JSON, Parquet), PostgreSQL, MySQL, MariaDB, S3-compatible storage, Iceberg REST catalogs and Singer taps. Copy a table or stream into the lake, or read PostgreSQL, MySQL, MariaDB and Iceberg tables live. |
-| 2 | [**Derive and profile**](docs-site/docs/capabilities/derive-and-profile.md) | A schema, an editable SQL wrapper and column statistics for every source, generated from the data. |
-| 3 | [**Align and version**](docs-site/docs/capabilities/align-and-version.md) | Join proposals backed by evidence, one integrated vocabulary, and a version history you can diff, promote and roll back. Denial constraints quarantine rows that break a rule. |
-| 4 | [**Query**](docs-site/docs/capabilities/query.md) | OQL over the integrated vocabulary. Calcite plans it with cost estimates from the profiles, and DuckDB runs it on snapshots or on the live source. |
-| 5 | [**Serve**](docs-site/docs/capabilities/serve.md) | Save a query as a named data product, stored as a snapshot or recomputed on every read. SQL clients and BI tools read products over JDBC, Iceberg engines through a read-only REST catalog, and AI agents over MCP with a read-only token. Scripts and notebooks run OQL directly through the REST export and the Python SDK. |
+| 1 | [**Connect**](docs-site/docs/use/connect.md) | Files (CSV, JSON, Parquet), PostgreSQL, MySQL, MariaDB, S3-compatible storage, Iceberg REST catalogs and Singer taps. Copy a table or stream into the lake, or read PostgreSQL, MySQL, MariaDB and Iceberg tables live. |
+| 2 | [**Derive and profile**](docs-site/docs/use/derive-and-profile.md) | A schema, an editable SQL wrapper and column statistics for every source, generated from the data. |
+| 3 | [**Align and version**](docs-site/docs/use/align-and-version.md) | Join proposals backed by evidence, one integrated vocabulary, and a version history you can diff, promote and roll back. Denial constraints quarantine rows that break a rule. |
+| 4 | [**Query**](docs-site/docs/use/query.md) | OQL over the integrated vocabulary. Calcite plans it with cost estimates from the profiles, and DuckDB runs it on snapshots or on the live source. |
+| 5 | [**Serve**](docs-site/docs/use/serve.md) | Save a query as a named data product, stored as a snapshot or recomputed on every read. SQL clients and BI tools read products over JDBC, Iceberg engines through a read-only REST catalog, and AI agents over MCP with a read-only token. Scripts and notebooks run OQL directly through the REST export and the Python SDK. |
 
 Uploading a file works for every repository type. There is no connector for document
 stores, caches or generic web APIs: export that data to a file and upload it. The
-[capability table](docs-site/docs/repositories/index.md) lists what each type supports,
-and [Status and limitations](docs-site/docs/overview/status.md) lists what has been
+[capability table](docs-site/docs/reference/source-kinds/index.md) lists what each type supports,
+and [Status and limitations](docs-site/docs/reference/status.md) lists what has been
 tested against real services.
 
 ## A look around
@@ -82,7 +83,7 @@ Screens from the built-in demo, which integrates three sources about research pa
       <br><b>Align.</b> Map the schemas derived from a CSV and a JSON file onto shared classes.
     </td>
     <td width="50%" valign="top">
-      <a href="docs-site/static/img/screenshots/query-workbench.png"><img src="docs-site/static/img/screenshots/query-workbench.png" alt="The query workbench with an OQL query and rows returned from two sources"></a>
+      <a href="docs-site/static/img/screenshots/query-workbench.png"><img src="docs-site/static/img/screenshots/query-workbench.png" alt="The query workbench with a path query over two integrated classes and the rows it returns"></a>
       <br><b>Query.</b> One OQL query returns rows from both sources.
     </td>
   </tr>
@@ -100,11 +101,11 @@ Screens from the built-in demo, which integrates three sources about research pa
 
 ## Documentation
 
-- [What is Aran](docs-site/docs/overview/what-is-aran.md) and [why Aran](docs-site/docs/overview/why-aran.md)
-- [Core concepts](docs-site/docs/overview/core-concepts.md)
+- [What is Aran](docs-site/docs/start-here/what-is-aran.md) and [why Aran](docs-site/docs/start-here/why-aran.md)
+- [Core concepts](docs-site/docs/start-here/core-concepts.md)
 - [OQL tutorial](docs-site/docs/oql/tutorial.md)
-- [Connect your tools](docs-site/docs/programmatic-access/index.md): JDBC, notebooks, MCP, Iceberg
-- [Administration](docs-site/docs/administration/standalone.md)
+- [Connect your tools](docs-site/docs/tools/index.md): JDBC, notebooks, MCP, Iceberg
+- [Administration](docs-site/docs/run/standalone.md)
 - [Contributor guide](docs-site/docs/contributing/index.md)
 
 The site is built from [`docs-site`](docs-site) and published at https://dtak-upc.github.io/aran/.
@@ -116,7 +117,7 @@ The site is built from [`docs-site`](docs-site) and published at https://dtak-up
 | `aran-core`, `aran-application`, `aran-adapters`, `aran-operators` | The Java platform: domain, Spring Boot app, adapters and the operators that do the work. |
 | `aran-web` | The React client. |
 | `aran-lake`, `freyja`, `aran-mcp` | Python services for snapshots, profiling and MCP. |
-| `aran-client` | The Python SDK, versioned separately with its own changelog. |
+| `aran-client` | The Python SDK, versioned separately. |
 | `docs-site`, `demo` | The documentation site and the sample data. |
 | `tests/sidecar_contract` | The security contract every Python sidecar must satisfy. |
 
@@ -128,7 +129,7 @@ explains the rules.
 
 ## Develop
 
-Requires JDK 25, Node.js 20+, Docker 24+ with Compose v2 and Python 3.12.
+Requires JDK 25, Node.js 22+, Docker 24+ with Compose v2 and Python 3.12.
 
 ```bash
 make all      # the whole stack from source, then opens the UI
@@ -138,7 +139,10 @@ make stop     # shut it down
 `make all` starts the lake's Docker dependencies, the `aran-lake` service, the FREYJA
 profiling sidecar, Postgres, Keycloak, Fuseki, the Spring Boot backend and the Vite dev
 server. The first run also creates the lake's Python virtual environment, which takes a
-few minutes. The `./aran` CLI wraps the same scripts (`./aran start|stop|restart|status`).
+few minutes. The `./aran` CLI wraps the same scripts (`./aran start|stop|restart|status`),
+checks the development prerequisites and sets itself up as a shell command with completions
+(`./aran install`), and resets a password when an administrator is locked out
+(`./aran admin reset-password <username>`).
 
 | Service | URL |
 | --- | --- |
@@ -151,6 +155,9 @@ few minutes. The `./aran` CLI wraps the same scripts (`./aran start|stop|restart
 
 The development realm signs you in as `alice` / `aran`, and Keycloak's own console uses
 `admin` / `admin`. Both are published in this repository and are for local development only.
+The standalone install (`compose.standalone.yml`) generates its owner's password instead, prints
+it once to the server log, and says so on its sign-in page until a member has signed in — see
+[Standalone](docs-site/docs/run/standalone.md).
 
 To build and test:
 
@@ -167,7 +174,8 @@ and [Build and test](docs-site/docs/contributing/build-and-test.md).
 
 For a read-only tour over canned data, run `cd aran-web && npm run dev:demo` and sign in
 as `demo` / `demo`. It needs no Aran backend, only the development Keycloak
-(`docker compose up -d keycloak`). [`demo/seminar/DEMO.md`](demo/seminar/DEMO.md) walks
+(`docker compose up -d keycloak`). It is a simulation and says so on every screen: no engine
+runs, query results are canned rows, and a query that names a class the scenario lacks is refused. [`demo/seminar/DEMO.md`](demo/seminar/DEMO.md) walks
 through a full integration over sample data, and [`demo/seminar/MCP_DEMO.md`](demo/seminar/MCP_DEMO.md)
 continues it by connecting an AI agent.
 
@@ -178,7 +186,7 @@ Deploy Aran on a trusted network, for trusted users.
 - The development realm and compose files ship published default credentials
   (`alice` / `aran`, Keycloak `admin` / `admin`). Never expose a development stack.
 - The standalone stack generates the first administrator password and listens only on
-  loopback by default. Read the [standalone guide](docs-site/docs/administration/standalone.md)
+  loopback by default. Read the [standalone guide](docs-site/docs/run/standalone.md)
   before making it reachable from another machine.
 - Multi-tenant hosting for untrusted users is not supported.
 

@@ -110,6 +110,16 @@ describe('connectionStatusView', () => {
     expect(view.title).toMatch(/credentials .*not checked/i)
   })
 
+  it('does not say twice what the object-store probe left unchecked when its sentence already says it', () => {
+    const message = 'The endpoint answered (HTTP 403). Aran did not check the keys, the bucket or the region.'
+    const view = connectionStatusView('OBJECT_STORAGE', {
+      state: 'ok', message, details: null, testedAt: '2026-09-25T11:00:00Z',
+    }, false, NOW)
+    expect(view.label).toBe('Endpoint reachable')
+    expect(view.title).toContain(message)
+    expect(view.title).not.toMatch(/were not checked/)
+  })
+
   it('names a failed test "Failed" and carries the reason in its title', () => {
     const view = connectionStatusView('RELATIONAL_DB', {
       state: 'failed', message: 'Database connection refused', details: 'password authentication failed',

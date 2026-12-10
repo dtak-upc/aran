@@ -7,6 +7,7 @@ import edu.upc.dtak.aran.core.domain.DataRepository;
 import edu.upc.dtak.aran.core.domain.DataRepositoryRepository;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -16,12 +17,8 @@ import org.springframework.stereotype.Component;
 /**
  * JPA-backed implementation of the core {@link DataRepositoryRepository} port.
  *
- * <p>Every query here names {@code tenant_id} in its own predicate; the shared-schema
- * {@code tenantFilter} enabled by {@code TenantFilterAspect} is defence in depth behind it.
- * Two independent reasons, both load-bearing: Hibernate never applies a {@code @Filter} to a
- * load by primary key ({@code CrossTenantByIdIT}), and the aspect cannot enable the filter at
- * all outside a transaction — audit AUTH_IDENTITY-3, pinned by
- * {@code CrossTenantListWithoutTransactionIT}.
+ * <p>Every query here names {@code tenant_id} in its own predicate, by-id
+ * ({@code CrossTenantByIdIT}) and list alike ({@code CrossTenantListWithoutTransactionIT}).
  */
 @Component
 @NullMarked
@@ -36,7 +33,20 @@ class JpaDataRepositoryRepository implements DataRepositoryRepository {
     @Override
     public List<DataRepository> findAllByProject(TenantContext tenant, UUID projectId) {
         return repositoryJpa
-                .findAllByProjectIdAndTenantId(projectId, UUID.fromString(tenant.value()))
+                .findAllByProjectIdAndTenantId(projectId, tenant.uuid())
+                .stream()
+                .map(EntityMapper::toDomain)
+                .toList();
+    }
+
+    /** One {@code IN} query; an empty list asks nothing (some databases refuse {@code IN ()}). */
+    @Override
+    public List<DataRepository> findAllByProjects(TenantContext tenant, Collection<UUID> projectIds) {
+        if (projectIds.isEmpty()) {
+            return List.of();
+        }
+        return repositoryJpa
+                .findAllByProjectIdInAndTenantId(projectIds, tenant.uuid())
                 .stream()
                 .map(EntityMapper::toDomain)
                 .toList();
@@ -44,13 +54,13 @@ class JpaDataRepositoryRepository implements DataRepositoryRepository {
 
     @Override
     public Optional<DataRepository> findById(TenantContext tenant, UUID repositoryId) {
-        return repositoryJpa.findByIdAndTenantId(repositoryId, UUID.fromString(tenant.value()))
+        return repositoryJpa.findByIdAndTenantId(repositoryId, tenant.uuid())
                 .map(EntityMapper::toDomain);
     }
 
     @Override
     public DataRepository save(TenantContext tenant, DataRepository repository) {
-        UUID tenantId = UUID.fromString(tenant.value());
+        UUID tenantId = tenant.uuid();
         DataRepositoryEntity entity = EntityMapper.toEntity(repository, tenantId);
         // Every save is a possible configuration change; see the port's save.
         entity.setConfigSavedAt(Instant.now());
@@ -61,7 +71,7 @@ class JpaDataRepositoryRepository implements DataRepositoryRepository {
     public void delete(TenantContext tenant, UUID repositoryId) {
         // Resolve inside the tenant first: deleteById(id) would happily delete
         // another tenant's repository, cascading to its datasets.
-        repositoryJpa.findByIdAndTenantId(repositoryId, UUID.fromString(tenant.value()))
+        repositoryJpa.findByIdAndTenantId(repositoryId, tenant.uuid())
                 .ifPresent(repositoryJpa::delete);
     }
 }

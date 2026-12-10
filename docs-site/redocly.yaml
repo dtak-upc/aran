@@ -1,0 +1,43 @@
+# Presentation of the rendered REST reference (/api/rest-endpoints/).
+#
+# The committed snapshot in openapi/ is generated from the service and is
+# checked against a fresh capture in CI, so it is never edited by hand. The
+# decorator below replaces its description at build time only: the service's
+# own sentence links nowhere on this site, and Redoc shows the security scheme
+# only where the description asks for it (the ReDoc-Inject comment, under a
+# heading of its own, which also gives it a place in the menu), so without it
+# the page would not say how to sign in. hideHostname
+# stops every operation from showing the server's address, which is only "/".
+# The plugin quotes the bare <token> placeholder in the security scheme's
+# description, which Markdown would otherwise read as an HTML element.
+plugins:
+  - ./redocly-quote-placeholders.js
+decorators:
+  aran/quote-placeholders: on
+  info-override:
+    title: Aran REST API
+    description: |-
+      The HTTP API of an Aran deployment, the one its web client uses. Every
+      path is relative to the deployment's own address.
+
+      To sign in, send `Authorization: Bearer <token>` with every request. The
+      token is either an access token from the deployment's sign-in service or
+      a personal API token, which you create in the web client under API
+      Tokens. [Authentication](#section/Authentication) below says more.
+
+      Each operation lists the statuses it can answer. An error usually
+      carries a problem body whose `detail` is a sentence for a person. Where
+      it has an `errorCode`, that code stays the same between releases; where
+      it has none, such as a 401 with an empty body, branch on the status. The
+      Iceberg catalog's routes answer the Iceberg REST error body instead.
+      [Error codes](../../docs/reference/error-codes)
+      lists every code, and the [REST API overview](../../docs/tools/rest-api)
+      says how this reference is made.
+
+      # Authentication
+
+      <!-- ReDoc-Inject: <SecurityDefinitions> -->
+
+theme:
+  openapi:
+    hideHostname: true

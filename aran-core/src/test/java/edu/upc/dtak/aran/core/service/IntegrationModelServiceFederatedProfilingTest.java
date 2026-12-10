@@ -13,7 +13,7 @@ import edu.upc.dtak.aran.core.domain.IcebergRestRepository;
 import edu.upc.dtak.aran.core.fake.FakeGraphStore;
 import edu.upc.dtak.aran.core.fake.InMemoryDataRepositoryRepository;
 import edu.upc.dtak.aran.core.fake.InMemoryIntegrationModelRepository;
-import edu.upc.dtak.aran.core.operator.Operator;
+import edu.upc.dtak.aran.core.fake.StubOperator;
 import edu.upc.dtak.aran.core.operator.OperatorOrchestrator;
 import edu.upc.dtak.aran.core.operator.OperatorRequest;
 import edu.upc.dtak.aran.core.operator.OperatorResult;
@@ -54,22 +54,12 @@ class IntegrationModelServiceFederatedProfilingTest {
 
     private final List<OperatorRequest> profilingRequests = new CopyOnWriteArrayList<>();
 
-    private Operator stub(String id, java.util.function.Function<OperatorRequest, OperatorResult> body) {
-        return new Operator() {
-            @Override public String getOperatorId() { return id; }
-            @Override public String getDisplayName() { return "stub"; }
-            @Override public OperatorResult execute(OperatorRequest request) {
-                return body.apply(request);
-            }
-        };
-    }
-
     private IntegrationModelService service(OperatorResult profilingResult) {
         UUID draftVersionId = UUID.randomUUID();
         OperatorOrchestrator orchestrator = new OperatorOrchestrator(List.of(
-                stub("schema-integration", r -> OperatorResult.success(
+                StubOperator.of("schema-integration", r -> OperatorResult.success(
                         Map.of("draftVersionId", draftVersionId.toString()))),
-                stub("profiling", r -> {
+                StubOperator.of("profiling", r -> {
                     profilingRequests.add(r);
                     return profilingResult;
                 })));
@@ -158,9 +148,9 @@ class IntegrationModelServiceFederatedProfilingTest {
 
         UUID draftVersionId = UUID.randomUUID();
         OperatorOrchestrator orchestrator = new OperatorOrchestrator(List.of(
-                stub("schema-integration", r -> OperatorResult.success(
+                StubOperator.of("schema-integration", r -> OperatorResult.success(
                         Map.of("draftVersionId", draftVersionId.toString()))),
-                stub("profiling", r -> {
+                StubOperator.of("profiling", r -> {
                     profilingRequests.add(r);
                     return OperatorResult.success(Map.of());
                 })));

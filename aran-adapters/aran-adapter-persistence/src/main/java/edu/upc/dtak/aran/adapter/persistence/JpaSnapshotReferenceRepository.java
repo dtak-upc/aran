@@ -15,11 +15,11 @@ import org.springframework.transaction.annotation.Transactional;
 /**
  * {@link SnapshotReferenceRepository} over JPA.
  *
- * <p>One native UNION rather than three JPQL queries, because the union is the point: the caller
- * wants "is this snapshot reachable at all", and three separate answers would have to be merged
+ * <p>One native UNION rather than one JPQL query per table, because the union is the point: the
+ * caller wants "is this snapshot reachable at all", and separate answers would have to be merged
  * by a caller that could forget a source.
  *
- * <p>The three sources, and why each counts:
+ * <p>The sources, and why each counts:
  * <ul>
  *   <li>{@code dataset.snapshot_id} — the bytes a registered dataset is made of.</li>
  *   <li>{@code data_product.snapshot_id} — the materialized parquet a READY product serves.</li>
@@ -27,12 +27,15 @@ import org.springframework.transaction.annotation.Transactional;
  *       This one is arguably only a record of what was fingerprinted rather than a live claim on
  *       the bytes, and it is counted anyway: see the port for why the conservative direction is
  *       the only safe one here.</li>
+ *   <li>{@code dataset_pending_version.snapshot_id} — an uploaded file held for review. Nothing
+ *       else names it until someone applies it; left out, a file a person has yet to decide
+ *       about was counted as reclaimable.</li>
  * </ul>
  *
- * <p>Tenant scoping is explicit rather than left to {@code TenantFilterAspect}: this is a native
- * query, so Hibernate's filter does not apply to it at all. {@code dataset} carries no tenant
- * column of its own, so it is scoped through the join to {@code data_repository}, which does. A
- * mistake here leaks another tenant's ids into a decision about what may be deleted.
+ * <p>Tenant scoping is explicit in each branch of the union. {@code dataset} is scoped through the
+ * join to its {@code data_repository}'s {@code tenant_id}; it has a {@code tenant_id} of its own
+ * (V7), but nothing constrains the two to agree, so the join is kept as the check. A mistake here
+ * leaks another tenant's ids into a decision about what may be deleted.
  */
 @Repository
 @NullMarked
@@ -45,7 +48,7 @@ public class JpaSnapshotReferenceRepository implements SnapshotReferenceReposito
     @Transactional(readOnly = true)
     @SuppressWarnings("unchecked")
     public Set<String> referencedSnapshotIds(TenantContext tenant) {
-        UUID tenantId = UUID.fromString(tenant.value());
+        UUID tenantId = tenant.uuid();
 
         List<String> rows = entityManager.createNativeQuery("""
                 SELECT d.snapshot_id
@@ -60,6 +63,10 @@ public class JpaSnapshotReferenceRepository implements SnapshotReferenceReposito
                 SELECT f.snapshot_id
                   FROM dataset_schema_fingerprint f
                  WHERE f.tenant_id = :tenantId AND f.snapshot_id IS NOT NULL
+                UNION
+                SELECT p.snapshot_id
+                  FROM dataset_pending_version p
+                 WHERE p.tenant_id = :tenantId
                 """)
                 .setParameter("tenantId", tenantId)
                 .getResultList();

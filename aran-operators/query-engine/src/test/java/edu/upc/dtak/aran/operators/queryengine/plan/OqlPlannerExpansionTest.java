@@ -2,9 +2,9 @@ package edu.upc.dtak.aran.operators.queryengine.plan;
 
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.spi.ILoggingEvent;
-import ch.qos.logback.core.read.ListAppender;
+import edu.upc.dtak.aran.core.domain.ColumnProfiles;
+import edu.upc.dtak.aran.core.testing.LogCapture;
 import edu.upc.dtak.aran.operators.queryengine.MappingCatalog;
-import edu.upc.dtak.aran.operators.queryengine.oql.OqlParser;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.Union;
 import org.apache.calcite.rel.type.RelDataType;
@@ -18,12 +18,12 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
-import org.slf4j.LoggerFactory;
 
 import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
 
+import static edu.upc.dtak.aran.operators.queryengine.plan.PlannerTestSupport.lower;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -124,56 +124,24 @@ class OqlPlannerExpansionTest {
      */
     @BeforeEach
     void forgetPreviousExpansionWarnings() {
-        OqlPlanner.resetExpansionWarningDedup();
-    }
-
-    private static RelNode lower(MappingCatalog catalog, String oql) {
-        return lower(catalog, Map.of(), oql);
-    }
-
-    private static RelNode lower(MappingCatalog catalog, Map<String, List<String>> enforced,
-                                 String oql) {
-        return new OqlPlanner(catalog, enforced).lower(OqlParser.parse(oql));
+        WrapperExpansion.resetExpansionWarningDedup();
     }
 
     private static String shape(MappingCatalog catalog, String oql) {
         return PlanShape.of(lower(catalog, oql)).toCompactString();
     }
 
-    /** Runs {@code body} with {@link OqlPlanner}'s WARNs captured. */
-    private static List<ILoggingEvent> capturingPlannerWarnings(Runnable body) {
-        ch.qos.logback.classic.Logger logger =
-                (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(OqlPlanner.class);
-        ListAppender<ILoggingEvent> captured = new ListAppender<>();
-        captured.start();
-        logger.addAppender(captured);
-        try {
-            body.run();
-        } finally {
-            logger.detachAppender(captured);
-            captured.stop();
-        }
-        return captured.list;
-    }
-
-    private static void assertWarned(List<ILoggingEvent> events, String... fragments) {
-        assertThat(events).anySatisfy(event -> {
-            assertThat(event.getLevel()).isEqualTo(Level.WARN);
-            assertThat(event.getFormattedMessage()).contains(fragments);
-        });
-    }
-
     /** Asserts {@code oql} still plans over the opaque {@code u_} view, and warns why. */
     private static void assertFallsBackToOpaqueWithWarning(
             Supplier<MappingCatalog> catalog, String... fragments) {
         String[] shapeHolder = new String[1];
-        List<ILoggingEvent> events =
-                capturingPlannerWarnings(() -> shapeHolder[0] = shape(catalog.get(), ONE_TITLE));
+        List<ILoggingEvent> events = LogCapture.capture(WrapperExpansion.class,
+                () -> shapeHolder[0] = shape(catalog.get(), ONE_TITLE));
 
         assertThat(shapeHolder[0])
                 .as("a member that cannot be expanded is scanned exactly as it always was")
                 .isEqualTo(shape(catalogOf(artSource(GENERATED_WRAPPER, "OPAQUE")), ONE_TITLE));
-        assertWarned(events, fragments);
+        LogCapture.assertWarned(events, fragments);
     }
 
     // ── Step 2 (a): an EXPANDED member plans through its src_ relation ──────────
@@ -320,11 +288,7 @@ class OqlPlannerExpansionTest {
 
     /** A {@code ColumnProfile} carrying only the two fields {@link SrcTable} reads. */
     private static edu.upc.dtak.aran.core.domain.ColumnProfile profile(String columnName, long ndv) {
-        return new edu.upc.dtak.aran.core.domain.ColumnProfile(
-                java.util.UUID.randomUUID(), java.util.UUID.randomUUID(), columnName, 0, "VARCHAR",
-                ndv, null, 0.0, 0.0, 0.0, 0L, 0L, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-                0, 0, 0.0, 0L, 0, 0, 0.0, 0.0, null, null, false, false,
-                List.of(), List.of());
+        return ColumnProfiles.column(columnName).cardinality(ndv).build();
     }
 
     private static java.util.Set<Object> clustersIn(RelNode rel, java.util.Set<Object> found) {
@@ -398,31 +362,31 @@ class OqlPlannerExpansionTest {
         Map<String, List<String>> enforced = Map.of(ARTWORKS, List.of("year > 1900"));
 
         String[] compact = new String[1];
-        List<ILoggingEvent> events = capturingPlannerWarnings(() ->
+        List<ILoggingEvent> events = LogCapture.capture(WrapperExpansion.class, () ->
                 compact[0] = PlanShape.of(lower(catalog, enforced, ONE_TITLE)).toCompactString());
 
         assertThat(compact[0]).contains("SCAN[u_art_Artworks]").doesNotContain("src_art");
-        assertWarned(events, "art", "enforces 1 denial constraint(s)");
+        LogCapture.assertWarned(events, "art", "enforces 1 denial constraint(s)");
     }
 
     @Test
     @DisplayName("a constraint the planner cannot even parse still keeps the member opaque — the"
             + " count that matters is the enforced one, not the parsed one")
     void anUnparseableConstraintStillKeepsTheMemberOpaque() {
-        // parseEnforced drops what it cannot lower, on the grounds that a dropped constraint costs
-        // only estimate quality — true, because the view body still enforces it. That reasoning
-        // inverts here: if expansion consulted the parsed constraints it would see none, expand,
-        // and read straight past a filter that is very much still being applied.
+        // EnforcedConstraints.parse drops what it cannot lower, on the grounds that a dropped
+        // constraint costs only estimate quality — true, because the view body still enforces it.
+        // That reasoning inverts here: if expansion consulted the parsed constraints it would see
+        // none, expand, and read straight past a filter that is very much still being applied.
         MappingCatalog catalog = catalogOf(artSource(GENERATED_WRAPPER, "EXPANDED"));
         Map<String, List<String>> enforced =
                 Map.of(ARTWORKS, List.of("year >>> not_parseable ((("));
 
         String[] compact = new String[1];
-        List<ILoggingEvent> events = capturingPlannerWarnings(() ->
+        List<ILoggingEvent> events = LogCapture.capture(WrapperExpansion.class, () ->
                 compact[0] = PlanShape.of(lower(catalog, enforced, ONE_TITLE)).toCompactString());
 
         assertThat(compact[0]).contains("SCAN[u_art_Artworks]").doesNotContain("src_art");
-        assertWarned(events, "art", "enforces 1 denial constraint(s)");
+        LogCapture.assertWarned(events, "art", "enforces 1 denial constraint(s)");
     }
 
     @Test
@@ -432,7 +396,7 @@ class OqlPlannerExpansionTest {
         MappingCatalog catalog = catalogOf(artSource(GENERATED_WRAPPER, "EXPANDED"));
         Map<String, List<String>> enforced = Map.of(ARTWORKS, List.of("year > 1900"));
 
-        List<ILoggingEvent> events = capturingPlannerWarnings(() -> {
+        List<ILoggingEvent> events = LogCapture.capture(WrapperExpansion.class, () -> {
             lower(catalog, enforced, ONE_TITLE);
             lower(catalog, enforced, ONE_TITLE);
             lower(catalog, enforced, ONE_TITLE);
@@ -460,11 +424,11 @@ class OqlPlannerExpansionTest {
                 "art2", "SELECT * FROM ${SNAPSHOT}", Map.of(P_TITLE, S_TITLE, P_YEAR, S_YEAR), 200L);
 
         String[] compact = new String[1];
-        List<ILoggingEvent> events = capturingPlannerWarnings(
+        List<ILoggingEvent> events = LogCapture.capture(WrapperExpansion.class,
                 () -> compact[0] = shape(catalogOf(expanded, opaque), ONE_TITLE));
 
         assertThat(compact[0]).contains("SCAN[u_art_Artworks]").doesNotContain("src_art");
-        assertWarned(events, "art", "does not supply column", P_YEAR);
+        LogCapture.assertWarned(events, "art", "does not supply column", P_YEAR);
     }
 
     /**
@@ -489,7 +453,7 @@ class OqlPlannerExpansionTest {
             // The one type buildDdl writes NO cast for — a mapped text column is a bare reference
             // and an unmapped one a bare NULL. There is no rendering to compare, so its exclusion
             // is a different fact, pinned by the bare-reference and unsupplied-column tests.
-            assertThat(OqlPlanner.REPRODUCIBLE_CAST_TYPES).doesNotContain(type);
+            assertThat(WrapperExpansion.REPRODUCIBLE_CAST_TYPES).doesNotContain(type);
             return;
         }
 
@@ -503,7 +467,7 @@ class OqlPlannerExpansionTest {
         // expansion emits is character-for-character the cast buildDdl writes into the u_ view.
         // Phase 4 harvesting real precision/scale changes duckType(DECIMAL) — this fails then,
         // rather than the two drifting apart silently.
-        if (OqlPlanner.REPRODUCIBLE_CAST_TYPES.contains(type)) {
+        if (WrapperExpansion.REPRODUCIBLE_CAST_TYPES.contains(type)) {
             assertThat(sql)
                     .as("%s is expandable, so its cast must render exactly as buildDdl writes it",
                             type)
@@ -554,11 +518,11 @@ class OqlPlannerExpansionTest {
                 Map.of("title", S_TITLE, "year", S_YEAR), "EXPANDED");
 
         String[] compact = new String[1];
-        List<ILoggingEvent> events = capturingPlannerWarnings(
+        List<ILoggingEvent> events = LogCapture.capture(WrapperExpansion.class,
                 () -> compact[0] = shape(catalogOf(unaligned), ONE_TITLE));
 
         assertThat(compact[0]).contains("SCAN[u_art_Artworks]").doesNotContain("src_art");
-        assertWarned(events, "art", "optimized away as redundant", S_YEAR);
+        LogCapture.assertWarned(events, "art", "optimized away as redundant", S_YEAR);
     }
 
     @Test
@@ -595,8 +559,8 @@ class OqlPlannerExpansionTest {
 
     /**
      * A wrapper whose SQL carries an {@code ORDER BY} plans to Sort-over-Project-over-Scan, which
-     * exercises {@link OqlPlanner#adopt}'s {@code Sort} branch — untested until now, since every
-     * other fixture in this class plans to Project-over-Scan, or (for
+     * exercises {@link WrapperExpansion#adopt}'s {@code Sort} branch — untested until now, since
+     * every other fixture in this class plans to Project-over-Scan, or (for
      * {@link #unrebuildableWrapperShapeFallsBackToOpaque}) an Aggregate that never reaches
      * {@code adopt} at all.
      *

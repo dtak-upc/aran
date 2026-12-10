@@ -3,7 +3,6 @@ package edu.upc.dtak.aran.core.source.engines;
 import edu.upc.dtak.aran.core.domain.RelationalDatabaseRepository;
 import edu.upc.dtak.aran.core.source.FederatedScan;
 import edu.upc.dtak.aran.core.source.RelationalEngine;
-import edu.upc.dtak.aran.core.util.Names;
 import java.util.List;
 import java.util.Optional;
 import org.jspecify.annotations.NullMarked;
@@ -77,29 +76,16 @@ public class MySqlEngine implements RelationalEngine {
      * {@code src_}/{@code w_}/{@code int_} stack, verify-wrapper's {@code COUNT(*)} fingerprint,
      * freyja's {@code snapshot}. Filter and projection pushdown are unaffected. Pinned by the
      * aggregate test in {@code AbstractFederatedMySqlFamilyIT}.
+     *
+     * <p>No connect timeout: the extension's connection grammar refuses {@code connect_timeout}
+     * ("expected options are host, user, passwd, db, port, socket" on DuckDB 1.5.5) and has no
+     * setting for one, so a MySQL or MariaDB source that does not answer waits for the operating
+     * system to give up on the connection.
      */
     @Override
     public Optional<FederatedScan> federatedScan(RelationalDatabaseRepository repo, String table) {
-        String alias = FederatedScan.attachAlias(repo.id());
-        String secret = "aran_mysql_" + repo.id().toString().replace("-", "");
-        return Optional.of(FederatedScan.attachedCatalog("mysql", alias,
-                alias + "." + Names.sqlIdentifier(repo.database()) + "." + Names.sqlIdentifier(table),
-                List.of(
-                        "SET mysql_aggregate_pushdown_enabled=false",
-                        // TEMPORARY is the default today; spelled out because a PERSISTENT
-                        // secret would write the password under ~/.duckdb.
-                        "CREATE OR REPLACE TEMPORARY SECRET " + secret + " (TYPE mysql"
-                                + ", HOST '" + literal(repo.host()) + '\''
-                                + ", PORT " + repo.port()
-                                + ", DATABASE '" + literal(repo.database()) + '\''
-                                + ", USER '" + literal(repo.username()) + '\''
-                                + ", PASSWORD '" + literal(repo.password()) + "')",
-                        "ATTACH IF NOT EXISTS '' AS " + alias
-                                + " (TYPE mysql, SECRET " + secret + ", READ_ONLY)")));
-    }
-
-    private static String literal(@Nullable String value) {
-        return Names.sqlLiteral(value == null ? "" : value);
+        return Optional.of(AttachedCatalogScan.of("mysql", "aran_mysql_", repo, repo.database(),
+                table, List.of("SET mysql_aggregate_pushdown_enabled=false"), ""));
     }
 
     /** No native lake path; the generic JDBC extract is what MySQL gets. */

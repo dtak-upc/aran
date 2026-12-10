@@ -58,6 +58,15 @@ final class AranCursor implements AutoCloseable {
     /** What a client gets when it does not ask for a specific fetch size. */
     static final int DEFAULT_FETCH_SIZE = 100;
 
+    /**
+     * The most rows one frame holds, whatever fetch size the client asks for. A frame is built
+     * whole in the heap before it is serialised, so without a ceiling a client that sets a fetch
+     * size of a billion turns the cursor back into "load the entire result into memory". A
+     * smaller frame costs the client only another round trip: it is not marked done, so the
+     * client fetches again until the result is exhausted.
+     */
+    static final int MAX_FRAME_ROWS = 10_000;
+
     private final Path parquet;
     private final Connection duckdb;
     private final Statement statement;
@@ -109,7 +118,7 @@ final class AranCursor implements AutoCloseable {
     }
 
     /**
-     * The next {@code maxRows} rows, as a frame.
+     * The next {@code maxRows} rows, as a frame, at most {@link #MAX_FRAME_ROWS} of them.
      *
      * <p>A frame that fills exactly is never marked done even when the result happens to end
      * there: proving it would need a row this fetch cannot deliver, so the client learns it from
@@ -119,7 +128,7 @@ final class AranCursor implements AutoCloseable {
         if (closed) {
             throw new SQLException("statement is closed");
         }
-        int limit = maxRows <= 0 ? DEFAULT_FETCH_SIZE : maxRows;
+        int limit = maxRows <= 0 ? DEFAULT_FETCH_SIZE : Math.min(maxRows, MAX_FRAME_ROWS);
         long frameOffset = delivered;
 
         List<Object> batch = new ArrayList<>(Math.min(limit, 1024));

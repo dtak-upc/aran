@@ -7,30 +7,28 @@ import edu.upc.dtak.aran.core.licensing.LicenseService;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
 import edu.upc.dtak.aran.core.licensing.LicenseExpiredException;
 import org.jspecify.annotations.NullMarked;
+import org.jspecify.annotations.Nullable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 /**
- * Application service for {@link Project}s — the use-case layer that sits
- * between the web controllers and the persistence ports.
+ * Application service for {@link Project}s, and the implementation of {@link ProjectAccess}: the
+ * one place that decides who reads, changes and manages a project.
  *
- * <p>This is where the authorization rules and the transactional invariants
- * live, deliberately, so they hold no matter which transport calls in:
+ * <p>The rules hold no matter which transport calls in:
  * <ul>
  *   <li><b>creator is server-set</b> — {@code createdBy} comes from the
  *       {@link AuthenticatedUser}, never from the request;</li>
- *   <li><b>creator-sees-own-project invariant</b> — creating a project also
- *       inserts the creator's {@link ProjectMember} row, in the
- *       <em>same transaction</em>;</li>
- *   <li><b>visibility on reads</b> — every read goes through the
- *       membership-aware repository methods, so a user can only ever see
- *       projects they have a {@code ProjectMember} row for;</li>
+ *   <li><b>the creator is the project's admin</b> — creating a project also inserts the creator's
+ *       {@link ProjectMember} row as {@link ProjectRole#ADMIN}, in the <em>same transaction</em>;</li>
+ *   <li><b>a project keeps an admin</b> — removing or demoting its last one is refused;</li>
  *   <li><b>cross-tenant isolation on writes</b> — any user id taken from a
  *       request body (e.g. when adding a project member) is verified to have
  *       a {@link Membership} in the caller's tenant
@@ -40,11 +38,8 @@ import org.springframework.transaction.annotation.Transactional;
  *   <li><b>license gates on mutations</b> — every mutating method passes
  *       through {@link LicenseService}: a read-only-mode check first, then
  *       the relevant quota gate (project limit on create, no quota on
- *       member-add since the user already counted against {@code maxUsers}
+ *       member changes since the user already counted against {@code maxUsers}
  *       when their membership was inserted).</li>
- *   <li><b>tenant-role gates on sharing</b> — {@link #addMember} requires the
- *       caller to be a tenant {@code OWNER}. Listing, creating, viewing
- *       projects remain open to any tenant {@code MEMBER}.</li>
  * </ul>
  */
 @Service
@@ -64,9 +59,13 @@ public class ProjectService implements ProjectAccess {
         this.licensing = licensing;
     }
 
+    /** A readable project with the caller's effective role in it — the project list's rows. */
+    public record ReadableProject(Project project, EffectiveRole myRole) {
+    }
+
     /**
      * Create a project within the caller's current tenant and add the caller
-     * as its first member — atomically.
+     * as its admin — atomically.
      *
      * @param caller      the resolved, tenant-scoped caller
      * @param name        project name (must be non-blank)
@@ -84,7 +83,7 @@ public class ProjectService implements ProjectAccess {
         licensing.requireMutationsAllowed(caller);
         licensing.requireWithinProjectLimit(caller);
 
-        TenantContext tenant = new TenantContext(caller.tenantId().toString());
+        TenantContext tenant = caller.tenant();
 
         Project project = projects.save(tenant, new Project(
                 UUID.randomUUID(),
@@ -99,13 +98,14 @@ public class ProjectService implements ProjectAccess {
                 0
         ));
 
-        // Invariant: the creator can always see their own project. Same
-        // transaction as the save above — either both land or neither does.
+        // Same transaction as the save above: a project without its admin is one only an owner
+        // could ever manage again.
         projects.addMember(tenant, new ProjectMember(
                 UUID.randomUUID(),
                 project.id(),
                 caller.userId(),
-                Instant.now()
+                Instant.now(),
+                ProjectRole.ADMIN
         ));
 
         // Audit — also same transaction. An audit row without the action it
@@ -116,131 +116,215 @@ public class ProjectService implements ProjectAccess {
     }
 
     /**
-     * List the projects in the caller's tenant that the caller can see.
+     * Every project the caller may read, with their role in each: their own projects, and for an
+     * organization owner every project of the organization. Two reads, not one per project.
      */
     @Transactional(readOnly = true)
-    public List<Project> listVisibleProjects(AuthenticatedUser caller) {
-        TenantContext tenant = new TenantContext(caller.tenantId().toString());
-        return projects.findAllVisibleToUser(tenant, caller.userId());
+    public List<ReadableProject> listReadableProjects(AuthenticatedUser caller) {
+        TenantContext tenant = caller.tenant();
+        Map<UUID, ProjectRole> roles = projects.findMembershipsOf(tenant, caller.userId()).stream()
+                .collect(Collectors.toMap(ProjectMember::projectId, ProjectMember::role));
+        List<Project> readable = caller.canAdministerTenant()
+                ? projects.findAll(tenant)
+                : projects.findAllVisibleToUser(tenant, caller.userId());
+        return readable.stream()
+                .map(p -> new ReadableProject(p, effective(roles.get(p.id()))))
+                .toList();
     }
 
     /**
-     * Fetch a single project the caller can see, or throw.
+     * Every project of the caller's organization under its handle. Built over all of them, not
+     * the caller's readable ones, so the handle a member sees is the one an owner sees.
+     */
+    @Transactional(readOnly = true)
+    public ProjectHandles handles(AuthenticatedUser caller) {
+        return ProjectHandles.of(projects.findAll(caller.tenant()));
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public Set<UUID> readableProjectIds(AuthenticatedUser caller) {
+        TenantContext tenant = caller.tenant();
+        List<Project> readable = caller.canAdministerTenant()
+                ? projects.findAll(tenant)
+                : projects.findAllVisibleToUser(tenant, caller.userId());
+        return readable.stream().map(Project::id).collect(Collectors.toUnmodifiableSet());
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public Project requireReadable(AuthenticatedUser caller, UUID projectId) {
+        return resolve(caller, projectId).project();
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public Project requireEditable(AuthenticatedUser caller, UUID projectId) {
+        Resolved resolved = resolve(caller, projectId);
+        ProjectRole role = resolved.role();
+        if (role != null && role.canChange()) {
+            return resolved.project();
+        }
+        throw new ProjectRoleRequiredException(role == null
+                ? "This needs the editor role in the project. As an organization owner you can read "
+                        + "it and manage its members: add yourself as an editor first."
+                : "This needs the editor role in the project. You are a viewer.");
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public Project requireAdmin(AuthenticatedUser caller, UUID projectId) {
+        Resolved resolved = resolve(caller, projectId);
+        ProjectRole role = resolved.role();
+        if (role == ProjectRole.ADMIN || caller.canAdministerTenant()) {
+            return resolved.project();
+        }
+        throw new ProjectRoleRequiredException("This needs the admin role in the project. You are "
+                + (role == ProjectRole.EDITOR ? "an editor." : "a viewer."));
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public EffectiveRole roleOf(AuthenticatedUser caller, UUID projectId) {
+        return effective(resolve(caller, projectId).role());
+    }
+
+    /** The project and the caller's member role in it (null for an owner who is not a member). */
+    private record Resolved(Project project, @Nullable ProjectRole role) {
+    }
+
+    /**
+     * The project when the caller may read it: as a member, or as an organization owner.
      *
-     * @throws ResourceNotFoundException if the project does not exist in the
-     *         tenant <em>or</em> exists but the caller has no
-     *         {@link ProjectMember} row for it — the two cases are
-     *         deliberately indistinguishable to the caller.
+     * @throws ResourceNotFoundException otherwise — in the same words whether the project does not
+     *         exist or exists and is not the caller's to read
      */
-    @Override
-    @Transactional(readOnly = true)
-    public Project getVisibleProject(AuthenticatedUser caller, UUID projectId) {
-        TenantContext tenant = new TenantContext(caller.tenantId().toString());
-        return projects.findVisibleToUser(tenant, projectId, caller.userId())
-                .orElseThrow(() -> new ResourceNotFoundException(
-                        "project not found: " + projectId));
+    private Resolved resolve(AuthenticatedUser caller, UUID projectId) {
+        TenantContext tenant = caller.tenant();
+        Project project = projects.findById(tenant, projectId).orElse(null);
+        ProjectRole role = project == null ? null
+                : projects.findMember(tenant, projectId, caller.userId()).map(ProjectMember::role).orElse(null);
+        if (project == null || (role == null && !caller.canAdministerTenant())) {
+            throw new ResourceNotFoundException("project not found: " + projectId);
+        }
+        return new Resolved(project, role);
     }
 
-    @Override
-    @Transactional(readOnly = true)
-    public Set<UUID> visibleProjectIds(AuthenticatedUser caller) {
-        return listVisibleProjects(caller).stream().map(Project::id)
-                .collect(Collectors.toUnmodifiableSet());
+    /** A member role as the caller's effective role; no role is how an owner outside reads. */
+    private static EffectiveRole effective(@Nullable ProjectRole role) {
+        return role == null ? EffectiveRole.OWNER_NOT_MEMBER : EffectiveRole.valueOf(role.name());
     }
 
     /**
-     * Grant another user visibility of a project the caller can see.
+     * Add a member to a project with a role.
      *
      * <p>Authorization (in order of cheapness, each failing fast):
      * <ol>
      *   <li>License must allow mutations (not expired / suspended).</li>
-     *   <li>Caller must be a tenant {@code OWNER}. Sharing is a tenant-
-     *       administration action; tenant {@code MEMBER}s use projects but do
-     *       not grant access. This is the most-common-in-industry rule for a
-     *       two-role model; per-project roles ({@code EDITOR}/{@code VIEWER})
-     *       are the natural future extension if the team grows.</li>
-     *   <li>Caller must themselves be a member of the project — you cannot
-     *       share what you cannot see.</li>
+     *   <li>The caller must be an admin of the project or an organization owner
+     *       ({@link #requireAdmin}).</li>
      *   <li>The target user must hold a {@link Membership}
      *       in the caller's tenant — prevents granting access to users from
      *       other tenants or to fabricated ids. Reported as 404 (not 403) so
      *       the caller cannot probe which user ids exist in the tenant.</li>
      * </ol>
      *
+     * <p>Adding someone who is already a member changes nothing and answers their stored row, role
+     * included: a role is changed with {@link #setMemberRole}, never as a side effect of an add.
+     *
      * <p>Note there is <em>no</em> {@code requireWithinUserLimit} call here:
      * adding a project member does not add a tenant user. The quota fires
      * when a tenant {@code Membership} is inserted (see
      * {@code TenantAdminService}), not when project membership is granted.
      *
-     * @throws LicenseExpiredException     if the tenant is in read-only mode
-     * @throws AccessDeniedException                              if the caller is not a tenant OWNER
-     * @throws ResourceNotFoundException                          if the project is not visible to the caller,
-     *                                                            or the target user has no membership in the tenant
+     * @throws LicenseExpiredException      if the tenant is in read-only mode
+     * @throws ProjectRoleRequiredException if the caller reads the project and may not manage it
+     * @throws ResourceNotFoundException    if the caller may not read the project, or the target
+     *                                      user has no membership in the tenant
      */
     @Transactional
-    public ProjectMember addMember(AuthenticatedUser caller, UUID projectId, UUID newMemberUserId) {
-        // 1. License gate — fail fast on commercial reasons before any DB read.
+    public ProjectMember addMember(AuthenticatedUser caller, UUID projectId, UUID newMemberUserId,
+                                   ProjectRole role) {
         licensing.requireMutationsAllowed(caller);
+        TenantContext tenant = caller.tenant();
+        requireAdmin(caller, projectId);
 
-        // 2. Tenant-role gate — only OWNER may share projects.
-        if (!caller.canAdministerTenant()) {
-            throw new AccessDeniedException(
-                    "only tenant OWNERs may add members to a project");
-        }
-
-        TenantContext tenant = new TenantContext(caller.tenantId().toString());
-
-        // 3. Caller must be able to see the project to share it.
-        getVisibleProject(caller, projectId);
-
-        // 4. Cross-tenant isolation — the target user must belong to the
-        //    caller's tenant. 404 (not 403) so callers cannot probe user ids.
         tenants.findMembership(newMemberUserId, caller.tenantId())
                 .orElseThrow(() -> new ResourceNotFoundException(
-                        "user is not a member of this tenant: " + newMemberUserId));
+                        "user is not a member of this organization: " + newMemberUserId));
 
+        ProjectMember existing = projects.findMember(tenant, projectId, newMemberUserId).orElse(null);
+        if (existing != null) {
+            return existing;
+        }
         ProjectMember added = projects.addMember(tenant, new ProjectMember(
                 UUID.randomUUID(),
                 projectId,
                 newMemberUserId,
-                Instant.now()
+                Instant.now(),
+                role
         ));
 
-        audit.projectMemberAdded(caller, projectId, newMemberUserId);
+        audit.projectMemberAdded(caller, projectId, newMemberUserId, role);
         return added;
     }
 
     /**
-     * Take a user's visibility of a project away — the reverse of {@link #addMember}, under the
-     * same gates (audit J1-F4: an owner could grant access from no UI and revoke it from none).
+     * Change a member's role, under {@link #addMember}'s gates.
      *
-     * <p><b>The last member cannot be removed.</b> Visibility <em>is</em> membership, so a project
-     * with no members is invisible to everyone — owners included, since {@link #addMember}
-     * requires the caller to see the project first. Nothing could ever reach it again.
+     * @throws ResourceNotFoundException if the user is not a member of the project
+     * @throws ConflictException         {@code LAST_PROJECT_ADMIN} when it would demote the
+     *                                   project's last admin
+     */
+    @Transactional
+    public ProjectMember setMemberRole(AuthenticatedUser caller, UUID projectId, UUID memberUserId,
+                                       ProjectRole role) {
+        licensing.requireMutationsAllowed(caller);
+        TenantContext tenant = caller.tenant();
+        // Locked before any member row is read: a row read first stays in this transaction as it
+        // was, so a concurrent demotion (of the caller or of the other admin) would go unseen.
+        projects.lockForMemberChange(tenant, projectId);
+        requireAdmin(caller, projectId);
+
+        List<ProjectMember> members = projects.findMembers(tenant, projectId);
+        ProjectMember member = members.stream().filter(m -> m.userId().equals(memberUserId))
+                .findFirst()
+                .orElseThrow(() -> new ResourceNotFoundException(
+                        "user is not a member of this project: " + memberUserId));
+        if (member.role() == role) {
+            return member;
+        }
+        if (member.role() == ProjectRole.ADMIN) {
+            requireAnotherAdmin(members, memberUserId);
+        }
+        projects.setRole(tenant, projectId, memberUserId, role);
+        audit.projectMemberRoleChanged(caller, projectId, memberUserId, member.role(), role);
+        return new ProjectMember(member.id(), member.projectId(), member.userId(), member.addedAt(), role);
+    }
+
+    /**
+     * Remove a member from a project, under {@link #addMember}'s gates.
      *
-     * @throws AccessDeniedException     if the caller is not a tenant OWNER
-     * @throws ResourceNotFoundException if the project is not visible to the caller, or the user
-     *                                   is not one of its members
-     * @throws IllegalArgumentException  if the user is the project's only member
+     * @throws ResourceNotFoundException if the user is not a member of the project
+     * @throws ConflictException         {@code LAST_PROJECT_ADMIN} when it would remove the
+     *                                   project's last admin
      */
     @Transactional
     public void removeMember(AuthenticatedUser caller, UUID projectId, UUID memberUserId) {
         licensing.requireMutationsAllowed(caller);
-        if (!caller.canAdministerTenant()) {
-            throw new AccessDeniedException(
-                    "only tenant OWNERs may remove members from a project");
-        }
-        TenantContext tenant = new TenantContext(caller.tenantId().toString());
-        getVisibleProject(caller, projectId);
+        TenantContext tenant = caller.tenant();
+        // Locked before any member row is read: a row read first stays in this transaction as it
+        // was, so a concurrent demotion (of the caller or of the other admin) would go unseen.
+        projects.lockForMemberChange(tenant, projectId);
+        requireAdmin(caller, projectId);
 
         List<ProjectMember> members = projects.findMembers(tenant, projectId);
-        if (members.stream().noneMatch(m -> m.userId().equals(memberUserId))) {
-            throw new ResourceNotFoundException(
-                    "user is not a member of this project: " + memberUserId);
-        }
-        if (members.size() <= 1) {
-            throw new IllegalArgumentException("this is the project's only member; a project "
-                    + "nobody belongs to is invisible to everyone, owners included");
+        ProjectMember member = members.stream().filter(m -> m.userId().equals(memberUserId))
+                .findFirst()
+                .orElseThrow(() -> new ResourceNotFoundException(
+                        "user is not a member of this project: " + memberUserId));
+        if (member.role() == ProjectRole.ADMIN) {
+            requireAnotherAdmin(members, memberUserId);
         }
 
         projects.removeMember(tenant, projectId, memberUserId);
@@ -248,14 +332,28 @@ public class ProjectService implements ProjectAccess {
     }
 
     /**
-     * List the members of a project the caller can see.
+     * A project keeps an admin: without one only an owner could manage it, and a member asking
+     * who to turn to would have nobody in the project to ask.
+     */
+    private static void requireAnotherAdmin(List<ProjectMember> members, UUID leavingAdmin) {
+        boolean another = members.stream()
+                .anyMatch(m -> m.role() == ProjectRole.ADMIN && !m.userId().equals(leavingAdmin));
+        if (!another) {
+            throw new ConflictException(ConflictException.LAST_PROJECT_ADMIN,
+                    "This is the project's last admin. Make another member an admin first. "
+                            + "Nothing was changed.");
+        }
+    }
+
+    /**
+     * List the members of a project the caller may read, each with their role.
      *
-     * @throws ResourceNotFoundException if the project is not visible to the caller
+     * @throws ResourceNotFoundException if the caller may not read the project
      */
     @Transactional(readOnly = true)
     public List<ProjectMember> listMembers(AuthenticatedUser caller, UUID projectId) {
-        TenantContext tenant = new TenantContext(caller.tenantId().toString());
-        getVisibleProject(caller, projectId);
+        TenantContext tenant = caller.tenant();
+        requireReadable(caller, projectId);
         return projects.findMembers(tenant, projectId);
     }
 }

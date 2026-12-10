@@ -11,8 +11,12 @@ import java.util.Optional;
 import org.jspecify.annotations.NullMarked;
 
 /**
- * The tenant's data products as SQL tables — the registry view behind the JDBC {@code products}
- * schema.
+ * One project's data products as SQL tables — the registry view behind the {@code products}
+ * schema of that project's JDBC catalog and its Iceberg warehouse.
+ *
+ * <p>Built from one project's products only ({@code DataProductService.catalog}, and the query
+ * engine over the same registry): a statement reads one project, so a name another project's
+ * product claimed must not move this one's.
  *
  * <p>This is the whole of the naming contract, in one place, because two modules read it: the JDBC
  * metadata (aran-application) lists these tables, and the query engine (aran-operators) registers
@@ -23,9 +27,8 @@ import org.jspecify.annotations.NullMarked;
  *
  * <p>A product name is free text ({@code "Papers per year (2024)"}); a SQL table name is not. The
  * name is therefore normalised to {@code [A-Za-z0-9_]}, prefixed if it would otherwise start with
- * a digit, and — because {@code data_product} is unique per <em>project</em> while this catalog is
- * per <em>tenant</em> — disambiguated with a suffix from the product id when two products in
- * different projects normalise to the same thing. Order is by creation, so the mapping is stable:
+ * a digit, and disambiguated with a suffix from the product id when two of the project's products
+ * normalise to the same thing ({@code "Sales 2024"} and {@code "Sales_2024"}). Order is by creation, so the mapping is stable:
  * adding a product never renames an existing table.
  *
  * <p>{@link Names#sqlName} is deliberately <em>not</em> reused: it strips everything before the
@@ -41,9 +44,6 @@ import org.jspecify.annotations.NullMarked;
  */
 @NullMarked
 public final class ProductCatalog {
-
-    /** How much of the product id disambiguates a collision. Enough to be unique, short enough to type. */
-    private static final int SUFFIX_LENGTH = 8;
 
     /**
      * The graph-tier view-name prefixes a product name must not shadow. A VIRTUAL product's
@@ -105,23 +105,15 @@ public final class ProductCatalog {
     }
 
     private static String uniqueName(DataProduct product, Map<String, DataProduct> claimed) {
-        String base = normalise(product.name());
-        if (!claimed.containsKey(base.toLowerCase(Locale.ROOT))) {
-            return base;
-        }
-        String id = product.id().toString().replace("-", "");
-        for (int length = SUFFIX_LENGTH; length <= id.length(); length++) {
-            String candidate = base + "_" + id.substring(0, length);
-            if (!claimed.containsKey(candidate.toLowerCase(Locale.ROOT))) {
-                return candidate;
-            }
-        }
-        throw new IllegalStateException("could not derive a unique table name for product " + product.id());
+        return CatalogNames.firstFree(normalise(product.name()),
+                        product.id().toString().replace("-", ""), claimed.keySet())
+                .orElseThrow(() -> new IllegalStateException(
+                        "could not derive a unique table name for product " + product.id()));
     }
 
     /**
      * The table name a product called {@code productName} is served under when no earlier product
-     * in the tenant claims it — the name before any collision suffix. A caller that promises the
+     * in the project claims it — the name before any collision suffix. A caller that promises the
      * user the name they typed <em>is</em> the table name (a cube's star, see {@code CubeNames})
      * compares the two, and checks {@link #byName} for an earlier claimant.
      */

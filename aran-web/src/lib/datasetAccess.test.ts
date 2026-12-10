@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { accessLabel, accessNote, readsLive, renameImpact } from './datasetAccess'
+import { accessLabel, accessNote, readsLive } from './datasetAccess'
 import type { DataRepository } from '@/services/types'
 
 describe('dataset access mode (J2-F3)', () => {
@@ -12,7 +12,10 @@ describe('dataset access mode (J2-F3)', () => {
   it('says what each mode means for a query, including when the copy is used', () => {
     expect(accessNote('LIVE')).toMatch(/every query reads the source/i)
     expect(accessNote('LIVE_WITH_COPY')).toMatch(/interval refresh/i)
-    expect(accessNote('SNAPSHOT')).toMatch(/lake snapshot/i)
+    expect(accessNote('SNAPSHOT')).toMatch(/lake copy the active schema version recorded/i)
+    // A new copy is not what queries read until a rebuild that includes it is promoted.
+    expect(accessNote('SNAPSHOT')).toMatch(/after the next rebuild and promote/i)
+    expect(accessNote('SNAPSHOT')).not.toMatch(/changes only when/i)
   })
 
   it('admits not knowing, rather than guessing, for a response that carries no mode', () => {
@@ -50,22 +53,5 @@ describe('readsLive — the client mirror of SourceAccess.resolve', () => {
   it('uploads are never live, and an unknown repository is not guessed live', () => {
     expect(readsLive({ ...base, type: 'FILE_SYSTEM' }, { snapshotId: 'snap' })).toBe(false);
     expect(readsLive(undefined, { snapshotId: undefined })).toBe(false);
-  });
-});
-
-describe('renameImpact (UI-OD8)', () => {
-  it('blocks any rename of a live dataset', () => {
-    expect(renameImpact(true, 'orders', 'orders')).toBe('blocked');
-    expect(renameImpact(true, 'orders', 'orders_v2')).toBe('blocked');
-  });
-
-  it('warns — never blocks — when an upload is renamed (d1-schema-drift relies on it)', () => {
-    expect(renameImpact(false, 'acm', 'acm-renamed')).toBe('warn');
-  });
-
-  it('says nothing when the name is unchanged or empty', () => {
-    expect(renameImpact(false, 'acm', 'acm')).toBe('none');
-    expect(renameImpact(false, 'acm', ' acm ')).toBe('none');
-    expect(renameImpact(false, 'acm', '')).toBe('none');
   });
 });

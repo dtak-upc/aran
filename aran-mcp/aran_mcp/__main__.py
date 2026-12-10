@@ -12,7 +12,7 @@ import sys
 from collections.abc import Sequence
 
 from aran_client import Connection
-from aran_client.errors import AranConfigurationError, AranError
+from aran_client.errors import AranError
 
 from ._products import ProductCatalog
 from ._server import build_server
@@ -34,7 +34,7 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
                         help="An Aran API token; READ scope is sufficient [$ARAN_TOKEN]")
     parser.add_argument("--project", default=os.environ.get("ARAN_PROJECT"),
                         help=(
-                            "Only serve products from this project (id or name). "
+                            "Only serve products from this project (id, name or handle). "
                             "Narrows noise, not access — the token's tenant is the "
                             "real boundary and is enforced by Aran [$ARAN_PROJECT]"
                         ))
@@ -61,7 +61,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         connection = Connection(args.url, args.token, allow_insecure=args.allow_insecure)
-    except (AranConfigurationError, AranError) as exc:
+    except AranError as exc:
         print(f"aran-mcp: {exc}", file=sys.stderr)
         return 2
 

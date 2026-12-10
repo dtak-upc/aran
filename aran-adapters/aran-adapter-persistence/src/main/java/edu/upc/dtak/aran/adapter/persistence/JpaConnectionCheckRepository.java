@@ -28,7 +28,7 @@ class JpaConnectionCheckRepository implements ConnectionCheckRepository {
 
     @Override
     public void save(TenantContext tenant, ConnectionCheck check) {
-        UUID tenantId = tenantId(tenant);
+        UUID tenantId = tenant.uuid();
         if (!tenantId.equals(check.tenantId())) {
             throw new IllegalArgumentException(
                     "connection check belongs to tenant " + check.tenantId() + ", not " + tenantId);
@@ -39,7 +39,7 @@ class JpaConnectionCheckRepository implements ConnectionCheckRepository {
 
     @Override
     public void delete(TenantContext tenant, UUID repositoryId) {
-        jpa.findByRepositoryIdAndTenantId(repositoryId, tenantId(tenant)).ifPresent(jpa::delete);
+        jpa.findByRepositoryIdAndTenantId(repositoryId, tenant.uuid()).ifPresent(jpa::delete);
     }
 
     @Override
@@ -47,13 +47,9 @@ class JpaConnectionCheckRepository implements ConnectionCheckRepository {
         if (repositoryIds.isEmpty()) {
             return List.of();
         }
-        return jpa.findCurrentByTenantIdAndRepositoryIdIn(tenantId(tenant), repositoryIds).stream()
+        return jpa.findCurrentByTenantIdAndRepositoryIdIn(tenant.uuid(), repositoryIds).stream()
                 .map(e -> new ConnectionCheck(e.getRepositoryId(), e.getTenantId(), e.isSuccess(),
                         e.getMessage(), e.getDetails(), e.getTestedAt(), e.getTestedBy()))
                 .toList();
-    }
-
-    private static UUID tenantId(TenantContext tenant) {
-        return UUID.fromString(tenant.value());
     }
 }

@@ -28,6 +28,56 @@ import org.jspecify.annotations.NullMarked;
 @NullMarked
 public interface IcebergCatalogClient {
 
+    /**
+     * A catalog call that got no usable answer. An {@link IllegalStateException} still, so every
+     * existing catch site and its message keep working; the status and the transport's exception
+     * kinds are what let a connection test tell a refused token from a wrong address.
+     *
+     * <p>The transport exception itself is not kept: its message can quote what the far end sent,
+     * and a caller may render a whole cause chain.
+     */
+    final class CatalogCallException extends IllegalStateException {
+        private static final long serialVersionUID = 1L;
+
+        private final int httpStatus;
+        private final transient List<Class<?>> transportChain;
+        private final boolean timedOut;
+
+        /**
+         * @param httpStatus     the catalog's status, or -1 when no HTTP answer came
+         * @param transportChain the kinds of the transport exception and its causes, outermost
+         *                       first; empty when an HTTP answer came
+         */
+        public CatalogCallException(String message, int httpStatus, List<Class<?>> transportChain) {
+            this(message, httpStatus, transportChain, false);
+        }
+
+        /**
+         * @param timedOut whether the HTTP client gave up on its own deadline: said here, by the
+         *                 adapter that holds the client's exception, because the core does not
+         *                 name the HTTP client's types
+         */
+        public CatalogCallException(String message, int httpStatus, List<Class<?>> transportChain,
+                                    boolean timedOut) {
+            super(message);
+            this.httpStatus = httpStatus;
+            this.transportChain = List.copyOf(transportChain);
+            this.timedOut = timedOut;
+        }
+
+        public int httpStatus() {
+            return httpStatus;
+        }
+
+        public List<Class<?>> transportChain() {
+            return transportChain;
+        }
+
+        public boolean timedOut() {
+            return timedOut;
+        }
+    }
+
     /** One field of a table's current schema, with the Iceberg type rendered as its JSON string
      * (e.g. {@code "long"}, {@code "string"}, {@code "decimal(38,9)"}; nested types render as
      * {@code "struct"} / {@code "list"} / {@code "map"}). */
@@ -40,8 +90,16 @@ public interface IcebergCatalogClient {
      *                         {@code iceberg_scan} takes. Re-fetched at query time, never stored:
      *                         every commit to the table moves it.
      * @param fields           the current schema's top-level fields.
+     * @param directories      the directories the table's metadata says its files are under: its
+     *                         {@code location}, and {@code write.data.path} and
+     *                         {@code write.metadata.path} when its properties set them.
+     * @param manifestLists    the manifest-list file of each snapshot the metadata lists.
+     *                         These and the directories are the locations Aran can screen
+     *                         before a scan reads anything; the manifests they name are read
+     *                         by DuckDB itself.
      */
-    record IcebergTable(String metadataLocation, List<IcebergField> fields) {}
+    record IcebergTable(String metadataLocation, List<IcebergField> fields,
+                        List<String> directories, List<String> manifestLists) {}
 
     /**
      * {@code GET /v1/config} — the reachability and auth probe. Returns the catalog's merged

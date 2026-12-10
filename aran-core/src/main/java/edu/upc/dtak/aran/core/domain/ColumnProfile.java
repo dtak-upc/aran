@@ -8,14 +8,16 @@ import org.jspecify.annotations.Nullable;
 /**
  * Models the core relational profile metrics computed for a single column of a dataset.
  *
- * <p>{@code subject}/{@code classIri} are Phase 3B's discriminator for what was profiled:
- * {@code "SNAPSHOT"} (today's only real shape — Freyja over the dataset's raw snapshot, one row
- * per physical column, {@code classIri} irrelevant and left {@code null}) or
- * {@code "WRAPPER_OUTPUT"} (a row profiling one source class's resolved wrapper output instead,
- * {@code classIri} naming which class). The convenience constructor below — and the compact
- * constructor, for a canonical-shape caller that passes {@code null} — default {@code subject}
- * to {@code "SNAPSHOT"}: every pre-3B call site profiled a snapshot and nothing else, so absence
- * of the discriminator must resolve to that, never to an unmarked third state. Same discipline as
+ * <p>{@code subject}/{@code classIri} are Phase 3B's discriminator for what was profiled, one of
+ * four values: {@link #SUBJECT_SNAPSHOT} (freyja over the dataset's raw snapshot, one row per
+ * physical column, {@code classIri} left {@code null}), {@link #SUBJECT_WRAPPER_OUTPUT} (freyja
+ * over one source class's resolved wrapper output, {@code classIri} naming which class),
+ * {@link #SUBJECT_FEDERATED_LIVE} (the same, over a federated class's live binding) and
+ * {@link #SUBJECT_HARVESTED} (a relational catalog harvest's estimates, not freyja). The
+ * convenience constructor below — and the compact constructor, for a canonical-shape caller that
+ * passes {@code null} — default {@code subject} to {@code "SNAPSHOT"}: every pre-3B call site
+ * profiled a snapshot and nothing else, so absence of the discriminator must resolve to that,
+ * never to an unmarked further state. Same discipline as
  * {@code MappingCatalog.SourceView.expansionStatus} (Phase 3A).
  *
  * <p>{@code valueHashSample} is freyja's bottom-k by hash of the column's distinct values
@@ -111,7 +113,35 @@ public record ColumnProfile(
      * Profile tab read, so the UI's "not key evidence" label cannot drift from the planner's rule.
      */
     public boolean admissibleAsKeyEvidence() {
+        return admissibleAsKeyEvidence(subject);
+    }
+
+    /**
+     * The same rule for a generation that has no rows to ask — a profile run that stored no columns
+     * (an empty snapshot) still says whether its generation would have counted as key evidence.
+     */
+    public static boolean admissibleAsKeyEvidence(String subject) {
         return !SUBJECT_HARVESTED.equals(subject) && !SUBJECT_FEDERATED_LIVE.equals(subject);
+    }
+
+    /**
+     * This profile under another column name — the catalog renames freyja's physical names into
+     * the wrapper view's. Every other component is copied, {@code subject} and {@code classIri}
+     * included: a rename must never reset either.
+     */
+    public ColumnProfile withColumnName(String columnName) {
+        return new ColumnProfile(
+                id, datasetId, columnName, columnIndex, sourceType,
+                cardinality, entropy, uniqueness, incompleteness,
+                frequencyAvg, frequencyMin, frequencyMax, frequencySd, frequencyIqr,
+                valPctMin, valPctMax, valPctStd, constancy,
+                lenMaxWord, lenMinWord, lenAvgWord,
+                numberWords, wordsCntMax, wordsCntMin, wordsCntAvg, wordsCntSd,
+                firstWord, lastWord,
+                isEmpty, isBinary,
+                commonValues, commonValuesSoundex,
+                subject, classIri,
+                valueHashSample);
     }
 
     /** The shape before the value sample: a profile with no sample to estimate overlap from. */
@@ -173,6 +203,13 @@ public record ColumnProfile(
     public static final String SUBJECT_SNAPSHOT = "SNAPSHOT";
 
     /**
+     * The {@code subject} of a row freyja produced over one source class's resolved wrapper output
+     * (Phase 3B), named by property IRI and scoped by {@code classIri} — the evidence an OPAQUE
+     * class costs off, since its wrapper cannot be seen through to the snapshot's columns.
+     */
+    public static final String SUBJECT_WRAPPER_OUTPUT = "WRAPPER_OUTPUT";
+
+    /**
      * The {@code subject} of a row a relational catalog harvest produced (Phase 4B) rather than
      * freyja. Declared here, next to the discriminator's other values, and re-exported as {@code
      * HarvestedColumnProfiles.SUBJECT} — the writer — so the two cannot drift apart.
@@ -182,14 +219,14 @@ public record ColumnProfile(
     /**
      * The {@code subject} of a row freyja produced by executing the profiling suite over a
      * <em>federated class's live binding</em> (Gap 2 follow-up, per the design ruling): the
-     * wrapper-as-view is bound over the same scan queries use ({@code iceberg_scan}/{@code
-     * postgres_scan}), the profiling SQL runs against the source in place, and only aggregates
-     * cross the wire — nothing is staged to the lake, whatever the source's size. The numbers are
-     * exact over the full relation <em>at profile time</em>; they are still never eligible as key
-     * evidence, because a live source keeps moving after profiling and a stale "unique" plus a
-     * DECLARED edge would eliminate a join unsafely — the same decay argument that excludes
-     * {@link #SUBJECT_HARVESTED}. Its NDV/null-fraction/row-count evidence feeds the CBO exactly
-     * as a {@code WRAPPER_OUTPUT} row's does.
+     * wrapper-as-view is bound over the same scan queries use ({@code iceberg_scan}, or a table of
+     * a read-only attached catalog), the profiling SQL runs against the source in place, and only
+     * aggregates cross the wire — nothing is staged to the lake, whatever the source's size. The
+     * numbers are exact over the full relation <em>at profile time</em>; they are still never
+     * eligible as key evidence, because a live source keeps moving after profiling and a stale
+     * "unique" plus a DECLARED edge would eliminate a join unsafely — the same decay argument that
+     * excludes {@link #SUBJECT_HARVESTED}. Its NDV/null-fraction/row-count evidence feeds the CBO
+     * exactly as a {@link #SUBJECT_WRAPPER_OUTPUT} row's does.
      */
     public static final String SUBJECT_FEDERATED_LIVE = "FEDERATED_LIVE";
 

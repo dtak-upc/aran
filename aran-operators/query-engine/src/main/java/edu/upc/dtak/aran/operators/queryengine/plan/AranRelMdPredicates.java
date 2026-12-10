@@ -70,10 +70,11 @@ public final class AranRelMdPredicates implements MetadataHandler<BuiltInMetadat
     /**
      * Predicates every row of a {@link TableScan} satisfies.
      *
-     * <p>Ordinals need no remapping: {@link OqlPlanner} parses each constraint over the same
-     * {@link AranSchema} the query plans over, and a class's {@code int_} table and every one of
-     * its {@code u_} members expose the identical global-column vector, so {@code $n} already
-     * means the same column here as it did in the probe.
+     * <p>Ordinals need no remapping: {@link EnforcedConstraints#parse} parses each constraint over
+     * an {@link AranSchema} built from the same catalog the query plans over, and a class's
+     * {@code int_} table and every one of its {@code u_} members expose the identical
+     * global-column vector, so {@code $n} already means the same column here as it did in the
+     * probe.
      */
     public RelOptPredicateList getPredicates(TableScan scan, RelMetadataQuery mq) {
         PredicateBackedTable table = scan.getTable().unwrap(PredicateBackedTable.class);

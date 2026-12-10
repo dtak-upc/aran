@@ -3,8 +3,11 @@ package edu.upc.dtak.aran.app.config;
 import edu.upc.dtak.aran.core.domain.JobRepository;
 import edu.upc.dtak.aran.core.service.JobEventPublisher;
 import edu.upc.dtak.aran.core.service.JobService;
+import java.time.Clock;
+import java.time.Duration;
 import java.util.concurrent.Executor;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
@@ -22,7 +25,8 @@ public class JobConfig {
     @Bean
     public JobService jobService(JobRepository jobRepository,
                                  @Qualifier("taskExecutor") Executor executor,
-                                 JobEventPublisher jobEventPublisher) {
-        return new JobService(jobRepository, executor, jobEventPublisher);
+                                 JobEventPublisher jobEventPublisher,
+                                 @Value("${aran.jobs.deadline:2h}") Duration deadline) {
+        return new JobService(jobRepository, executor, jobEventPublisher, Clock.systemUTC(), deadline);
     }
 }

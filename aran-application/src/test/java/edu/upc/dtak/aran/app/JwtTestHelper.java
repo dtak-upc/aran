@@ -1,6 +1,5 @@
 package edu.upc.dtak.aran.app;
 
-import edu.upc.dtak.aran.core.domain.TenantRole;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
@@ -13,13 +12,14 @@ import org.springframework.security.test.web.servlet.request.SecurityMockMvcRequ
 /**
  * Test helper for building mock JWTs that satisfy {@link CurrentUserResolver}.
  *
- * <p>The resolver requires three claims:
+ * <p>Each token carries:
  * <ul>
- *   <li>{@code sub} — the Keycloak user subject</li>
- *   <li>{@code email} — the user's email</li>
- *   <li>{@code name} — the user's display name</li>
- *   <li>{@code tenant_id} — the active tenant UUID (as a string)</li>
- *   <li>{@code realm_access.roles} — for {@code @PreAuthorize} checks</li>
+ *   <li>{@code sub}, {@code email} and {@code name} — what the resolver reads to find or
+ *       provision the local user; it refuses a token missing either profile claim</li>
+ *   <li>{@code realm_access.roles} — flattened into authorities by {@link KeycloakRoleConverter}
+ *       for {@code @PreAuthorize} checks</li>
+ *   <li>{@code tenant_id} — read by nothing: the resolver takes the caller's tenant and role from
+ *       the seeded {@code membership} row, never from the token</li>
  * </ul>
  *
  * <p>Usage in a MockMvc test:
@@ -40,13 +40,14 @@ public final class JwtTestHelper {
     }
 
     /**
-     * A JWT for alice in the given tenant, with the OWNER role.
+     * A JWT for alice's seeded subject, with the platform-admin realm role; her tenant and OWNER
+     * role come from the dev seed's membership row, not from this token.
      * Use for any tenant-scoped request that requires a valid caller.
      */
     public static SecurityMockMvcRequestPostProcessors.JwtRequestPostProcessor
             alice(UUID tenantId) {
         return jwt(ALICE_SUBJECT, ALICE_EMAIL, ALICE_NAME,
-                tenantId, TenantRole.OWNER, List.of("platform-admin"));
+                tenantId, List.of("platform-admin"));
     }
 
     /**
@@ -61,7 +62,7 @@ public final class JwtTestHelper {
             memberUser(UUID tenantId) {
         String subject = "member-" + UUID.randomUUID();
         return jwt(subject, subject + "@example.com", "Test Member",
-                tenantId, TenantRole.MEMBER, List.of());
+                tenantId, List.of());
     }
 
     /**
@@ -74,7 +75,7 @@ public final class JwtTestHelper {
     public static SecurityMockMvcRequestPostProcessors.JwtRequestPostProcessor
             subject(String subject, UUID tenantId) {
         return jwt(subject, subject + "@example.com", "Seeded User",
-                tenantId, TenantRole.MEMBER, List.of());
+                tenantId, List.of());
     }
 
     /**
@@ -88,7 +89,8 @@ public final class JwtTestHelper {
                         .subject("no-tenant-subject")
                         .claim("email", "nobody@example.com")
                         .claim("name", "No Tenant")
-                        // No tenant_id claim → CurrentUserResolver throws AccessDeniedException
+                        // No membership row for this subject → CurrentUserResolver throws
+                        // AccessDeniedException
                         .expiresAt(Instant.now().plusSeconds(3600)));
     }
 
@@ -100,12 +102,12 @@ public final class JwtTestHelper {
             platformAdmin() {
         String subject = "platform-admin-" + UUID.randomUUID();
         return jwt(subject, subject + "@example.com", "Platform Admin",
-                UUID.randomUUID(), TenantRole.MEMBER, List.of("platform-admin"));
+                UUID.randomUUID(), List.of("platform-admin"));
     }
 
     private static SecurityMockMvcRequestPostProcessors.JwtRequestPostProcessor
             jwt(String subject, String email, String name,
-                UUID tenantId, TenantRole tenantRole, List<String> realmRoles) {
+                UUID tenantId, List<String> realmRoles) {
 
         return SecurityMockMvcRequestPostProcessors.jwt()
                 .jwt(builder -> builder

@@ -4,12 +4,15 @@ import org.apache.jena.rdf.model.Model;
 import org.apache.jena.rdf.model.ModelFactory;
 import org.apache.jena.rdf.model.Resource;
 import org.apache.jena.vocabulary.RDF;
-import org.apache.jena.vocabulary.RDFS;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 
+import static edu.upc.dtak.aran.operators.schemaintegration.TestGraphs.cls;
+import static edu.upc.dtak.aran.operators.schemaintegration.TestGraphs.dtp;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -178,21 +181,26 @@ class IriCollisionRefusalTest {
         assertThat(m.contains(m.createResource(IR_NS + "custKey"), RDF.type, joinType)).isFalse();
     }
 
-    // ── helpers ────────────────────────────────────────────────────────────────
+    @Test
+    @DisplayName("a colliding name's refusal names its alignment and the integrated class it would have minted")
+    void a_colliding_name_carries_its_ids() {
+        Model a = ModelFactory.createDefaultModel();
+        cls(a, A_NS + "Person");
+        cls(a, C_NS + "Invoice");
+        Model b = ModelFactory.createDefaultModel();
+        cls(b, B_NS + "Employee");
+        cls(b, D_NS + "Bill");
+        UUID second = UUID.randomUUID();
+        List<SchemaIntegrator.TrackedAlignment> alignments = List.of(
+                new SchemaIntegrator.TrackedAlignment(UUID.randomUUID(),
+                        new Alignment(A_NS + "Person", B_NS + "Employee", "Customer", Alignment.Type.CLASS)),
+                new SchemaIntegrator.TrackedAlignment(second,
+                        new Alignment(C_NS + "Invoice", D_NS + "Bill", "Customer", Alignment.Type.CLASS)));
 
-    private static void cls(Model m, String iri) {
-        m.add(m.createResource(iri), RDF.type, RDFS.Class);
-        m.add(m.createResource(iri), RDFS.label, local(iri));
-    }
-
-    private static void dtp(Model m, String iri, String domain) {
-        Resource p = m.createResource(iri);
-        m.add(p, RDF.type, RDF.Property);
-        m.add(p, RDFS.domain, m.createResource(domain));
-        m.add(p, RDFS.label, local(iri));
-    }
-
-    private static String local(String iri) {
-        return iri.substring(Math.max(iri.lastIndexOf('/'), iri.lastIndexOf('#')) + 1);
+        assertThatThrownBy(() -> integrator.integrate(a, b, alignments, List.of()))
+                .isInstanceOfSatisfying(MappingValidationException.class, e -> assertThat(e.detail())
+                        .containsExactlyInAnyOrderEntriesOf(Map.of(
+                                "mappingId", second.toString(),
+                                "integratedClassIri", IR_NS + "Customer")));
     }
 }

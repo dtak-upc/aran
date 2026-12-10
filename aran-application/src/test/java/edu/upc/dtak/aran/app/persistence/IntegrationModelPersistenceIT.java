@@ -216,6 +216,56 @@ class IntegrationModelPersistenceIT extends BaseIntegrationTest {
 
     @Test
     @Transactional
+    @DisplayName("V47: a compile's verdict update leaves the wrapper text and the edited flag alone")
+    void verdict_update_does_not_mark_the_row_edited() {
+        var ctx = new TenantContext(UUID.randomUUID().toString());
+        UUID projectId = provisionProject(ctx);
+        UUID tenantId = UUID.fromString(ctx.value());
+        IntegrationModel model = repo.getOrCreate(ctx, projectId);
+        UUID datasetId = provisionDataset(ctx, projectId);
+        repo.addSource(ctx, new ModelSource(UUID.randomUUID(), tenantId, model.id(),
+                datasetId, "http://ex/Venue", "SELECT \"city\" FROM ${SNAPSHOT}", null, null, false));
+
+        repo.updateWrapperVerdict(ctx, model.id(), datasetId, "http://ex/Venue", "EXPANDED", null);
+        repo.updateWrapperVerdict(ctx, model.id(), datasetId, "http://ex/NotEnrolled", "OPAQUE", "x");
+
+        assertThat(repo.load(ctx, projectId).sources())
+                .as("a verdict for a class that is not enrolled creates no row")
+                .singleElement()
+                .satisfies(s -> {
+                    assertThat(s.expansionStatus()).isEqualTo("EXPANDED");
+                    assertThat(s.wrapperSql()).isEqualTo("SELECT \"city\" FROM ${SNAPSHOT}");
+                    assertThat(s.wrapperEdited())
+                            .as("the seed is still nobody's edit, so a re-seed may follow the source")
+                            .isFalse();
+                });
+    }
+
+    @Test
+    @Transactional
+    @DisplayName("a model's rules load oldest first, whatever order the rows were written in")
+    void constraints_load_in_creation_order() {
+        var ctx = new TenantContext(UUID.randomUUID().toString());
+        UUID projectId = provisionProject(ctx);
+        UUID tenantId = UUID.fromString(ctx.value());
+        IntegrationModel model = repo.getOrCreate(ctx, projectId);
+        Instant t0 = Instant.parse("2026-01-01T00:00:00Z");
+
+        // Written newest first: without an ORDER BY the rows come back in the order of the heap,
+        // which also moves whenever a row is updated (the list jumped as each rule was enforced).
+        for (int age : new int[] {2, 0, 1}) {
+            repo.addConstraint(ctx, new edu.upc.dtak.aran.core.domain.ModelConstraint(
+                    UUID.randomUUID(), tenantId, model.id(), "http://ex/Paper", "rule_" + age + " >= 0",
+                    false, t0.plusSeconds(age), "MANUAL"));
+        }
+
+        assertThat(repo.load(ctx, projectId).constraints())
+                .extracting(edu.upc.dtak.aran.core.domain.ModelConstraint::expression)
+                .containsExactly("rule_0 >= 0", "rule_1 >= 0", "rule_2 >= 0");
+    }
+
+    @Test
+    @Transactional
     @DisplayName("V32: a constraint's origin persists and reloads, DISCOVERED and MANUAL alike")
     void constraint_origin_round_trips() {
         var ctx = new TenantContext(UUID.randomUUID().toString());
@@ -270,7 +320,7 @@ class IntegrationModelPersistenceIT extends BaseIntegrationTest {
                 .containsExactly(mapping.id());
 
         // Run lifecycle: RUNNING → DRAFT → PROMOTED.
-        IntegrationRun run = repo.startRun(ctx, model.id(), IntegrationRunMode.REBUILD, null, null);
+        IntegrationRun run = repo.startRun(ctx, model.id(), IntegrationRunMode.REBUILD, null, null, null);
         UUID versionId = UUID.randomUUID();
         repo.recordDraft(ctx, run.id(), versionId);
         repo.markRunPromoted(ctx, run.id(), versionId);
@@ -286,11 +336,60 @@ class IntegrationModelPersistenceIT extends BaseIntegrationTest {
         assertThat(repo.findMappingApplication(ctx, mapping.id()).orElseThrow().state())
                 .isEqualTo(MappingApplicationState.APPLIED);
 
-        // rebuild_required flag round-trips.
-        repo.setRebuildRequired(ctx, model.id(), true);
-        assertThat(repo.getOrCreate(ctx, projectId).rebuildRequired()).isTrue();
-        repo.setRebuildRequired(ctx, model.id(), false);
+        // V54: every counted edit adds one; the mark is set only when asked.
+        assertThat(repo.modelRebuildSeq(ctx, model.id())).isZero();
+        repo.recordModelChange(ctx, model.id(), false);
+        assertThat(repo.modelRebuildSeq(ctx, model.id())).isEqualTo(1L);
         assertThat(repo.getOrCreate(ctx, projectId).rebuildRequired()).isFalse();
+        repo.recordModelChange(ctx, model.id(), true);
+        assertThat(repo.modelRebuildSeq(ctx, model.id())).isEqualTo(2L);
+        assertThat(repo.getOrCreate(ctx, projectId).rebuildRequired()).isTrue();
+
+        // Saving the entity for another column does not put an older counter or mark back.
+        repo.setActiveIntegrationRun(ctx, model.id(), run.id());
+        assertThat(repo.modelRebuildSeq(ctx, model.id())).isEqualTo(2L);
+        assertThat(repo.getOrCreate(ctx, projectId).rebuildRequired()).isTrue();
+
+        // A run built before the last edit leaves the mark set; one built after it clears it.
+        assertThat(repo.settleRebuildRequired(ctx, model.id(), 1L)).isTrue();
+        assertThat(repo.getOrCreate(ctx, projectId).rebuildRequired()).isTrue();
+        assertThat(repo.settleRebuildRequired(ctx, model.id(), 2L)).isFalse();
+        assertThat(repo.getOrCreate(ctx, projectId).rebuildRequired()).isFalse();
+        // A stale run sets a mark that was clear.
+        assertThat(repo.settleRebuildRequired(ctx, model.id(), 0L)).isTrue();
+        assertThat(repo.getOrCreate(ctx, projectId).rebuildRequired()).isTrue();
+        // A run older than the counter clears it, as every rebuild's promote used to.
+        assertThat(repo.settleRebuildRequired(ctx, model.id(), null)).isFalse();
+        assertThat(repo.getOrCreate(ctx, projectId).rebuildRequired()).isFalse();
+
+        // A run keeps the counter it was started with.
+        IntegrationRun counted = repo.startRun(ctx, model.id(), IntegrationRunMode.REBUILD, null, null, 2L);
+        assertThat(repo.findRun(ctx, counted.id()).orElseThrow().modelRebuildSeq()).isEqualTo(2L);
+        assertThat(repo.findRun(ctx, run.id()).orElseThrow().modelRebuildSeq()).isNull();
+    }
+
+    /**
+     * The application row is tenant A's, but its {@code mapping_id} names tenant B's mapping —
+     * the foreign key between them is not composite with {@code tenant_id}, so nothing stops it.
+     * Only the query's own predicate on the mapping side keeps B's row out of A's answer.
+     */
+    @Test
+    @Transactional
+    @DisplayName("accepted mappings by application state never return another tenant's mapping")
+    void accepted_mappings_name_the_tenant_on_both_sides() {
+        var ctxA = new TenantContext(UUID.randomUUID().toString());
+        var ctxB = new TenantContext(UUID.randomUUID().toString());
+        IntegrationModel modelA = repo.getOrCreate(ctxA, provisionProject(ctxA));
+        IntegrationModel modelB = repo.getOrCreate(ctxB, provisionProject(ctxB));
+
+        ModelMapping mappingB = repo.addMapping(ctxB, new ModelMapping(UUID.randomUUID(),
+                UUID.fromString(ctxB.value()), modelB.id(), MappingKinds.CLASS, "http://ex/B",
+                "http://ex/BB", "B", ModelMapping.ACCEPTED, null, null, null, Instant.now()));
+        repo.upsertMappingApplicationPending(ctxA, modelA.id(), mappingB.id());
+
+        assertThat(repo.acceptedPendingMappings(ctxA, modelA.id()))
+                .as("tenant A's application row must not hand back tenant B's mapping")
+                .isEmpty();
     }
 
     @Test
@@ -309,7 +408,7 @@ class IntegrationModelPersistenceIT extends BaseIntegrationTest {
 
         // A run produces a draft and records the mapping as applied — but is never promoted.
         IntegrationRun abandoned = repo.startRun(ctx, model.id(), IntegrationRunMode.INCREMENTAL,
-                UUID.randomUUID(), UUID.randomUUID());
+                UUID.randomUUID(), UUID.randomUUID(), null);
         UUID draftVersionId = UUID.randomUUID();
         repo.recordDraft(ctx, abandoned.id(), draftVersionId);
         repo.markMappingsApplied(ctx, abandoned.id(), draftVersionId, List.of(mapping.id()));
@@ -326,7 +425,7 @@ class IntegrationModelPersistenceIT extends BaseIntegrationTest {
                 .containsExactly(mapping.id());
 
         // A PROMOTED run is durable — superseding must not touch it.
-        IntegrationRun promoted = repo.startRun(ctx, model.id(), IntegrationRunMode.REBUILD, null, null);
+        IntegrationRun promoted = repo.startRun(ctx, model.id(), IntegrationRunMode.REBUILD, null, null, null);
         UUID promotedVersionId = UUID.randomUUID();
         repo.recordDraft(ctx, promoted.id(), promotedVersionId);
         repo.markRunPromoted(ctx, promoted.id(), promotedVersionId);

@@ -128,6 +128,23 @@ class WrapperSqlValidatorTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    // json_serialize_plan('<sql>') BINDS the SQL in its string argument, as a scalar function, so
+    // the structural screen (no function in table position) does not see it. A reader inside the
+    // string sniffs its file at bind time, and the binder's error hands a line of the file back
+    // as "candidate" column names.
+    @ParameterizedTest
+    @DisplayName("a scalar function that binds SQL from a string is refused by every screen")
+    @ValueSource(strings = {
+            "SELECT json_serialize_plan('SELECT nope FROM read_csv(''/etc/passwd'', header=true)') AS p FROM ${SNAPSHOT}",
+            "SELECT JSON_SERIALIZE_PLAN('SELECT 1') AS p FROM ${SNAPSHOT}",
+    })
+    void rejectsScalarIndirection(String sql) {
+        assertThatThrownBy(() -> WrapperSqlValidator.validate(sql))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(WrapperSqlValidator.findForbiddenConstruct(sql.replace("${SNAPSHOT}", "int_C")))
+                .isNotNull();
+    }
+
     @Test
     @DisplayName("ANY function call in table position is refused, even one not on the name list (structural backstop)")
     void rejectsUnknownTableFunctionByStructure() {
@@ -283,8 +300,6 @@ class WrapperSqlValidatorTest {
     @DisplayName("a string literal in table position is a file read, whatever it is quoted with")
     @ValueSource(strings = {
             "SELECT * FROM '/etc/passwd.csv'",
-            "SELECT * FROM $$/etc/passwd.csv$$",
-            "SELECT * FROM $tag$/etc/passwd.csv$tag$",
             "SELECT * FROM E'/etc/passwd.csv'",
             "SELECT * FROM (SELECT * FROM '/etc/passwd.csv')",
     })
@@ -293,6 +308,144 @@ class WrapperSqlValidatorTest {
                 .as(sql)
                 .isNotNull()
                 .contains("table reference");
+    }
+
+    @ParameterizedTest
+    @DisplayName("a dollar-quoted string is refused wherever it stands, before its position matters")
+    @ValueSource(strings = {
+            "SELECT * FROM $$/etc/passwd.csv$$",
+            "SELECT * FROM $tag$/etc/passwd.csv$tag$",
+            "SELECT $$a$$ FROM ${SNAPSHOT}",
+    })
+    void screenRejectsDollarQuotes(String sql) {
+        assertThat(WrapperSqlValidator.findForbiddenConstruct(sql))
+                .as(sql)
+                .isNotNull()
+                .contains("'$' may appear only in the ${SNAPSHOT} placeholder");
+    }
+
+    // ── Lexing the way DuckDB lexes ──────────────────────────────────────────
+    //
+    // Each string below was accepted by the screen before it failed closed, while DuckDB reads a
+    // live reader or a closing bracket in it (DuckDbLexingTest pins the engine's side).
+
+    @ParameterizedTest
+    @DisplayName("text the screen could read differently from DuckDB is refused")
+    @ValueSource(strings = {
+            // c$x$ is one name to DuckDB; the screen used to read $x$ … $x$ as a string
+            "SELECT content AS c$x$ FROM read_text('/etc/hostname') WHERE 'a' <> '$x$'",
+            "SELECT * FROM int_x WHERE a = $1",
+            // a carriage return ends a -- comment for DuckDB
+            "SELECT 1 --\r, content FROM read_text('/etc/hostname')",
+            "SELECT 1 --\r, x FROM '/etc/passwd.csv'",
+            // 1FROM is 1 FROM to DuckDB, so the string is in table position
+            "SELECT 1FROM '/etc/passwd.csv'",
+            "SELECT 0x1F",
+            "SELECT 1.5e FROM int_x",
+            "SELECT 1_000_ FROM int_x",
+            // a Unicode line separator is part of a name, so e'…' after it is a plain string
+            "SELECT 1 AS c\u2028e'\\' , content FROM read_text('/etc/hostname') --'",
+            "SELECT 1 AS\u00a0x FROM int_x",
+            // unterminated quotes and comments used to swallow the rest of the text
+            "SELECT * FROM int_x WHERE a = 'x",
+            "SELECT * FROM int_x WHERE a = E'x\\'",
+            "SELECT * FROM \"int_x",
+            "SELECT * FROM int_x /* a /* b */",
+            // the placeholder is substituted as text, inside a literal too
+            "SELECT '${SNAPSHOT}' FROM ${SNAPSHOT}",
+            "SELECT \"${SNAPSHOT}\" FROM ${SNAPSHOT}",
+            "SELECT a FROM ${SNAPSHOT} -- ${SNAPSHOT}",
+            "SELECT a FROM ${SNAPSHOT} /* ${SNAPSHOT} */",
+            // brackets must balance: a stray ')' closes a bracket the server opened
+            "SELECT * FROM v) TO '/tmp/x' (FORMAT CSV) --",
+            "SELECT * FROM int_x WHERE (a = 1",
+            "SELECT [1, 2) FROM int_x",
+            // a newline continues a string, and an E-string keeps its escapes when continued
+            "SELECT e'a'\n'\\' AS x, ' AS y, content FROM read_text($$/etc/hostname$$) WHERE e'\\'' <> 'zz'",
+            "SELECT e'a'\r'\\' AS x, ' AS y, content FROM read_text('/etc/hostname') --'",
+            "SELECT e'a' -- c\n'\\' AS x, ' AS y, content FROM read_text('/etc/hostname') --'",
+            // a second statement
+            "SELECT a FROM ${SNAPSHOT} WHERE 1 = 1; COPY ${SNAPSHOT} TO '/tmp/x.csv'",
+            "SELECT a FROM ${SNAPSHOT} WHERE 1 = 1 // 1 ; COPY ${SNAPSHOT} TO '/any/path.csv' (FORMAT CSV) ; SELECT 1\n",
+            // DuckDB stops reading at a NUL; other control characters are its syntax errors
+            "SELECT 1 AS a\u0000, 2 AS b",
+            "SELECT 1 AS a\u0001 FROM int_x",
+            "SELECT 1 AS a\u007f FROM int_x",
+            // ?1 is a numbered parameter to DuckDB
+            "SELECT ?1e1 FROM int_x",
+    })
+    void refusesTextTheEngineLexesDifferently(String sql) {
+        assertThat(WrapperSqlValidator.findForbiddenConstruct(sql)).as(sql).isNotNull();
+    }
+
+    @Test
+    @DisplayName("the refusals name their reason")
+    void lexicalRefusalsSayWhy() {
+        assertThat(WrapperSqlValidator.findForbiddenConstruct("SELECT 1FROM '/x.csv'"))
+                .isEqualTo("a number runs into a name: 1F");
+        assertThat(WrapperSqlValidator.findForbiddenConstruct("SELECT 'x"))
+                .isEqualTo("a quoted string that is never closed");
+        assertThat(WrapperSqlValidator.findForbiddenConstruct("SELECT * FROM v) TO '/tmp/x'"))
+                .isEqualTo("a closing bracket ')' has no opening bracket");
+        assertThat(WrapperSqlValidator.findForbiddenConstruct("SELECT (1"))
+                .isEqualTo("a bracket '(' is never closed");
+        assertThat(WrapperSqlValidator.findForbiddenConstruct("SELECT '${SNAPSHOT}' FROM ${SNAPSHOT}"))
+                .isEqualTo("the ${SNAPSHOT} placeholder cannot appear inside quotes or a comment");
+        assertThatThrownBy(() -> WrapperSqlValidator.validate("SELECT a AS c$x$ FROM ${SNAPSHOT}"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("'$' may appear only in the ${SNAPSHOT} placeholder");
+    }
+
+    @Test
+    @DisplayName("a continued string, a second statement and a control character each say why")
+    void newLexicalRefusalsSayWhy() {
+        assertThat(WrapperSqlValidator.findForbiddenConstruct("SELECT 'a'\n'b' FROM int_x"))
+                .isEqualTo("two string literals in a row; write them as one");
+        assertThat(WrapperSqlValidator.findForbiddenConstruct("SELECT 1; SELECT 2"))
+                .isEqualTo("';' may appear only inside quotes: one statement only");
+        assertThat(WrapperSqlValidator.findForbiddenConstruct("SELECT 1 AS a\u0000, 2 AS b"))
+                .isEqualTo("a control character may appear only inside quotes or a comment");
+        assertThat(WrapperSqlValidator.findForbiddenConstruct("SELECT ?1 FROM int_x"))
+                .isEqualTo("a numbered parameter such as ?1 is not accepted");
+    }
+
+    @Test
+    @DisplayName("a continued E-string cannot hide a reader in a constraint")
+    void continuedStringCannotHideAReaderInAConstraint() {
+        assertThat(WrapperSqlValidator.rejectUnsafeConstraintExpression(
+                "a <> (SELECT e'a'\n'\\' AS x, ' AS y, content FROM read_text($$/etc/hostname$$) WHERE e'\\'' <> 'zz' LIMIT 1)"))
+                .isNotNull();
+    }
+
+    @Test
+    @DisplayName("a wrapper may not use //: the wrapper parser reads it as a comment, the engine as division")
+    void wrapperRefusesDoubleSlash() {
+        // Calcite alone accepts this, reading WHERE a > 1; DuckDB runs WHERE a > 0.
+        assertThatThrownBy(() -> WrapperSqlValidator.validate("SELECT a FROM ${SNAPSHOT} WHERE a > 1 // 2\n"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("may not use '//'");
+        assertThatThrownBy(() -> WrapperSqlValidator.validate(
+                "SELECT a FROM ${SNAPSHOT} WHERE 1 = 1 // 1 ; COPY ${SNAPSHOT} TO '/any/path.csv' (FORMAT CSV) ; SELECT 1\n"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("one statement only");
+        assertThat(WrapperSqlValidator.findForbiddenConstruct("SELECT a FROM ${SNAPSHOT} WHERE a > 1 // 2"))
+                .isNull();
+    }
+
+    @ParameterizedTest
+    @DisplayName("numbers, quoted '$', non-ASCII inside quotes and CRLF text stay legal")
+    @ValueSource(strings = {
+            "SELECT 1_000, 1.5e3, 1.e3, 2E-4, 1e+5, .5, 0.25 FROM ${SNAPSHOT}",
+            "SELECT \"c$x$\", 'a$b', 'café', \"naïve\" FROM ${SNAPSHOT}",
+            "SELECT a\r\nFROM ${SNAPSHOT}\r\n",
+            "-- a comment\r\nSELECT a FROM ${SNAPSHOT} -- café\r\n",
+            "SELECT {'k': [1, 2]} AS s FROM ${SNAPSHOT}",
+            "SELECT x'4142', b'01', E'\\'' FROM ${SNAPSHOT}",
+            "SELECT 'a;b', 7 // 2, x.11.e1, ? FROM ${SNAPSHOT}",
+            "SELECT 'a', 'b'\n, 'c' FROM ${SNAPSHOT}",
+    })
+    void legitimateLexemesStayLegal(String sql) {
+        assertThat(WrapperSqlValidator.findForbiddenConstruct(sql)).as(sql).isNull();
     }
 
     @ParameterizedTest
@@ -393,12 +546,13 @@ class WrapperSqlValidatorTest {
     }
 
     @Test
-    @DisplayName("an unterminated literal is consumed to the end rather than reopening the scan")
+    @DisplayName("an unterminated literal is refused rather than read to the end")
     void screenHandlesUnterminatedLiterals() {
-        // If the tokenizer ended the literal early, the trailing text would be re-read as SQL
-        // and the screen would disagree with the engine about where code begins.
+        // DuckDB refuses it too; guessing where the literal ends is how a screen comes to
+        // disagree with the engine about where code begins.
         assertThat(WrapperSqlValidator.findForbiddenConstruct(
-                "SELECT * FROM ${SNAPSHOT} WHERE c = 'unterminated")).isNull();
+                "SELECT * FROM ${SNAPSHOT} WHERE c = 'unterminated"))
+                .isEqualTo("a quoted string that is never closed");
     }
 
     // ── Phase 4A invariant: only the resolver may emit an httpfs / s3:// read ────────
@@ -539,5 +693,68 @@ class WrapperSqlValidatorTest {
     })
     void keywordSpelledLabelsStayLegal(String sql) {
         assertThat(WrapperSqlValidator.findForbiddenConstruct(sql)).isNull();
+    }
+
+    // ── The constraint-expression screen ─────────────────────────────────────
+
+    @Test
+    @DisplayName("a constraint expression is screened with the messages validate-constraint and discovery report")
+    void constraintExpressionScreenMessages() {
+        assertThat(WrapperSqlValidator.rejectUnsafeConstraintExpression("year <= 2026")).isNull();
+        assertThat(WrapperSqlValidator.rejectUnsafeConstraintExpression("  "))
+                .isEqualTo("Constraint expression is empty.");
+        assertThat(WrapperSqlValidator.rejectUnsafeConstraintExpression("1=1; DROP TABLE x"))
+                .isEqualTo("Constraint may not contain ';', '--' or '/*'.");
+        assertThat(WrapperSqlValidator.rejectUnsafeConstraintExpression(
+                "name <> (SELECT col FROM read_csv_auto('/etc/passwd') LIMIT 1)"))
+                .startsWith("Forbidden construct — ")
+                .endsWith(". A constraint may only reference the class's own columns.");
+    }
+
+    @ParameterizedTest
+    @DisplayName("a constraint may not hold a subquery: it passes an empty probe and fails on real rows")
+    @ValueSource(strings = {
+            "title = (SELECT 1)",
+            "year > 0 UNION ALL SELECT 1",
+            "year IN (select year FROM int_Paper)",
+            "year = (FROM int_Paper SELECT year)",
+            "EXISTS (FROM int_Paper)",
+            "year IN (VALUES (1), (2))",
+            "year = (TABLE int_Paper)",
+            "year = ((WITH q AS (SELECT 1) FROM q))",
+            "EXISTS (PIVOT_WIDER range(3) ON range USING count(*))",
+            "EXISTS (PIVOT_LONGER range(3) ON range INTO NAME n VALUE v)",
+            "1 = (PIVOT_WIDER range(1) ON range IN (0) USING count(*))",
+            "EXISTS (pivot range(3) ON range)",
+    })
+    void constraintRefusesASubquery(String expression) {
+        assertThat(WrapperSqlValidator.rejectUnsafeConstraintExpression(expression))
+                .isEqualTo("Forbidden construct — a subquery."
+                        + " A constraint may only reference the class's own columns.");
+    }
+
+    @ParameterizedTest
+    @DisplayName("SELECT or FROM as data, a quoted name, inside a call, or a column named values is not a subquery")
+    @ValueSource(strings = {
+            "title <> 'SELECT 1'",
+            "\"select\" > 0",
+            "EXTRACT(year FROM published) > 2000",
+            "substring(title FROM 1 FOR 3) <> 'abc'",
+            "abs(values) >= 0",
+            "(values IS NOT NULL)",
+            "length(values) > 0",
+    })
+    void constraintSubqueryScreenReadsTokens(String expression) {
+        assertThat(WrapperSqlValidator.rejectUnsafeConstraintExpression(expression)).isNull();
+    }
+
+    @Test
+    @DisplayName("a constraint may not use //: the planner would reason with the text before it only")
+    void constraintRefusesDoubleSlash() {
+        assertThat(WrapperSqlValidator.rejectUnsafeConstraintExpression("year > 2000 // 1 OR year < 0"))
+                .isEqualTo("Constraint may not use '//': the planner reads it as a comment, the engine"
+                        + " as integer division.");
+        assertThat(WrapperSqlValidator.rejectUnsafeConstraintExpression("url NOT LIKE 'http://%'")).isNull();
+        assertThat(WrapperSqlValidator.rejectUnsafeConstraintExpression("total / 2 > 1")).isNull();
     }
 }

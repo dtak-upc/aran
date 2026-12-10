@@ -26,19 +26,20 @@ tc_core = pytest.importorskip("testcontainers.core.container")
 
 from fastapi.testclient import TestClient  # noqa: E402 — after the importorskip guard
 from freyja.api.profile_api import app  # noqa: E402
+from freyja.tests.support import (  # noqa: E402
+    AUTH,
+    AUTH_SECRET,
+    CLASS_NS,
+    LakeTripwire,
+    flat_wrapper,
+    mysql_binding,
+    skip_without_live_containers,
+)
 from testcontainers.core.waiting_utils import wait_for_logs  # noqa: E402
 
 pytestmark = pytest.mark.docker
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
-CONTAINER_INFO_PATH = REPO_ROOT / ".container-info.json"
-
-AUTH_SECRET = "test-shared-secret"
-AUTH = {"Authorization": f"Bearer {AUTH_SECRET}"}
-
 ROWS = 20_000
-CLASS_NS = "http://www.essi.upc.edu/DTIM/NextiaDI/DataSource/Schema/venue/"
-REPO_HEX = "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
 
 # Every character a value has to survive, plus the ';' that is legal only
 # inside the secret's literals.
@@ -57,16 +58,6 @@ FROM seq;
 CREATE USER '{HOSTILE_USER}'@'%' IDENTIFIED BY '{HOSTILE_PASSWORD.replace(chr(92), chr(92) * 2).replace("'", "''")}';
 GRANT SELECT ON srcdb.* TO '{HOSTILE_USER}'@'%';
 """
-
-
-def _docker_available() -> bool:
-    try:
-        import docker
-
-        docker.from_env().ping()
-        return True
-    except Exception:
-        return False
 
 
 def _image(name: str) -> str:
@@ -88,10 +79,7 @@ def _image(name: str) -> str:
 
 @pytest.fixture(scope="module")
 def source():
-    if CONTAINER_INFO_PATH.exists():
-        pytest.skip("constrained Docker: no bridge networking")
-    if not _docker_available():
-        pytest.skip("no Docker daemon")
+    skip_without_live_containers()
     container = (
         tc_core.DockerContainer(_image("mysql:8.4"))
         .with_env("MYSQL_ROOT_PASSWORD", "rootpw")
@@ -109,37 +97,11 @@ def source():
         yield container
 
 
-def _literal(value: str) -> str:
-    return value.replace("'", "''")
-
-
 def _binding(container, user: str, password: str, table: str) -> tuple[str, list[str]]:
-    """MySqlEngine.federatedScan, spelled the same way."""
-    alias = "aran_attach_" + REPO_HEX
-    secret = "aran_mysql_" + REPO_HEX
-    host = container.get_container_host_ip()
-    port = container.get_exposed_port(3306)
-    setup = [
-        "INSTALL mysql",
-        "LOAD mysql",
-        "SET mysql_aggregate_pushdown_enabled=false",
-        f"CREATE OR REPLACE TEMPORARY SECRET {secret} (TYPE mysql, HOST '{host}', "
-        f"PORT {port}, DATABASE 'srcdb', USER '{_literal(user)}', "
-        f"PASSWORD '{_literal(password)}')",
-        f"ATTACH IF NOT EXISTS '' AS {alias} (TYPE mysql, SECRET {secret}, READ_ONLY)",
-    ]
-    return f'{alias}."srcdb"."{table}"', setup
-
-
-def _flat_wrapper(columns: list[str]) -> str:
-    """WrapperSqlBuilder.buildFlat: each column projected AS its source-property IRI."""
-    projections = ", ".join(f'"{c}" AS "{CLASS_NS}{c}"' for c in columns)
-    return f"SELECT {projections} FROM ${{SNAPSHOT}}"
-
-
-class _LakeTripwire:
-    def __init__(self, *args, **kwargs):
-        raise AssertionError("the federated path must never construct a lake executor")
+    return mysql_binding(
+        container.get_container_host_ip(), container.get_exposed_port(3306),
+        database="srcdb", user=user, password=password, table=table,
+    )
 
 
 @patch.dict(
@@ -153,7 +115,7 @@ class _LakeTripwire:
 def test_the_whole_suite_runs_over_a_live_attached_mysql_table(source):
     columns = ["venue_id", "city", "capacity", "note"]
     expression, setup = _binding(source, "srcuser", "srcpw", "venue")
-    with patch("freyja.operator.profile_operator.LakeQueryExecutor", _LakeTripwire), \
+    with patch("freyja.operator.profile_operator.LakeQueryExecutor", LakeTripwire), \
             TestClient(app) as client:
         response = client.post(
             "/operators/profile",
@@ -161,7 +123,7 @@ def test_the_whole_suite_runs_over_a_live_attached_mysql_table(source):
             json={
                 "tenant_id": "00000000-0000-0000-0000-000000000002",
                 "federated_scan": {"expression": expression, "setup_sql": setup},
-                "wrapper_sql": _flat_wrapper(columns),
+                "wrapper_sql": flat_wrapper(columns),
                 "varchar_only": False,
                 "max_concurrent_column_queries": 4,
             },

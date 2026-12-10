@@ -24,9 +24,10 @@ import org.jspecify.annotations.NullMarked;
  * would need a second, static copy of "which engines exist" — and two lists that can disagree about
  * that is precisely the drift this class was created to remove.
  *
- * <p>So there is one list, in {@link #DEFAULT}, and the Spring bean hands out that same instance.
- * Registration is explicit, which is also easier to grep, easier to test, and impossible to break
- * by moving a package. Adding an engine is one class and one line here.
+ * <p>So there is one list, in {@link #DEFAULT}, and every caller — the engines endpoint included —
+ * reads it through {@link #defaults()}. Registration is explicit, which is also easier to grep,
+ * easier to test, and impossible to break by moving a package. Adding an engine is one class and
+ * one line here.
  */
 @NullMarked
 public final class RelationalEngines {
@@ -77,8 +78,13 @@ public final class RelationalEngines {
                 : Optional.ofNullable(byId.get(engineId.toUpperCase(Locale.ROOT)));
     }
 
-    /** Every engine, for a registration form to offer. */
+    /** Every engine this build knows, offered or not. */
     public List<RelationalEngine> all() {
         return List.copyOf(byId.values());
+    }
+
+    /** The engines a registration form may offer: {@link RelationalEngine#offered()} ones only. */
+    public List<RelationalEngine> offered() {
+        return byId.values().stream().filter(RelationalEngine::offered).toList();
     }
 }

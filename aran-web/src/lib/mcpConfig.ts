@@ -44,11 +44,12 @@ export function suggestBackendUrl(loc: LocationLike): { url: string; isDevGuess:
 /**
  * The block a user pastes into their MCP client.
  *
- * `ARAN_PROJECT` is included because the panel is always opened from inside one project;
+ * `ARAN_PROJECT` (the project's handle, or its id when the handle is not known) is included
+ * because the panel is always opened from inside one project;
  * it narrows what the agent sees to that project's products. It limits noise, not access
  * — the token's tenant is the boundary, and Aran enforces it.
  */
-export function buildMcpClientConfig(aranUrl: string, projectId: string): string {
+export function buildMcpClientConfig(aranUrl: string, project: string): string {
   return JSON.stringify(
     {
       mcpServers: {
@@ -57,7 +58,7 @@ export function buildMcpClientConfig(aranUrl: string, projectId: string): string
           env: {
             ARAN_URL: aranUrl,
             ARAN_TOKEN: TOKEN_PLACEHOLDER,
-            ARAN_PROJECT: projectId,
+            ARAN_PROJECT: project,
           },
         },
       },

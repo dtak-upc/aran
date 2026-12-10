@@ -1,31 +1,37 @@
 import logging
 import os
 import random
+import re
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from fastapi.encoders import jsonable_encoder
 from fastapi.testclient import TestClient
-from freyja.api.profile_api import app, compute_levenshtein, get_optional_model
+from freyja.api.profile_api import app, get_optional_model
 from freyja.executors.scan import ScanQueryExecutor
 from freyja.models.profile import ColumnProfile, ProfileSet
 from freyja.operator.profile_operator import InvalidWrapperSqlError, SnapshotNotFoundError
+from freyja.profiling import join_scoring
+from freyja.profiling.join_scoring import compute_levenshtein
 from freyja.profiling.profiler import ProfileOptions, profile_snapshot
 from freyja.profiling.value_sketch import value_hash
-from freyja.tests.executors.test_lake import _FakeLake
-from freyja.tests.executors.test_scan import (
-    _PG_UNREACHABLE_TABLE,
-    _SENTINEL,
-    _postgres_attach_setup,
-    _postgres_extension_loads,
+from freyja.tests.support import (
+    AUTH,
+    AUTH_SECRET,
+    SENTINEL,
+    FakeLake,
+    postgres_extension_loads,
+    unreachable_postgres_binding,
 )
 
-# The sidecar refuses to start without a shared secret, and rejects operator
-# calls that do not present it. Both are deliberate — see freyja/api/security.py.
-AUTH_SECRET = "test-shared-secret"
-AUTH = {"Authorization": f"Bearer {AUTH_SECRET}"}
+_ENV = {"ARAN_LAKE_URL": "http://mock-lake", "ARAN_LAKE_FREYJA_SECRET": "secret",
+        "FREYJA_SHARED_SECRET": AUTH_SECRET}
+_TENANT = "00000000-0000-0000-0000-000000000002"
+
 
 def test_compute_levenshtein():
     assert compute_levenshtein(None, None) == 0
@@ -35,8 +41,45 @@ def test_compute_levenshtein():
     assert compute_levenshtein("kitten", "sitting") == 3
 
 
+# Expected distances were computed once with the GPL-licensed `Levenshtein` package this module
+# used before, so a change of implementation cannot move a name distance or a boundary-word
+# metric the committed ranker was fitted on. The decomposed-accent and multi-code-point emoji
+# pairs are the ones a grapheme-counting implementation scores lower.
+@pytest.mark.parametrize(("a", "b", "expected"), [
+    ("customer_id", "cust_id", 4),
+    ("café", "cafe", 1),
+    ("naïve résumé", "naive resume", 3),
+    ("東京都", "京都", 1),
+    ("数据", "數據", 2),
+    ("", "", 0),
+    ("", "abc", 3),
+    ("abc", "", 3),
+    ("a", "a" * 200, 199),
+    ("id", "customer_identifier_long_name", 27),
+    ("x" * 50, "yyy", 50),
+    (12, 123, 1),
+    ("\U0001F642a", "a", 1),
+    ("cafe\u0301", "caf\u00e9", 2),
+    ("a\u0301b", "b", 2),
+    ("\U0001F468\u200d\U0001F469\u200d\U0001F467", "\U0001F468", 4),
+    ("\U0001F1EA\U0001F1F8", "\U0001F1EB\U0001F1F7", 2),
+])
+def test_compute_levenshtein_matches_previous_implementation(a, b, expected):
+    assert compute_levenshtein(a, b) == expected
+    assert join_scoring._pattern_distance("levenshtein", a, b) == float(expected)
+
+
+def test_join_scoring_does_not_import_the_gpl_levenshtein_package():
+    assert not hasattr(join_scoring, "Levenshtein")
+    requirements = Path(join_scoring.__file__).resolve().parents[1] / "requirements.txt"
+    names = {re.split(r"[<>=!~\[;\s]", line.strip(), maxsplit=1)[0].lower()
+             for line in requirements.read_text().splitlines()
+             if line.strip() and not line.lstrip().startswith("#")}
+    assert "levenshtein" not in names
+
+
 @patch("freyja.api.profile_api.execute_profile")
-@patch.dict(os.environ, {"ARAN_LAKE_URL": "http://mock-lake", "ARAN_LAKE_FREYJA_SECRET": "secret", "FREYJA_SHARED_SECRET": AUTH_SECRET})
+@patch.dict(os.environ, _ENV)
 def test_profile_endpoint_success(mock_execute):
     mock_execute.return_value = ProfileSet(
         source_label="tenant1-snap1",
@@ -57,7 +100,7 @@ def test_profile_endpoint_success(mock_execute):
             "/operators/profile",
             headers=AUTH,
             json={
-                "tenant_id": "00000000-0000-0000-0000-000000000002",
+                "tenant_id": _TENANT,
                 "snapshot_id": "00000000-0000-0000-0000-000000000001",
                 "actor_id": "00000000-0000-0000-0000-000000000003",
                 "varchar_only": True
@@ -78,7 +121,103 @@ def test_profile_endpoint_success(mock_execute):
 
 
 @patch("freyja.api.profile_api.execute_profile")
-@patch.dict(os.environ, {"ARAN_LAKE_URL": "http://mock-lake", "ARAN_LAKE_FREYJA_SECRET": "secret", "FREYJA_SHARED_SECRET": AUTH_SECRET})
+@patch.dict(os.environ, _ENV)
+def test_profile_forwards_the_correlation_id_and_actor_to_the_operator(mock_execute):
+    """Aran's X-Correlation-ID and body actor_id reach execute_profile, which sends both to the
+    lake; a request without the header forwards none."""
+    mock_execute.return_value = ProfileSet(source_label="s", row_count=0, columns=[], errors={})
+    body = {
+        "tenant_id": _TENANT,
+        "snapshot_id": "00000000-0000-0000-0000-000000000001",
+        "actor_id": "00000000-0000-0000-0000-000000000003",
+    }
+
+    with TestClient(app) as client:
+        traced = client.post("/operators/profile",
+                             headers={**AUTH, "X-Correlation-ID": "  corr-1  "}, json=body)
+        _, traced_kwargs = mock_execute.call_args
+        untraced = client.post("/operators/profile", headers=AUTH, json=body)
+        _, untraced_kwargs = mock_execute.call_args
+
+    assert traced.status_code == untraced.status_code == 200
+    assert traced_kwargs["correlation_id"] == "corr-1"
+    assert str(traced_kwargs["actor_id"]) == "00000000-0000-0000-0000-000000000003"
+    assert untraced_kwargs["correlation_id"] is None
+
+
+@patch.dict(os.environ, _ENV)
+def test_a_correlation_id_that_is_not_ascii_is_dropped_and_the_profile_still_reads_the_lake():
+    """httpx refuses to encode a non-ASCII header value, so forwarding such an id failed the whole
+    profile with a 500; it is bound as no id instead, and the lake reads go out without one."""
+    lake = FakeLake(rows=[(1, "a"), (2, "b")], columns=["id", "val"])
+    seen: list = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers)
+        return lake.handler(request)
+
+    with TestClient(app) as client:
+        app.state.http = httpx.Client(transport=httpx.MockTransport(handler))
+        response = client.post(
+            "/operators/profile",
+            headers={**AUTH, "X-Correlation-ID": "café".encode()},
+            json={"tenant_id": _TENANT, "snapshot_id": "00000000-0000-0000-0000-000000000001"},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["row_count"] == 2
+    assert seen
+    assert all("X-Correlation-ID" not in headers for headers in seen)
+
+
+@patch.dict(os.environ, _ENV)
+def test_log_lines_of_a_request_name_its_correlation_id(caplog):
+    """/distance warns about a pair it cannot score; that line names the id the request carried,
+    and a request without one logs the bare line."""
+    from freyja import trace
+
+    keys = [str(i) for i in range(10)]
+    body = {"tenant_id": _TENANT, "query": _legacy("customer_id", 1000, keys),
+            "candidates": [_legacy("id", 1000, keys)]}
+    long_id = "x" * 300
+
+    with caplog.at_level(logging.WARNING, logger="freyja.api.profile_api"), TestClient(app) as client:
+        client.post("/operators/distance", headers={**AUTH, "X-Correlation-ID": long_id}, json=body)
+        client.post("/operators/distance", headers=AUTH, json=body)
+
+    lines = [r for r in caplog.records if "no value sample" in r.getMessage()]
+    assert len(lines) == 2
+    bounded = "x" * trace.MAX_LENGTH
+    assert lines[0].correlation_id == bounded
+    assert lines[0].getMessage().endswith(f"[correlation_id={bounded}]")
+    assert lines[1].correlation_id is None
+    assert "correlation_id" not in lines[1].getMessage()
+
+
+@patch("freyja.api.profile_api.execute_profile")
+@patch.dict(os.environ, _ENV)
+def test_profile_endpoint_names_the_columns_it_left_out_and_how_long_it_took(mock_execute):
+    """J3-F10: the Profile tab's header and its list of excluded columns come from this response."""
+    mock_execute.return_value = ProfileSet(
+        source_label="tenant1-snap1", row_count=50, columns=[],
+        errors={"notes": "OutOfMemoryError"}, excluded={"fax": "every value is NULL"})
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/operators/profile", headers=AUTH,
+            json={
+                "tenant_id": _TENANT,
+                "snapshot_id": "00000000-0000-0000-0000-000000000001",
+            })
+
+    data = response.json()
+    assert data["excluded"] == {"fax": "every value is NULL"}
+    assert data["errors"] == {"notes": "OutOfMemoryError"}
+    assert isinstance(data["elapsed_seconds"], float)
+
+
+@patch("freyja.api.profile_api.execute_profile")
+@patch.dict(os.environ, _ENV)
 def test_profile_endpoint_forwards_wrapper_sql(mock_execute):
     mock_execute.return_value = ProfileSet(source_label="tenant1-snap1", row_count=4, columns=[], errors={})
 
@@ -87,7 +226,7 @@ def test_profile_endpoint_forwards_wrapper_sql(mock_execute):
             "/operators/profile",
             headers=AUTH,
             json={
-                "tenant_id": "00000000-0000-0000-0000-000000000002",
+                "tenant_id": _TENANT,
                 "snapshot_id": "00000000-0000-0000-0000-000000000001",
                 "wrapper_sql": "SELECT * FROM ${SNAPSHOT} UNION ALL SELECT * FROM ${SNAPSHOT}",
             },
@@ -100,7 +239,7 @@ def test_profile_endpoint_forwards_wrapper_sql(mock_execute):
 
 
 @patch("freyja.api.profile_api.execute_profile")
-@patch.dict(os.environ, {"ARAN_LAKE_URL": "http://mock-lake", "ARAN_LAKE_FREYJA_SECRET": "secret", "FREYJA_SHARED_SECRET": AUTH_SECRET})
+@patch.dict(os.environ, _ENV)
 def test_profile_endpoint_rejects_invalid_wrapper_sql(mock_execute):
     # Whatever Aran's own screen missed, FREYJA's cheap semicolon check
     # catches — and it must surface as 4xx (the caller's mistake), not the
@@ -112,7 +251,7 @@ def test_profile_endpoint_rejects_invalid_wrapper_sql(mock_execute):
             "/operators/profile",
             headers=AUTH,
             json={
-                "tenant_id": "00000000-0000-0000-0000-000000000002",
+                "tenant_id": _TENANT,
                 "snapshot_id": "00000000-0000-0000-0000-000000000001",
                 "wrapper_sql": "SELECT 1; DROP TABLE x",
             },
@@ -122,7 +261,7 @@ def test_profile_endpoint_rejects_invalid_wrapper_sql(mock_execute):
     assert "semicolon" in response.json()["detail"].lower()
 
 
-@patch.dict(os.environ, {"ARAN_LAKE_URL": "http://mock-lake", "ARAN_LAKE_FREYJA_SECRET": "secret", "FREYJA_SHARED_SECRET": AUTH_SECRET})
+@patch.dict(os.environ, _ENV)
 def test_profile_endpoint_rejects_wrapper_output_column_named_snapshot():
     """
     The exact repro reported in review, through the REAL chain end to end —
@@ -133,7 +272,7 @@ def test_profile_endpoint_rejects_wrapper_output_column_named_snapshot():
     isolation. Must be 400 with the clear message — NOT the 404 a
     misdiagnosed "not found" would otherwise produce.
     """
-    lake = _FakeLake(rows=[(1, "a"), (2, "b")], columns=["id", "val"])
+    lake = FakeLake(rows=[(1, "a"), (2, "b")], columns=["id", "val"])
 
     with TestClient(app) as client:
         # Swap the sidecar's shared HTTP client for one whose transport is
@@ -144,7 +283,7 @@ def test_profile_endpoint_rejects_wrapper_output_column_named_snapshot():
             "/operators/profile",
             headers=AUTH,
             json={
-                "tenant_id": "00000000-0000-0000-0000-000000000002",
+                "tenant_id": _TENANT,
                 "snapshot_id": "00000000-0000-0000-0000-000000000001",
                 "wrapper_sql": "SELECT val AS snapshot FROM ${SNAPSHOT}",
             },
@@ -156,7 +295,7 @@ def test_profile_endpoint_rejects_wrapper_output_column_named_snapshot():
 
 
 @patch("freyja.api.profile_api.execute_profile")
-@patch.dict(os.environ, {"ARAN_LAKE_URL": "http://mock-lake", "ARAN_LAKE_FREYJA_SECRET": "secret", "FREYJA_SHARED_SECRET": AUTH_SECRET})
+@patch.dict(os.environ, _ENV)
 def test_profile_endpoint_forwards_federated_scan(mock_execute):
     mock_execute.return_value = ProfileSet(
         source_label="federated-scan", row_count=7, columns=[], errors={})
@@ -166,7 +305,7 @@ def test_profile_endpoint_forwards_federated_scan(mock_execute):
             "/operators/profile",
             headers=AUTH,
             json={
-                "tenant_id": "00000000-0000-0000-0000-000000000002",
+                "tenant_id": _TENANT,
                 "federated_scan": {
                     "expression": "iceberg_scan('s3://b/metadata.json')",
                     "setup_sql": ["INSTALL httpfs", "LOAD httpfs"],
@@ -185,7 +324,7 @@ def test_profile_endpoint_forwards_federated_scan(mock_execute):
     assert kwargs["scan_setup_sql"] == ["INSTALL httpfs", "LOAD httpfs"]
 
 
-@patch.dict(os.environ, {"ARAN_LAKE_URL": "http://mock-lake", "ARAN_LAKE_FREYJA_SECRET": "secret", "FREYJA_SHARED_SECRET": AUTH_SECRET})
+@patch.dict(os.environ, _ENV)
 def test_profile_endpoint_rejects_local_read_in_federated_scan():
     # Through the REAL chain: the scan executor's fail-closed screen fires
     # before any DuckDB work, and the API maps it to 400 — the caller's
@@ -195,7 +334,7 @@ def test_profile_endpoint_rejects_local_read_in_federated_scan():
             "/operators/profile",
             headers=AUTH,
             json={
-                "tenant_id": "00000000-0000-0000-0000-000000000002",
+                "tenant_id": _TENANT,
                 "federated_scan": {"expression": "read_parquet('/etc/passwd')"},
             },
         )
@@ -204,24 +343,22 @@ def test_profile_endpoint_rejects_local_read_in_federated_scan():
     assert "remote" in response.json()["detail"]
 
 
-@patch.dict(os.environ, {"ARAN_LAKE_URL": "http://mock-lake", "ARAN_LAKE_FREYJA_SECRET": "secret", "FREYJA_SHARED_SECRET": AUTH_SECRET})
+@patch.dict(os.environ, _ENV)
 def test_profile_endpoint_never_echoes_a_federated_dsn_password(caplog):
     # Through the REAL chain, against a port nothing listens on: the ATTACH
     # that dials the source fails, Aran logs this 502's body and stores it as
     # the job's error message, so no DuckDB text may carry the password.
-    if not _postgres_extension_loads():
+    if not postgres_extension_loads():
         pytest.skip("DuckDB's postgres extension is not installable here")
     caplog.set_level(logging.DEBUG)
+    expression, setup_sql = unreachable_postgres_binding(SENTINEL)
     with TestClient(app) as client:
         response = client.post(
             "/operators/profile",
             headers=AUTH,
             json={
-                "tenant_id": "00000000-0000-0000-0000-000000000002",
-                "federated_scan": {
-                    "expression": _PG_UNREACHABLE_TABLE,
-                    "setup_sql": _postgres_attach_setup(_SENTINEL),
-                },
+                "tenant_id": _TENANT,
+                "federated_scan": {"expression": expression, "setup_sql": setup_sql},
             },
         )
 
@@ -232,7 +369,7 @@ def test_profile_endpoint_never_echoes_a_federated_dsn_password(caplog):
     assert "hunter2" not in caplog.text
 
 
-@patch.dict(os.environ, {"ARAN_LAKE_URL": "http://mock-lake", "ARAN_LAKE_FREYJA_SECRET": "secret", "FREYJA_SHARED_SECRET": AUTH_SECRET})
+@patch.dict(os.environ, _ENV)
 def test_profile_endpoint_rejects_snapshot_plus_federated_scan():
     # The request model itself refuses an ambiguous source — 422 from
     # pydantic, before any operator code runs.
@@ -241,7 +378,7 @@ def test_profile_endpoint_rejects_snapshot_plus_federated_scan():
             "/operators/profile",
             headers=AUTH,
             json={
-                "tenant_id": "00000000-0000-0000-0000-000000000002",
+                "tenant_id": _TENANT,
                 "snapshot_id": "00000000-0000-0000-0000-000000000001",
                 "federated_scan": {"expression": "iceberg_scan('s3://b/m.json')"},
             },
@@ -251,7 +388,7 @@ def test_profile_endpoint_rejects_snapshot_plus_federated_scan():
 
 
 @patch("freyja.api.profile_api.execute_profile")
-@patch.dict(os.environ, {"ARAN_LAKE_URL": "http://mock-lake", "ARAN_LAKE_FREYJA_SECRET": "secret", "FREYJA_SHARED_SECRET": AUTH_SECRET})
+@patch.dict(os.environ, _ENV)
 def test_profile_endpoint_not_found(mock_execute):
     mock_execute.side_effect = SnapshotNotFoundError("Snapshot not found")
 
@@ -260,7 +397,7 @@ def test_profile_endpoint_not_found(mock_execute):
             "/operators/profile",
             headers=AUTH,
             json={
-                "tenant_id": "00000000-0000-0000-0000-000000000002",
+                "tenant_id": _TENANT,
                 "snapshot_id": "00000000-0000-0000-0000-000000000001",
                 "actor_id": "00000000-0000-0000-0000-000000000003"
             }
@@ -270,7 +407,7 @@ def test_profile_endpoint_not_found(mock_execute):
     assert "not found" in response.json()["detail"].lower()
 
 
-@patch.dict(os.environ, {"ARAN_LAKE_URL": "http://mock-lake", "ARAN_LAKE_FREYJA_SECRET": "secret", "FREYJA_SHARED_SECRET": AUTH_SECRET})
+@patch.dict(os.environ, _ENV)
 def test_healthz():
     with TestClient(app) as client:
         response = client.get("/healthz")
@@ -280,14 +417,14 @@ def test_healthz():
     assert response.json() == {"status": "ok", "model": "loaded"}
 
 
-@patch.dict(os.environ, {"ARAN_LAKE_URL": "http://mock-lake", "ARAN_LAKE_FREYJA_SECRET": "secret", "FREYJA_SHARED_SECRET": AUTH_SECRET})
+@patch.dict(os.environ, _ENV)
 def test_distance_endpoint():
     with TestClient(app) as client:
         response = client.post(
             "/operators/distance",
             headers=AUTH,
             json={
-                "tenant_id": "00000000-0000-0000-0000-000000000002",
+                "tenant_id": _TENANT,
                 "query": {
                     "column_name": "id",
                     "column_index": 0,
@@ -348,10 +485,6 @@ def test_distance_endpoint():
 # derives them, and the regressions assert against them.
 EXACT_STRONG = 0.29
 EXACT_GOOD = 0.14
-
-_ENV = {"ARAN_LAKE_URL": "http://mock-lake", "ARAN_LAKE_FREYJA_SECRET": "secret",
-        "FREYJA_SHARED_SECRET": AUTH_SECRET}
-_TENANT = "00000000-0000-0000-0000-000000000002"
 
 
 def _profiled(tmp_path, table, **columns):
@@ -490,17 +623,16 @@ def test_a_legacy_profile_with_no_sample_of_its_value_set_is_left_unscored():
     assert ranking == [("id", 0.0)]
 
 
-@patch.dict(os.environ, {"ARAN_LAKE_URL": "http://mock-lake", "ARAN_LAKE_FREYJA_SECRET": "secret", "FREYJA_SHARED_SECRET": AUTH_SECRET})
+@patch.dict(os.environ, _ENV)
 def test_rank_endpoint_exact():
     with TestClient(app) as client:
         response = client.post(
             "/operators/rank",
             headers=AUTH,
             json={
-                "tenant_id": "00000000-0000-0000-0000-000000000002",
+                "tenant_id": _TENANT,
                 "method": "exact",
                 "strictness": 0.5,
-                "top_k": 10,
                 "distances": [
                     {
                         "candidate_column": "perfect_match",
@@ -536,7 +668,30 @@ def test_rank_endpoint_exact():
     assert ranking[1]["rank"] == 2
 
 
-@patch.dict(os.environ, {"ARAN_LAKE_URL": "http://mock-lake", "ARAN_LAKE_FREYJA_SECRET": "secret", "FREYJA_SHARED_SECRET": AUTH_SECRET})
+@patch.dict(os.environ, _ENV)
+@pytest.mark.parametrize(("route", "body"), [
+    ("/operators/distance", {
+        "query": {"column_name": "a", "column_index": 0, "source_type": "VARCHAR",
+                  "metrics": {}},
+        "candidates": [],
+        "population_stats": {"cardinality": {"mean": 1.0, "std": 1.0}},
+    }),
+    ("/operators/rank", {"distances": [], "method": "exact", "top_k": 10}),
+])
+def test_distance_and_rank_refuse_the_deleted_never_applied_fields(route, body):
+    """population_stats promised a z-score normalisation /distance never did, and top_k a
+    truncation /rank never did; neither is a field any more, and both models forbid extras,
+    so a request still carrying one is refused rather than silently ignored."""
+    with TestClient(app) as client:
+        response = client.post(route, headers=AUTH, json={"tenant_id": _TENANT, **body})
+        without = {k: v for k, v in body.items() if k not in ("population_stats", "top_k")}
+        accepted = client.post(route, headers=AUTH, json={"tenant_id": _TENANT, **without})
+
+    assert response.status_code == 422
+    assert accepted.status_code == 200, accepted.text
+
+
+@patch.dict(os.environ, _ENV)
 def test_rank_endpoint_ml():
     import numpy as np
 
@@ -552,7 +707,7 @@ def test_rank_endpoint_ml():
                 "/operators/rank",
                 headers=AUTH,
                 json={
-                    "tenant_id": "00000000-0000-0000-0000-000000000002",
+                    "tenant_id": _TENANT,
                     "method": "ml",
                     "distances": [
                         {
@@ -582,7 +737,7 @@ def test_rank_endpoint_ml():
     assert ranking[1]["score"] == 0.2
 
 
-@patch.dict(os.environ, {"ARAN_LAKE_URL": "http://mock-lake", "ARAN_LAKE_FREYJA_SECRET": "secret", "FREYJA_SHARED_SECRET": AUTH_SECRET})
+@patch.dict(os.environ, _ENV)
 def test_healthz_reports_degraded_when_the_model_is_missing():
     """The probe must fail when the sidecar cannot do its job.
 
@@ -604,7 +759,7 @@ def test_healthz_reports_degraded_when_the_model_is_missing():
     assert response.json() == {"status": "degraded", "model": "missing"}
 
 
-@patch.dict(os.environ, {"ARAN_LAKE_URL": "http://mock-lake", "ARAN_LAKE_FREYJA_SECRET": "secret", "FREYJA_SHARED_SECRET": AUTH_SECRET})
+@patch.dict(os.environ, _ENV)
 def test_rank_endpoint_ml_model_missing():
     """503, not 500 — the caller did nothing wrong, the sidecar cannot serve this method."""
     app.dependency_overrides[get_optional_model] = lambda: None
@@ -614,7 +769,7 @@ def test_rank_endpoint_ml_model_missing():
                 "/operators/rank",
                 headers=AUTH,
                 json={
-                    "tenant_id": "00000000-0000-0000-0000-000000000002",
+                    "tenant_id": _TENANT,
                     "method": "ml",
                     "distances": []
                 }

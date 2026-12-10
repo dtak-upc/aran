@@ -13,8 +13,7 @@ import type { DatasetsPage } from './DatasetsPage';
  * call here would then add a 120s stall per source to every scenario's setup.
  * `enrolInModel` does not depend on that badge: it retries its own click for up
  * to 30s, which waits out the server-side bootstrap (it completes in ~1-2s
- * whatever the client hears about it; see F5). `pages-alignments.spec.ts` does
- * the same for the same reason. Twelve scenarios depend on this helper.
+ * whatever the client hears about it; see F5).
  *
  * "Fail loudly, not half-succeed": every step below is a page-object call
  * that either completes or throws (registerFile fails its own row-visibility

@@ -1,41 +1,39 @@
 import { describe, it, expect } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { CatalogBrowser } from './WorkbenchPanels'
+import { SchemaList } from './SchemaList'
 
 /**
- * SQL mode's catalog panel shows the sources-tier authoring names — the table and column
+ * SQL mode's schema panel shows the sources-tier authoring names — the table and column
  * names a SQL statement actually types (`SELECT title FROM acm`), which are neither the OQL
  * class names nor the IRI-bearing view internals.
+ *
+ * Re-pointed from CatalogBrowser to SchemaList with UI Tier B1b (audit §4.5); every assertion kept.
  */
 
-const CATALOG_DATA = { classes: [], edges: [], classByName: {} } as never
+const SOURCE_TABLES = [
+  { name: 'acm', datasetId: 'ds1', columns: ['author_id', 'title', 'year'] },
+  { name: 'researchers', datasetId: 'ds3', columns: ['id', 'name'] },
+]
 
-describe('the sources tier in the catalog panel', () => {
+const noop = () => {}
+
+describe('the sources tier in the schema panel', () => {
   it('renders one entry per source table, keyed by its authoring name', () => {
     const html = renderToStaticMarkup(
-      <CatalogBrowser
-        catalogData={CATALOG_DATA}
-        sourceTables={[
-          { name: 'acm', datasetId: 'ds1', columns: ['author_id', 'title', 'year'] },
-          { name: 'researchers', datasetId: 'ds3', columns: ['id', 'name'] },
-        ]}
-        onSelect={() => {}} onAddClass={() => {}}
-      />,
+      <SchemaList catalog={null} lang="sql" sourceTables={SOURCE_TABLES} onInsert={noop} onCopy={noop} />,
     )
     expect(html).toContain('data-testid="catalog-source-acm"')
     expect(html).toContain('data-testid="catalog-source-researchers"')
-    expect(html).toContain('source tables')
+    expect(html).toContain('Source tables')
     // The authoring column names are visible — they are what the statement types.
     expect(html).toContain('author_id')
   })
 
-  it('renders no sources section when the prop is absent — OQL mode is unchanged', () => {
+  it('renders no sources section in the OQL tier — OQL mode is unchanged', () => {
     const html = renderToStaticMarkup(
-      <CatalogBrowser
-        catalogData={CATALOG_DATA}
-        onSelect={() => {}} onAddClass={() => {}}
-      />,
+      <SchemaList catalog={null} lang="oql" sourceTables={SOURCE_TABLES} onInsert={noop} onCopy={noop} />,
     )
-    expect(html).not.toContain('source tables')
+    expect(html).not.toContain('Source tables')
+    expect(html).not.toContain('catalog-source-')
   })
 })

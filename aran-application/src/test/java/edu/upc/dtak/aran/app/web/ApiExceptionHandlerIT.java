@@ -111,6 +111,26 @@ class ApiExceptionHandlerIT extends BaseIntegrationTest {
                 .andExpect(jsonPath("$.detail").value("An internal server error occurred."));
     }
 
+    @Test
+    @DisplayName("a product id that is not a UUID answers 404 through the real controller, not 500")
+    void malformedPathIdIs404ThroughARealController() throws Exception {
+        mockMvc.perform(get("/api/projects/" + UUID.randomUUID() + "/products/not-a-uuid")
+                        .with(JwtTestHelper.alice(TENANT_ID)))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.title").value("Resource not found"))
+                .andExpect(jsonPath("$.detail").value(
+                        "Nothing exists at this address: 'productId' is not an id (a UUID)."));
+    }
+
+    @Test
+    @DisplayName("a query number that is not a number answers 400 through the real controller, naming it")
+    void malformedQueryNumberIs400ThroughARealController() throws Exception {
+        mockMvc.perform(get("/api/tenant/admin/overview").param("days", "thirty")
+                        .with(JwtTestHelper.alice(TENANT_ID)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.detail").value("Parameter 'days' must be a whole number."));
+    }
+
     @RestController
     static class TestController {
         private final JdbcTemplate jdbc;

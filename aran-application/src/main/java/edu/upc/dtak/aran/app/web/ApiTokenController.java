@@ -1,12 +1,15 @@
 package edu.upc.dtak.aran.app.web;
 
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.tags.Tag;
 import edu.upc.dtak.aran.app.identity.CurrentUserResolver;
 import edu.upc.dtak.aran.core.domain.ApiToken;
 import edu.upc.dtak.aran.core.domain.ApiTokenScope;
 import edu.upc.dtak.aran.core.identity.AuthenticatedUser;
 import edu.upc.dtak.aran.core.service.ApiTokenService;
-import edu.upc.dtak.aran.core.tenant.TenantContext;
+import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
 import org.jspecify.annotations.Nullable;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -32,13 +35,14 @@ import java.util.UUID;
  * separate, owner-gated and audited route, {@code DELETE /api/tenant/admin/tokens/{id}} (audit
  * J7-F8), and removing someone's membership revokes all of theirs (UI-OD9).
  */
+@Tag(name = "API tokens")
 @RestController
 @RequestMapping("/api/tokens")
 public class ApiTokenController {
 
     /** Body of {@code POST /api/tokens}. */
     public record CreateTokenRequest(
-            @NotBlank String name,
+            @NotBlank @Size(max = 120, message = "token name must be at most 120 characters") String name,
             @Nullable String scope,
             @Nullable Integer expiryDays) {}
 
@@ -55,9 +59,8 @@ public class ApiTokenController {
             @Nullable Instant revokedAt, Instant createdAt) {
 
         static ApiTokenDto from(ApiToken t) {
-            String status = t.revokedAt() != null ? "revoked"
-                    : t.isUsable(Instant.now()) ? "active" : "expired";
-            return new ApiTokenDto(t.id(), t.name(), t.tokenPrefix(), t.scope().name(), status,
+            return new ApiTokenDto(t.id(), t.name(), t.tokenPrefix(), t.scope().name(),
+                    t.status(Instant.now()),
                     t.expiresAt(), t.lastUsedAt(), t.revokedAt(), t.createdAt());
         }
     }
@@ -78,26 +81,29 @@ public class ApiTokenController {
         this.currentUser = currentUser;
     }
 
+    @Operation(operationId = "listApiTokens")
     @GetMapping
     public List<ApiTokenDto> list() {
         AuthenticatedUser caller = currentUser.require();
-        return tokens.list(tenant(caller), caller.userId()).stream().map(ApiTokenDto::from).toList();
+        return tokens.list(caller.tenant(), caller.userId()).stream().map(ApiTokenDto::from).toList();
     }
 
+    @Operation(operationId = "createApiToken")
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
-    public CreatedTokenDto create(@RequestBody CreateTokenRequest body) {
+    public CreatedTokenDto create(@Valid @RequestBody CreateTokenRequest body) {
         AuthenticatedUser caller = currentUser.require();
         ApiTokenScope scope = parseScope(body.scope());
         ApiTokenService.IssuedToken issued = tokens.create(
-                tenant(caller), caller.userId(), body.name(), scope, body.expiryDays());
+                caller.tenant(), caller.userId(), body.name(), scope, body.expiryDays());
         return new CreatedTokenDto(ApiTokenDto.from(issued.token()), issued.secret());
     }
 
+    @Operation(operationId = "revokeApiToken")
     @DeleteMapping("/{tokenId}")
     public ResponseEntity<Void> revoke(@PathVariable UUID tokenId) {
         AuthenticatedUser caller = currentUser.require();
-        tokens.revoke(tenant(caller), caller.userId(), tokenId);
+        tokens.revoke(caller.tenant(), caller.userId(), tokenId);
         return ResponseEntity.noContent().build();
     }
 
@@ -110,9 +116,5 @@ public class ApiTokenController {
         } catch (IllegalArgumentException e) {
             throw new IllegalArgumentException("scope must be READ or FULL, got: " + raw);
         }
-    }
-
-    private static TenantContext tenant(AuthenticatedUser caller) {
-        return new TenantContext(caller.tenantId().toString());
     }
 }

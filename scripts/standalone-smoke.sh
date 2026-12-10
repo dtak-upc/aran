@@ -13,8 +13,9 @@
 # Postgres through `docker compose exec`, and the script must run on the compose host.
 set -euo pipefail
 
-BASE="${ARAN_BASE_URL:-http://localhost:8080}"
-KEYCLOAK="${ARAN_KEYCLOAK_BASE:-http://localhost:8080/auth}"
+# ARAN_HTTP_PORT is the compose file's own: the stack publishes there, so the smoke test looks there.
+BASE="${ARAN_BASE_URL:-http://localhost:${ARAN_HTTP_PORT:-8080}}"
+KEYCLOAK="${ARAN_KEYCLOAK_BASE:-$BASE/auth}"
 ADMIN_USER="${ARAN_ADMIN_USERNAME:-alice}"
 ADMIN_PASSWORD="${ARAN_ADMIN_PASSWORD:-}"
 DEMO_CSV="${ARAN_DEMO_CSV:-demo/seminar/acm_papers.csv}"
@@ -37,16 +38,28 @@ echo "  $POLICY"
 grep -q 'api-token-bearer' <<<"$POLICY" \
     || fail "this deployment does not accept api-token-bearer, so the SDK path is off"
 
+# The banner aran-app prints once, when it generated the owner's password itself.
+password_from_log() { sed -n 's/^.*│    password: \(.*\)$/\1/p' | tail -n 1; }
+
+if [[ -z "$ADMIN_PASSWORD" ]]; then
+    step "Reading the first-run password from aran-app's log"
+    # The API answers a few seconds before the first start creates the owner and prints the
+    # banner, so one read made as soon as the API is up finds nothing on a fresh install.
+    # `|| true`: without Docker here there is no log to read, and the message below says so.
+    for _ in $(seq 1 30); do
+        ADMIN_PASSWORD="$("${COMPOSE[@]}" logs --no-color aran-app 2>/dev/null | password_from_log || true)"
+        [[ -n "$ADMIN_PASSWORD" ]] && break
+        sleep 2
+    done
+fi
 if [[ -z "$ADMIN_PASSWORD" ]]; then
     cat >&2 <<EOF
 
-  ARAN_ADMIN_PASSWORD is not set.
+  ARAN_ADMIN_PASSWORD is not set, and aran-app's log does not hold the first-run password.
 
-  The first-run password is generated and printed ONCE to the app's log. Find it with:
-
-      docker compose -f compose.standalone.yml logs aran-app | grep -A3 'first-run administrator'
-
-  then re-run with ARAN_ADMIN_PASSWORD=<that value>.
+  The password is generated and printed ONCE, at the first start. If the log has rotated since,
+  or this is not the compose host, re-run with ARAN_ADMIN_PASSWORD=<the owner's password>, or
+  set a new one with: ./aran admin reset-password
 
 EOF
     exit 2
@@ -69,28 +82,31 @@ TOKEN_RESPONSE="$(direct_grant)"
 
 if grep -q 'not fully set up' <<<"$TOKEN_RESPONSE"; then
     # The seeded owner's password is temporary — the browser would force a change at first
-    # login (docs-site/docs/administration/standalone.md says so). A script cannot drive that
+    # login (docs-site/docs/run/standalone.md says so). A script cannot drive that
     # form, so it completes
     # the same change over the Admin API with the aran-backend service account — which is
     # also the live proof that service account can manage users at all (V6's risk item).
+    #
+    # Inside the Keycloak container, with its own admin CLI: Aran's /auth proxy forwards only
+    # what sign-in needs, so the Admin API is not reachable on Aran's port.
     step "First login: completing the forced password change via the Admin API"
     ADMIN_CLIENT_SECRET="${ARAN_KEYCLOAK_ADMIN_CLIENT_SECRET:-dev-backend-secret-change-in-prod}"
-    KC_ADMIN_TOKEN="$(curl -sf -X POST \
-        "$KEYCLOAK/realms/aran/protocol/openid-connect/token" \
-        -d "client_id=aran-backend" -d "client_secret=$ADMIN_CLIENT_SECRET" \
-        -d "grant_type=client_credentials" \
-        | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')" \
+    KCADM=("${COMPOSE[@]}" exec -T keycloak /opt/keycloak/bin/kcadm.sh)
+    KCADM_CONFIG=(--config /tmp/standalone-smoke-kcadm.config)
+    "${KCADM[@]}" config credentials "${KCADM_CONFIG[@]}" --server http://localhost:8080/auth \
+        --realm aran --client aran-backend --secret "$ADMIN_CLIENT_SECRET" >/dev/null \
         || fail "the aran-backend service account could not sign in"
-    USER_ID="$(curl -sf "$KEYCLOAK/admin/realms/aran/users?username=$ADMIN_USER&exact=true" \
-        -H "Authorization: Bearer $KC_ADMIN_TOKEN" \
-        | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["id"])')" \
+    USER_ID="$("${KCADM[@]}" get users "${KCADM_CONFIG[@]}" -r aran \
+        -q "username=$ADMIN_USER" -q exact=true --fields id --format csv --noquotes)" \
         || fail "could not resolve $ADMIN_USER via the Admin API"
-    PASSWORD_JSON="$(ADMIN_PASSWORD="$ADMIN_PASSWORD" python3 -c \
-        'import json,os; print(json.dumps({"type":"password","value":os.environ["ADMIN_PASSWORD"],"temporary":False}))')"
-    curl -sf -X PUT "$KEYCLOAK/admin/realms/aran/users/$USER_ID/reset-password" \
-        -H "Authorization: Bearer $KC_ADMIN_TOKEN" -H 'Content-Type: application/json' \
-        -d "$PASSWORD_JSON" \
+    [[ -n "$USER_ID" ]] || fail "could not resolve $ADMIN_USER via the Admin API"
+    # On stdin, so the password is not on a command line.
+    ADMIN_PASSWORD="$ADMIN_PASSWORD" python3 -c \
+        'import json,os; print(json.dumps({"type":"password","value":os.environ["ADMIN_PASSWORD"],"temporary":False}))' \
+        | "${KCADM[@]}" update "users/$USER_ID/reset-password" "${KCADM_CONFIG[@]}" -r aran -f - \
         || fail "could not complete the password change"
+    # The config holds the service account's token: do not leave it in the container.
+    "${COMPOSE[@]}" exec -T keycloak rm -f /tmp/standalone-smoke-kcadm.config || true
     TOKEN_RESPONSE="$(direct_grant)"
 fi
 grep -q 'access_token' <<<"$TOKEN_RESPONSE" || fail "could not sign in as $ADMIN_USER: $TOKEN_RESPONSE"
@@ -116,6 +132,13 @@ step "Confirming the seeded owner is a real member of a real tenant"
 MEMBERS="$(curl -sf -H "Authorization: Bearer $ACCESS_TOKEN" "$BASE/api/tenant/members")" \
     || fail "could not list tenant members — the bootstrap may not have run"
 grep -q '"role":"OWNER"' <<<"$MEMBERS" || fail "no OWNER in the members list: $MEMBERS"
+
+step "Confirming the sign-in page's first-run flag has cleared"
+# The login page shows its first-run card while GET /api/auth/policy says firstRunPending (UI
+# audit J1-F20). That is only true until the first authenticated request; the sign-in above is
+# one, so a flag still raised here would leave the card up for ever.
+curl -sf "$BASE/api/auth/policy" | grep -q '"firstRunPending":false' \
+    || fail "firstRunPending is still true after a sign-in — the sign-in page would keep its first-run card"
 
 step "Creating a project and a repository"
 PROJECT_ID="$(curl -sf "${auth[@]}" -H 'Content-Type: application/json' \
@@ -177,7 +200,7 @@ step "Querying"
 # path legitimately has no active schema — the error must SAY that, as a client error, not 500.
 EXPORT="$(curl -s -w '\n%{http_code}' "${auth[@]}" -H 'Content-Type: application/json' \
     -X POST "$BASE/api/query/export" \
-    -d '{"oql":"SELECT Paper.title FROM Paper","format":"CSV"}')" \
+    -d "{\"projectId\":\"$PROJECT_ID\",\"oql\":\"SELECT Paper.title FROM Paper\",\"format\":\"CSV\"}")" \
     || fail "the export request did not complete"
 EXPORT_STATUS="${EXPORT##*$'\n'}"
 EXPORT="${EXPORT%$'\n'*}"

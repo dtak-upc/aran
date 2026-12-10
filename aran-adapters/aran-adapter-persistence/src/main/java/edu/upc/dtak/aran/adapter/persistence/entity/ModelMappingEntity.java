@@ -12,7 +12,6 @@ import lombok.AllArgsConstructor;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
-import org.hibernate.annotations.Filter;
 import org.hibernate.annotations.JdbcTypeCode;
 import org.hibernate.type.SqlTypes;
 
@@ -28,12 +27,11 @@ import org.hibernate.type.SqlTypes;
         uniqueConstraints = @UniqueConstraint(
                 name = "uq_model_mapping_model_kind_src_tgt",
                 columnNames = {"model_id", "kind", "source_iri", "target_iri"}))
-@Filter(name = "tenantFilter", condition = "tenant_id = :tenantId")
 @Getter
 @Setter
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
 @AllArgsConstructor
-public class ModelMappingEntity {
+public class ModelMappingEntity implements TenantOwned {
 
     @Id
     @Column(nullable = false, updatable = false)

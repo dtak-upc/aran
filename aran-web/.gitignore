@@ -27,3 +27,6 @@ dist-ssr
 e2e/.auth/
 test-results/
 playwright-report/
+
+# Written by `npm run generate:api` to cross-check a contract; never committed
+src/services/openapi.d.ts

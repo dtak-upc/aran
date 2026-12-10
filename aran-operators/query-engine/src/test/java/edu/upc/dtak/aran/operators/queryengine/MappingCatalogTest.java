@@ -1,6 +1,9 @@
 package edu.upc.dtak.aran.operators.queryengine;
 
+import edu.upc.dtak.aran.core.testing.TestProjects;
+
 import edu.upc.dtak.aran.core.domain.ColumnProfile;
+import edu.upc.dtak.aran.core.domain.ColumnProfiles;
 import edu.upc.dtak.aran.core.domain.Dataset;
 import edu.upc.dtak.aran.core.domain.DatasetRepository;
 import edu.upc.dtak.aran.core.domain.DeclaredForeignKey;
@@ -49,8 +52,8 @@ class MappingCatalogTest {
         TenantContext tenant = new TenantContext("test-tenant");
         UUID versionId = UUID.randomUUID();
         
-        when(graphStore.currentVersion(tenant)).thenReturn(
-                new GraphVersion(versionId, UUID.randomUUID(), 1, "PROMOTED", java.time.Instant.now(), UUID.randomUUID(), java.time.Instant.now(), "system")
+        when(graphStore.currentVersion(tenant, TestProjects.DEFAULT)).thenReturn(
+                new GraphVersion(versionId, UUID.randomUUID(), TestProjects.DEFAULT, 1, "PROMOTED", java.time.Instant.now(), UUID.randomUUID(), java.time.Instant.now(), "system")
         );
 
         Model m = ModelFactory.createDefaultModel();
@@ -151,7 +154,7 @@ class MappingCatalogTest {
         when(graphStore.query(eq(tenant), anyString())).thenReturn(m);
 
         MappingCatalogOperator operator = new MappingCatalogOperator(graphStore, null);
-        MappingCatalog catalog = operator.getCatalog(tenant);
+        MappingCatalog catalog = operator.getCatalog(tenant, TestProjects.DEFAULT);
 
         assertThat(catalog.classes()).containsKey("urn:IArtworks");
         MappingCatalog.IntegratedClass artworks = catalog.classes().get("urn:IArtworks");
@@ -217,8 +220,8 @@ class MappingCatalogTest {
         GraphStore graphStore = mock(GraphStore.class);
         TenantContext tenant = new TenantContext("test-tenant");
         UUID versionId = UUID.randomUUID();
-        when(graphStore.currentVersion(tenant)).thenReturn(
-                new GraphVersion(versionId, UUID.randomUUID(), 1, "PROMOTED", java.time.Instant.now(), UUID.randomUUID(), java.time.Instant.now(), "system")
+        when(graphStore.currentVersion(tenant, TestProjects.DEFAULT)).thenReturn(
+                new GraphVersion(versionId, UUID.randomUUID(), TestProjects.DEFAULT, 1, "PROMOTED", java.time.Instant.now(), UUID.randomUUID(), java.time.Instant.now(), "system")
         );
 
         Model m = ModelFactory.createDefaultModel();
@@ -239,7 +242,7 @@ class MappingCatalogTest {
         when(graphStore.query(eq(tenant), anyString())).thenReturn(m);
 
         MappingCatalogOperator operator = new MappingCatalogOperator(graphStore, null);
-        MappingCatalog catalog = operator.getCatalog(tenant);
+        MappingCatalog catalog = operator.getCatalog(tenant, TestProjects.DEFAULT);
 
         MappingCatalog.SourceView source = catalog.classes().get("urn:IWidget").sources().get(0);
         assertThat(source.sourceRefs()).containsEntry("year", "urn:src:Widget/year");
@@ -251,8 +254,8 @@ class MappingCatalogTest {
         GraphStore graphStore = mock(GraphStore.class);
         TenantContext tenant = new TenantContext("test-tenant");
         UUID versionId = UUID.randomUUID();
-        when(graphStore.currentVersion(tenant)).thenReturn(
-                new GraphVersion(versionId, UUID.randomUUID(), 1, "PROMOTED", java.time.Instant.now(), UUID.randomUUID(), java.time.Instant.now(), "system")
+        when(graphStore.currentVersion(tenant, TestProjects.DEFAULT)).thenReturn(
+                new GraphVersion(versionId, UUID.randomUUID(), TestProjects.DEFAULT, 1, "PROMOTED", java.time.Instant.now(), UUID.randomUUID(), java.time.Instant.now(), "system")
         );
 
         Model m = ModelFactory.createDefaultModel();
@@ -271,7 +274,7 @@ class MappingCatalogTest {
         when(graphStore.query(eq(tenant), anyString())).thenReturn(m);
 
         MappingCatalogOperator operator = new MappingCatalogOperator(graphStore, null);
-        MappingCatalog catalog = operator.getCatalog(tenant);
+        MappingCatalog catalog = operator.getCatalog(tenant, TestProjects.DEFAULT);
 
         MappingCatalog.SourceView source = catalog.classes().get("urn:IWidget").sources().get(0);
         assertThat(source.expansionStatus()).isEqualTo("EXPANDED");
@@ -292,8 +295,8 @@ class MappingCatalogTest {
         GraphStore graphStore = mock(GraphStore.class);
         TenantContext tenant = new TenantContext("test-tenant");
         UUID versionId = UUID.randomUUID();
-        when(graphStore.currentVersion(tenant)).thenReturn(
-                new GraphVersion(versionId, UUID.randomUUID(), 1, "PROMOTED", java.time.Instant.now(), UUID.randomUUID(), java.time.Instant.now(), "system")
+        when(graphStore.currentVersion(tenant, TestProjects.DEFAULT)).thenReturn(
+                new GraphVersion(versionId, UUID.randomUUID(), TestProjects.DEFAULT, 1, "PROMOTED", java.time.Instant.now(), UUID.randomUUID(), java.time.Instant.now(), "system")
         );
 
         // ProfileStatsSource.statsFor only looks a dataset up when its id parses as a UUID (a
@@ -341,7 +344,7 @@ class MappingCatalogTest {
         ProfileStatsSource profileStats = new ProfileStatsSource(repo);
 
         MappingCatalogOperator operator = new MappingCatalogOperator(graphStore, profileStats);
-        MappingCatalog catalog = operator.getCatalog(tenant);
+        MappingCatalog catalog = operator.getCatalog(tenant, TestProjects.DEFAULT);
 
         MappingCatalog.IntegratedClass widget = catalog.classes().get("urn:IWidget");
         assertThat(widget.sources()).hasSize(1);
@@ -368,9 +371,8 @@ class MappingCatalogTest {
     void profilesRemapToColumnMapValueNamespaceViaSourceRef() {
         // The bug this pins: in production, columnMap values are full source-property IRIs
         // (QUERY 1 binds ?srcProp, minted by BootstrapEngine.sourcePropertyIri), while freyja
-        // profiles carry the RAW physical column name. The four plan-time resolution sites
-        // (WrapperTable.profileAt, IntegratedClassTable.soleSourceProfileAt,
-        // WrapperStatistic/AranStatistic.isSingleColumnKey) all match
+        // profiles carry the RAW physical column name. The plan-time resolution sites
+        // (SourceView.profileOf, WrapperStatistic.isSingleColumnKey) all match
         // cp.columnName().equals(columnMap value) — so against a real bootstrapped catalog no
         // profile ever resolved and NDV/null-fraction/key evidence silently never reached the
         // planner; only rowCount (name-free) survived. Every other test in the suite uses raw
@@ -380,8 +382,8 @@ class MappingCatalogTest {
         GraphStore graphStore = mock(GraphStore.class);
         TenantContext tenant = new TenantContext("test-tenant");
         UUID versionId = UUID.randomUUID();
-        when(graphStore.currentVersion(tenant)).thenReturn(
-                new GraphVersion(versionId, UUID.randomUUID(), 1, "PROMOTED", java.time.Instant.now(), UUID.randomUUID(), java.time.Instant.now(), "system")
+        when(graphStore.currentVersion(tenant, TestProjects.DEFAULT)).thenReturn(
+                new GraphVersion(versionId, UUID.randomUUID(), TestProjects.DEFAULT, 1, "PROMOTED", java.time.Instant.now(), UUID.randomUUID(), java.time.Instant.now(), "system")
         );
 
         UUID datasetId = UUID.randomUUID();
@@ -418,7 +420,7 @@ class MappingCatalogTest {
         ProfileStatsSource profileStats = new ProfileStatsSource(repo);
 
         MappingCatalogOperator operator = new MappingCatalogOperator(graphStore, profileStats);
-        MappingCatalog catalog = operator.getCatalog(tenant);
+        MappingCatalog catalog = operator.getCatalog(tenant, TestProjects.DEFAULT);
 
         MappingCatalog.SourceView source = catalog.classes().get("urn:IWidget").sources().get(0);
         // Both properties are unaligned, so columnMap maps each IRI to itself — the values are
@@ -451,14 +453,14 @@ class MappingCatalogTest {
         // Reachable only since Flyway V36 (V40/V44) widened column_profile's key to include
         // `subject`: before it, a HARVESTED row and a SNAPSHOT row for one column could not
         // coexist at all, so this pair never arrived here. Every plan-time lookup below the
-        // catalog resolves a column to a profile by FIRST NAME MATCH, and AranStatistic's key
+        // catalog resolves a column to a profile by FIRST NAME MATCH, and WrapperStatistic's key
         // detection returns false outright on a HARVESTED row — so keeping both would make
         // "is this column a verified key" depend on which row the list happens to hold first.
         GraphStore graphStore = mock(GraphStore.class);
         TenantContext tenant = new TenantContext("test-tenant");
         UUID versionId = UUID.randomUUID();
-        when(graphStore.currentVersion(tenant)).thenReturn(
-                new GraphVersion(versionId, UUID.randomUUID(), 1, "PROMOTED", java.time.Instant.now(),
+        when(graphStore.currentVersion(tenant, TestProjects.DEFAULT)).thenReturn(
+                new GraphVersion(versionId, UUID.randomUUID(), TestProjects.DEFAULT, 1, "PROMOTED", java.time.Instant.now(),
                         UUID.randomUUID(), java.time.Instant.now(), "system"));
 
         UUID datasetId = UUID.randomUUID();
@@ -498,7 +500,7 @@ class MappingCatalogTest {
         MappingCatalogOperator operator =
                 new MappingCatalogOperator(graphStore, new ProfileStatsSource(repo));
         MappingCatalog.SourceView source =
-                operator.getCatalog(tenant).classes().get("urn:IWidget").sources().get(0);
+                operator.getCatalog(tenant, TestProjects.DEFAULT).classes().get("urn:IWidget").sources().get(0);
 
         assertThat(source.profiles())
                 .extracting(ColumnProfile::columnName, ColumnProfile::subject, ColumnProfile::cardinality)
@@ -508,45 +510,18 @@ class MappingCatalogTest {
     }
 
     private static ColumnProfile harvestedProfile(String column, long cardinality, double uniqueness) {
-        return new ColumnProfile(
-                UUID.randomUUID(), UUID.randomUUID(), column, 0, "UNKNOWN",
-                cardinality, null, uniqueness, 0.0,
-                0.0, 0L, 0L, 0.0, 0.0,
-                0.0, 0.0, 0.0, 0.0,
-                0, 0, 0.0,
-                0L, 0, 0, 0.0, 0.0,
-                null, null,
-                false, false,
-                List.of(), List.of(),
-                "HARVESTED", null);
+        return ColumnProfiles.column(column).sourceType("UNKNOWN")
+                .cardinality(cardinality).uniqueness(uniqueness).harvested().build();
     }
 
     private static ColumnProfile columnProfile(String column, long cardinality, double uniqueness) {
-        return new ColumnProfile(
-                UUID.randomUUID(), UUID.randomUUID(), column, 0, "VARCHAR",
-                cardinality, null, uniqueness, 0.0,
-                0.0, 0L, 0L, 0.0, 0.0,
-                0.0, 0.0, 0.0, 0.0,
-                0, 0, 0.0,
-                0L, 0, 0, 0.0, 0.0,
-                null, null,
-                false, false,
-                List.of(), List.of());
+        return ColumnProfiles.column(column).cardinality(cardinality).uniqueness(uniqueness).build();
     }
 
     private static ColumnProfile wrapperOutputProfile(String column, long cardinality, double uniqueness,
                                                        String classIri) {
-        return new ColumnProfile(
-                UUID.randomUUID(), UUID.randomUUID(), column, 0, "VARCHAR",
-                cardinality, null, uniqueness, 0.0,
-                0.0, 0L, 0L, 0.0, 0.0,
-                0.0, 0.0, 0.0, 0.0,
-                0, 0, 0.0,
-                0L, 0, 0, 0.0, 0.0,
-                null, null,
-                false, false,
-                List.of(), List.of(),
-                "WRAPPER_OUTPUT", classIri);
+        return ColumnProfiles.column(column).cardinality(cardinality).uniqueness(uniqueness)
+                .wrapperOutput(classIri).build();
     }
 
     private static Dataset dataset(UUID id, List<ColumnProfile> columns) {
@@ -562,8 +537,8 @@ class MappingCatalogTest {
         GraphStore graphStore = mock(GraphStore.class);
         TenantContext tenant = new TenantContext("test-tenant");
         UUID versionId = UUID.randomUUID();
-        when(graphStore.currentVersion(tenant)).thenReturn(
-                new GraphVersion(versionId, UUID.randomUUID(), 1, "PROMOTED", java.time.Instant.now(), UUID.randomUUID(), java.time.Instant.now(), "system"));
+        when(graphStore.currentVersion(tenant, TestProjects.DEFAULT)).thenReturn(
+                new GraphVersion(versionId, UUID.randomUUID(), TestProjects.DEFAULT, 1, "PROMOTED", java.time.Instant.now(), UUID.randomUUID(), java.time.Instant.now(), "system"));
 
         UUID datasetId = UUID.randomUUID();
         Model m = ModelFactory.createDefaultModel();
@@ -598,7 +573,7 @@ class MappingCatalogTest {
         ProfileStatsSource profileStats = new ProfileStatsSource(repo);
 
         MappingCatalogOperator operator = new MappingCatalogOperator(graphStore, profileStats);
-        MappingCatalog catalog = operator.getCatalog(tenant);
+        MappingCatalog catalog = operator.getCatalog(tenant, TestProjects.DEFAULT);
 
         MappingCatalog.SourceView source = catalog.classes().get("urn:IWidget").sources().get(0);
         assertThat(source.expansionStatus()).isEqualTo("OPAQUE");
@@ -620,8 +595,8 @@ class MappingCatalogTest {
         GraphStore graphStore = mock(GraphStore.class);
         TenantContext tenant = new TenantContext("test-tenant");
         UUID versionId = UUID.randomUUID();
-        when(graphStore.currentVersion(tenant)).thenReturn(
-                new GraphVersion(versionId, UUID.randomUUID(), 1, "PROMOTED", java.time.Instant.now(), UUID.randomUUID(), java.time.Instant.now(), "system"));
+        when(graphStore.currentVersion(tenant, TestProjects.DEFAULT)).thenReturn(
+                new GraphVersion(versionId, UUID.randomUUID(), TestProjects.DEFAULT, 1, "PROMOTED", java.time.Instant.now(), UUID.randomUUID(), java.time.Instant.now(), "system"));
 
         UUID datasetId = UUID.randomUUID();
         Model m = ModelFactory.createDefaultModel();
@@ -652,7 +627,7 @@ class MappingCatalogTest {
         ProfileStatsSource profileStats = new ProfileStatsSource(repo);
 
         MappingCatalogOperator operator = new MappingCatalogOperator(graphStore, profileStats);
-        MappingCatalog catalog = operator.getCatalog(tenant);
+        MappingCatalog catalog = operator.getCatalog(tenant, TestProjects.DEFAULT);
 
         MappingCatalog.SourceView source = catalog.classes().get("urn:IWidget").sources().get(0);
         assertThat(source.rowCount()).isEqualTo(500L);
@@ -669,8 +644,8 @@ class MappingCatalogTest {
         GraphStore graphStore = mock(GraphStore.class);
         TenantContext tenant = new TenantContext("test-tenant");
         UUID versionId = UUID.randomUUID();
-        when(graphStore.currentVersion(tenant)).thenReturn(
-                new GraphVersion(versionId, UUID.randomUUID(), 1, "PROMOTED", java.time.Instant.now(), UUID.randomUUID(), java.time.Instant.now(), "system"));
+        when(graphStore.currentVersion(tenant, TestProjects.DEFAULT)).thenReturn(
+                new GraphVersion(versionId, UUID.randomUUID(), TestProjects.DEFAULT, 1, "PROMOTED", java.time.Instant.now(), UUID.randomUUID(), java.time.Instant.now(), "system"));
 
         UUID datasetId = UUID.randomUUID();
         Model m = ModelFactory.createDefaultModel();
@@ -703,7 +678,7 @@ class MappingCatalogTest {
         ProfileStatsSource profileStats = new ProfileStatsSource(repo);
 
         MappingCatalogOperator operator = new MappingCatalogOperator(graphStore, profileStats);
-        MappingCatalog catalog = operator.getCatalog(tenant);
+        MappingCatalog catalog = operator.getCatalog(tenant, TestProjects.DEFAULT);
 
         MappingCatalog.SourceView source = catalog.classes().get("urn:IWidget").sources().get(0);
         assertThat(source.expansionStatus()).isEqualTo("EXPANDED");
@@ -761,8 +736,8 @@ class MappingCatalogTest {
         GraphStore graphStore = mock(GraphStore.class);
         TenantContext tenant = new TenantContext("test-tenant");
         UUID versionId = UUID.randomUUID();
-        when(graphStore.currentVersion(tenant)).thenReturn(
-                new GraphVersion(versionId, UUID.randomUUID(), 1, "PROMOTED", java.time.Instant.now(), UUID.randomUUID(), java.time.Instant.now(), "system"));
+        when(graphStore.currentVersion(tenant, TestProjects.DEFAULT)).thenReturn(
+                new GraphVersion(versionId, UUID.randomUUID(), TestProjects.DEFAULT, 1, "PROMOTED", java.time.Instant.now(), UUID.randomUUID(), java.time.Instant.now(), "system"));
 
         TwoClassFixture fixture = twoClassFixture();
         when(graphStore.query(eq(tenant), anyString())).thenReturn(fixture.model());
@@ -775,7 +750,7 @@ class MappingCatalogTest {
         when(declaredFks.findAllByTenant(tenant)).thenReturn(List.of(harvestedFk));
 
         MappingCatalogOperator operator = new MappingCatalogOperator(graphStore, null, declaredFks);
-        MappingCatalog catalog = operator.getCatalog(tenant);
+        MappingCatalog catalog = operator.getCatalog(tenant, TestProjects.DEFAULT);
 
         assertThat(catalog.declaredEdges()).singleElement().satisfies(edge -> {
             assertThat(edge.tier()).isEqualTo(Tier.DECLARED);
@@ -795,8 +770,8 @@ class MappingCatalogTest {
         GraphStore graphStore = mock(GraphStore.class);
         TenantContext tenant = new TenantContext("test-tenant");
         UUID versionId = UUID.randomUUID();
-        when(graphStore.currentVersion(tenant)).thenReturn(
-                new GraphVersion(versionId, UUID.randomUUID(), 1, "PROMOTED", java.time.Instant.now(), UUID.randomUUID(), java.time.Instant.now(), "system"));
+        when(graphStore.currentVersion(tenant, TestProjects.DEFAULT)).thenReturn(
+                new GraphVersion(versionId, UUID.randomUUID(), TestProjects.DEFAULT, 1, "PROMOTED", java.time.Instant.now(), UUID.randomUUID(), java.time.Instant.now(), "system"));
 
         TwoClassFixture fixture = twoClassFixture();
         when(graphStore.query(eq(tenant), anyString())).thenReturn(fixture.model());
@@ -810,7 +785,7 @@ class MappingCatalogTest {
         when(declaredFks.findAllByTenant(tenant)).thenReturn(List.of(unresolvable));
 
         MappingCatalogOperator operator = new MappingCatalogOperator(graphStore, null, declaredFks);
-        MappingCatalog catalog = operator.getCatalog(tenant);
+        MappingCatalog catalog = operator.getCatalog(tenant, TestProjects.DEFAULT);
 
         assertThat(catalog.declaredEdges()).as("can't place it -> dropped, not a partial/wrong edge").isEmpty();
         assertThat(catalog.referentialEdges()).isEmpty();
@@ -822,8 +797,8 @@ class MappingCatalogTest {
         GraphStore graphStore = mock(GraphStore.class);
         TenantContext tenant = new TenantContext("test-tenant");
         UUID versionId = UUID.randomUUID();
-        when(graphStore.currentVersion(tenant)).thenReturn(
-                new GraphVersion(versionId, UUID.randomUUID(), 1, "PROMOTED", java.time.Instant.now(), UUID.randomUUID(), java.time.Instant.now(), "system"));
+        when(graphStore.currentVersion(tenant, TestProjects.DEFAULT)).thenReturn(
+                new GraphVersion(versionId, UUID.randomUUID(), TestProjects.DEFAULT, 1, "PROMOTED", java.time.Instant.now(), UUID.randomUUID(), java.time.Instant.now(), "system"));
 
         TwoClassFixture fixture = twoClassFixture();
         when(graphStore.query(eq(tenant), anyString())).thenReturn(fixture.model());
@@ -831,7 +806,7 @@ class MappingCatalogTest {
         // The pre-Task-3 constructor shape — exactly what every other test in this file already
         // uses. No DeclaredForeignKeyRepository exists to call, so nothing new can run.
         MappingCatalogOperator operator = new MappingCatalogOperator(graphStore, null);
-        MappingCatalog catalog = operator.getCatalog(tenant);
+        MappingCatalog catalog = operator.getCatalog(tenant, TestProjects.DEFAULT);
 
         assertThat(catalog.declaredEdges()).isEmpty();
         assertThat(catalog.referentialEdges()).isEmpty();
@@ -843,8 +818,8 @@ class MappingCatalogTest {
         GraphStore graphStore = mock(GraphStore.class);
         TenantContext tenant = new TenantContext("test-tenant");
         UUID versionId = UUID.randomUUID();
-        when(graphStore.currentVersion(tenant)).thenReturn(
-                new GraphVersion(versionId, UUID.randomUUID(), 1, "PROMOTED", java.time.Instant.now(), UUID.randomUUID(), java.time.Instant.now(), "system"));
+        when(graphStore.currentVersion(tenant, TestProjects.DEFAULT)).thenReturn(
+                new GraphVersion(versionId, UUID.randomUUID(), TestProjects.DEFAULT, 1, "PROMOTED", java.time.Instant.now(), UUID.randomUUID(), java.time.Instant.now(), "system"));
 
         TwoClassFixture fixture = twoClassFixture();
         when(graphStore.query(eq(tenant), anyString())).thenReturn(fixture.model());
@@ -853,9 +828,45 @@ class MappingCatalogTest {
         when(declaredFks.findAllByTenant(tenant)).thenReturn(List.of());
 
         MappingCatalogOperator operator = new MappingCatalogOperator(graphStore, null, declaredFks);
-        MappingCatalog catalog = operator.getCatalog(tenant);
+        MappingCatalog catalog = operator.getCatalog(tenant, TestProjects.DEFAULT);
 
         assertThat(catalog.declaredEdges()).isEmpty();
         assertThat(catalog.referentialEdges()).isEmpty();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @DisplayName("a graph wrapper that fails the screen fails the catalog, naming its class — the"
+            + " text never runs and the class is never silently dropped")
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "SELECT * FROM read_text('/etc/hostname')",
+            "SELECT a FROM ${SNAPSHOT} WHERE 1 = 1; COPY ${SNAPSHOT} TO '/tmp/x.csv'",
+    })
+    void refusesAnUnscreenedGraphWrapper(String wrapper) {
+        GraphStore graphStore = mock(GraphStore.class);
+        TenantContext tenant = new TenantContext("test-tenant");
+        when(graphStore.currentVersion(tenant, TestProjects.DEFAULT)).thenReturn(new GraphVersion(UUID.randomUUID(),
+                UUID.randomUUID(), TestProjects.DEFAULT, 1, "PROMOTED", java.time.Instant.now(), UUID.randomUUID(),
+                java.time.Instant.now(), "system"));
+
+        Model m = ModelFactory.createDefaultModel();
+        Resource iPaper = m.createResource("urn:IPaper");
+        m.add(iPaper, RDF.type, m.createResource(INTEGRATED_RESOURCE));
+        m.add(iPaper, RDF.type, RDFS.Class);
+        Resource paper = m.createResource("urn:src:Paper");
+        m.add(paper, RDFS.subClassOf, iPaper);
+        m.add(paper, m.createProperty(WRAPPER_SQL), wrapper);
+        m.add(paper, m.createProperty(DATASET_ID), "ds-1");
+        when(graphStore.query(eq(tenant), anyString())).thenReturn(m);
+
+        MappingCatalogOperator operator = new MappingCatalogOperator(graphStore, null);
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> operator.getCatalog(tenant, TestProjects.DEFAULT))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("urn:src:Paper")
+                .hasMessageContaining(wrapper.contains("read_text") ? "read_text" : "one statement only");
+        var result = operator.execute(TestProjects.request(
+                tenant.value(), null, "default", java.util.Map.of()));
+        assertThat(result.success()).isFalse();
+        assertThat(result.errorMessage()).contains("urn:src:Paper");
     }
 }

@@ -24,7 +24,6 @@ class JdbcTableExtractorGuardTest {
         @Override public Driver loadDriver(String engine) {
             throw new AssertionError("the outbound screen must run before any driver work");
         }
-        @Override public void unloadDriver(String engine) {}
     };
 
     private static RelationalDatabaseRepository repo(String host) {

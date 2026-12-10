@@ -10,6 +10,7 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 import java.util.Map;
 
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.catalog;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -20,27 +21,6 @@ class OqlPlannerTest {
 
     private static final String NS  = "http://www.essi.upc.edu/DTIM/NextiaDI/";
     private static final String SRC = NS + "source/";
-
-    private static final String ARTWORKS  = NS + "integration/Artworks";
-    private static final String IARTIST   = NS + "integration/IArtist";
-    private static final String P_TITLE   = NS + "integration/title";
-    private static final String P_NAME    = NS + "integration/name";
-    private static final String P_AID     = SRC + "ds1/CMOA/artist_id";
-    private static final String P_ID      = SRC + "ds2/Artist/id";
-    private static final String HAS_ARTIST = NS + "integration/hasArtist";
-
-    private MappingCatalog catalog() {
-        var artworks = new MappingCatalog.IntegratedClass(ARTWORKS, List.of(
-                new MappingCatalog.SourceView("ds1", "SELECT 1",
-                        Map.of(P_TITLE, "title", P_AID, "artist_id"))));
-        var iartist = new MappingCatalog.IntegratedClass(IARTIST, List.of(
-                new MappingCatalog.SourceView("ds2", "SELECT 1",
-                        Map.of(P_ID, "id", P_NAME, "name"))));
-        var join = new MappingCatalog.JoinProperty(HAS_ARTIST, ARTWORKS, IARTIST, P_AID, P_ID);
-        return new MappingCatalog(
-                Map.of(ARTWORKS, artworks, IARTIST, iartist),
-                List.of(join), List.of(), "v1");
-    }
 
     @Test
     void runningExampleProducesCorrectPlanShape() {
@@ -94,10 +74,7 @@ class OqlPlannerTest {
 
         RelNode plan = new OqlPlanner(catalog()).lower(OqlParser.parse(oql));
 
-        assertThat(plan.getRowType().getFieldNames()).containsExactlyInAnyOrder(
-                "http://www.essi.upc.edu/DTIM/NextiaDI/integration/title",
-                "http://www.essi.upc.edu/DTIM/NextiaDI/source/ds1/CMOA/artist_id"
-        );
+        assertThat(plan.getRowType().getFieldNames()).containsExactlyInAnyOrder("title", "artist_id");
     }
 
     @Test
@@ -143,8 +120,7 @@ class OqlPlannerTest {
     private static final String BUILDER_AGGREGATE = "SELECT Artwork.title, COUNT(Artwork.id) AS count_id\n"
             + "FROM Artist -[created]-> Artwork\n"
             + "WHERE Artist.name = 'Miró'\n"
-            + "GROUP BY Artwork.title\n"
-            + "LIMIT 100";
+            + "GROUP BY Artwork.title";
 
     private MappingCatalog builderCatalog() {
         var artist = new MappingCatalog.IntegratedClass(ARTIST, List.of(
@@ -163,7 +139,7 @@ class OqlPlannerTest {
     void builderAggregateOverAFilterOnlyJoinedClassPlans() {
         RelNode plan = new OqlPlanner(builderCatalog()).lower(OqlParser.parse(BUILDER_AGGREGATE));
 
-        assertThat(plan.getRowType().getFieldNames()).containsExactly(P_WORK_TTL, "count_id");
+        assertThat(plan.getRowType().getFieldNames()).containsExactly("title", "count_id");
         assertThat(RelOptUtil.toString(plan)).contains("'Miró'");
     }
 
@@ -171,15 +147,14 @@ class OqlPlannerTest {
     private static final String BUILDER_COUNT_ALL = "SELECT Artwork.title, COUNT(*) AS n\n"
             + "FROM Artwork\n"
             + "GROUP BY Artwork.title\n"
-            + "ORDER BY n DESC\n"
-            + "LIMIT 100";
+            + "ORDER BY n DESC";
 
     @Test
     @DisplayName("the builder's COUNT(*) AS n, ordered by its alias, plans — walkthrough Q4 was unbuildable")
     void builderCountAllOrderedByAliasPlans() {
         RelNode plan = new OqlPlanner(builderCatalog()).lower(OqlParser.parse(BUILDER_COUNT_ALL));
 
-        assertThat(plan.getRowType().getFieldNames()).containsExactly(P_WORK_TTL, "n");
+        assertThat(plan.getRowType().getFieldNames()).containsExactly("title", "n");
     }
 
     @Test

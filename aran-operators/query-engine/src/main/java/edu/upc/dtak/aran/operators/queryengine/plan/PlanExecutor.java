@@ -94,8 +94,17 @@ public final class PlanExecutor {
      * chosen.
      */
     public static Optimized optimize(RelNode rel, PlannerBudget budget) {
+        return optimize(rel, budget, false);
+    }
+
+    /**
+     * As {@link #optimize(RelNode, PlannerBudget)}, with join elimination
+     * ({@link AranRules#JOIN_ELIMINATION}) in the rule set when {@code joinElimination} is true.
+     * It is off everywhere else, which is the shipped default.
+     */
+    public static Optimized optimize(RelNode rel, PlannerBudget budget, boolean joinElimination) {
         VolcanoPlanner planner = (VolcanoPlanner) rel.getCluster().getPlanner();
-        AranRules.install(planner);
+        AranRules.install(planner, joinElimination);
 
         // The flag Volcano actually consults is the one in the Context the planner was built
         // with (OqlPlanner puts it there); setCancelFlag(...) is a documented no-op. A planner
@@ -121,7 +130,7 @@ public final class PlanExecutor {
                         counter.elapsedMillis());
             }
             return new Optimized(withNamesOf(rel, toLogical(best)),
-                    counter.report(budget, degradation));
+                    counter.report(degradation));
         } catch (RelOptPlanner.CannotPlanException e) {
             if (counter.tripped() == null) {
                 throw e;   // a genuine planning failure, not the budget's doing
@@ -130,7 +139,7 @@ public final class PlanExecutor {
                     + "plan existed; answering with the structural plan", counter.tripped(),
                     counter.productions(), counter.elapsedMillis());
             return new Optimized(withNamesOf(rel, structural(rel)),
-                    counter.report(budget, Planning.Degradation.STRUCTURAL_FALLBACK));
+                    counter.report(Planning.Degradation.STRUCTURAL_FALLBACK));
         }
     }
 
@@ -225,7 +234,7 @@ public final class PlanExecutor {
         Planning.@Nullable Tripped tripped() { return tripped; }
         long elapsedMillis() { return (System.nanoTime() - startedNanos) / 1_000_000L; }
 
-        Planning report(PlannerBudget budget, Planning.Degradation degradation) {
+        Planning report(Planning.Degradation degradation) {
             return new Planning(productions, byRule, budget.productionBudget(), elapsedMillis(),
                     degradation, tripped);
         }

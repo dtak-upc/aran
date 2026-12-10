@@ -1,4 +1,5 @@
 import type { DataRepository, Dataset, DatasetAccessMode } from '@/services/types';
+import { engineScansLive } from '@/lib/enrolment';
 
 /**
  * How a dataset is read, in words (J2-F3). The mode is the server's (`DatasetAccessMode`,
@@ -16,7 +17,7 @@ export function accessLabel(mode: DatasetAccessMode | undefined): string {
 export function accessNote(mode: DatasetAccessMode | undefined): string {
   switch (mode) {
     case 'SNAPSHOT':
-      return 'Queries read the dataset\'s lake snapshot. It changes only when the dataset is refreshed or re-uploaded.';
+      return 'Queries read the lake copy the active schema version recorded. A refresh or a new upload is read after the next rebuild and promote.';
     case 'LIVE':
       return 'Every query reads the source directly; nothing is copied into the lake.';
     case 'LIVE_WITH_COPY':
@@ -38,8 +39,6 @@ export function accessNote(mode: DatasetAccessMode | undefined): string {
  * - object storage and Iceberg: live until this dataset has been copied into the lake;
  * - uploads and Singer taps: never.
  */
-const LIVE_SCAN_ENGINES = new Set(['POSTGRESQL', 'MYSQL', 'MARIADB']);
-
 export function readsLive(
   repository: DataRepository | undefined,
   dataset: Pick<Dataset, 'snapshotId'>,
@@ -47,25 +46,11 @@ export function readsLive(
   if (!repository) return false;
   switch (repository.type) {
     case 'RELATIONAL_DB':
-      return !!repository.federated && LIVE_SCAN_ENGINES.has(repository.engine.toUpperCase());
+      return !!repository.federated && engineScansLive(repository.engine, null);
     case 'OBJECT_STORAGE':
     case 'ICEBERG_REST':
       return !dataset.snapshotId;
     default:
       return false;
   }
-}
-
-/**
- * What renaming a dataset does (UI-OD8, audit J2-F6), for the edit dialog to say before the user
- * presses Update. `blocked` — a live dataset's name is the table its queries read, so the rename
- * is refused (the server refuses it too). `warn` — an upload's name seeds its schema IRIs, so its
- * next re-bootstrap or refresh re-mints them and, when alignments use them, is held as BREAKING
- * drift until repaired. A warning, not a block: d1-schema-drift renames an upload on purpose.
- */
-export type RenameImpact = 'none' | 'warn' | 'blocked';
-
-export function renameImpact(live: boolean, originalName: string, nextName: string): RenameImpact {
-  if (live) return 'blocked';
-  return nextName.trim() !== '' && nextName.trim() !== originalName ? 'warn' : 'none';
 }

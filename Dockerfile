@@ -57,9 +57,10 @@ COPY . .
 # Build the executable jar. Skip tests here — tests run in CI before the
 # Docker build step. GIT_COMMIT is passed in because this stage has neither git
 # nor .git — bootBuildInfo's exec provider cannot run here (see build.gradle).
+# generateLicenseReport writes the third-party notices for exactly the jars bootJar packs.
 ARG GIT_COMMIT=unknown
 ENV GIT_COMMIT=${GIT_COMMIT}
-RUN ./gradlew :aran-application:bootJar --no-daemon -x test
+RUN ./gradlew :aran-application:bootJar :aran-application:generateLicenseReport --no-daemon -x test
 
 # ---- Stage 1.5: frontend (optional) --------------------------------------
 # Builds the SPA into the image so the standalone profile serves API and UI from
@@ -76,6 +77,11 @@ COPY aran-web/package*.json ./
 RUN if [ "$WITH_UI" = "true" ]; then npm ci; else mkdir -p node_modules; fi
 COPY aran-web/ ./
 RUN if [ "$WITH_UI" = "true" ]; then npm run build; else mkdir -p dist; fi
+# The bundle's own notices file, renamed so it sits beside the server's in /licenses; no file
+# when there is no bundle.
+RUN mkdir -p /web/licenses \
+ && if [ -f dist/THIRD-PARTY-NOTICES.txt ]; then \
+      cp dist/THIRD-PARTY-NOTICES.txt /web/licenses/THIRD-PARTY-NOTICES-web.txt; fi
 
 # ---- Stage 2: runtime ----------------------------------------------------
 FROM eclipse-temurin:25-jre AS runtime
@@ -104,6 +110,12 @@ COPY --from=builder /workspace/aran-application/build/libs/*.jar app.jar
 # because a COPY cannot be made conditional; the standalone profile points
 # spring.web.resources.static-locations at it, and every other profile ignores it.
 COPY --from=frontend /web/dist/ /app/static/
+
+# What a redistributor of this image must pass on: the project's LICENSE and NOTICE, the
+# third-party notices of every jar in app.jar and, with the SPA, of every npm package in it.
+COPY LICENSE NOTICE /licenses/
+COPY --from=builder /workspace/aran-application/build/reports/dependency-license/THIRD-PARTY-NOTICES.txt /licenses/
+COPY --from=frontend /web/licenses/ /licenses/
 
 # Self-hosted license key path (optional). Mount a PEM file here when
 # running with aran.licensing.mode=signed-token.

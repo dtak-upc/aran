@@ -1,10 +1,12 @@
 package edu.upc.dtak.aran.core.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import edu.upc.dtak.aran.core.domain.MappingKinds;
 import edu.upc.dtak.aran.core.domain.ModelMapping;
+import edu.upc.dtak.aran.core.domain.NxVocab;
 import edu.upc.dtak.aran.core.domain.drift.SchemaFingerprintRepository;
 import edu.upc.dtak.aran.core.domain.drift.StoredSchemaFingerprint;
 import edu.upc.dtak.aran.core.fake.InMemoryIntegrationModelRepository;
@@ -28,7 +30,9 @@ class SchemaDriftRepairTest {
 
     private static final UUID TENANT = UUID.randomUUID();
     private static final UUID PROJECT = UUID.randomUUID();
-    private static final String CLS = "http://ex.org/source/ds/papers";
+    private static final UUID DATASET = UUID.randomUUID();
+    private static final String DATASET_NS = NxVocab.SOURCE_NS + DATASET + "/";
+    private static final String CLS = DATASET_NS + "papers";
 
     private TenantContext tenant;
     private InMemoryIntegrationModelRepository integrationModels;
@@ -71,7 +75,7 @@ class SchemaDriftRepairTest {
     }
 
     private List<ModelMapping> current() {
-        return integrationModels.findMappingsUnderIri(tenant, "http://ex.org/");
+        return integrationModels.findMappingsUnderIri(tenant, NxVocab.SOURCE_NS);
     }
 
     @Test
@@ -79,7 +83,7 @@ class SchemaDriftRepairTest {
     void repointsColumnRename() {
         given(MappingKinds.DATATYPE, CLS + "/venue", "http://global/venue", ModelMapping.ACCEPTED);
 
-        SchemaDriftService.RepairResult result = service.repairRenames(tenant, List.of(
+        SchemaDriftService.RepairResult result = service.repairRenames(tenant, PROJECT, DATASET, List.of(
                 new SchemaDriftService.IriRename(CLS + "/venue", CLS + "/conference")));
 
         assertThat(result.rewritten()).isEqualTo(1);
@@ -100,8 +104,8 @@ class SchemaDriftRepairTest {
         given(MappingKinds.DATATYPE, CLS + "/venue", "http://global/venue", ModelMapping.ACCEPTED);
         given(MappingKinds.DATATYPE, CLS + "/year", "http://global/year", ModelMapping.ACCEPTED);
 
-        String renamed = "http://ex.org/source/ds/publications";
-        int rewritten = service.repairRenames(tenant,
+        String renamed = DATASET_NS + "publications";
+        int rewritten = service.repairRenames(tenant, PROJECT, DATASET,
                 List.of(new SchemaDriftService.IriRename(CLS, renamed))).rewritten();
 
         assertThat(rewritten).isEqualTo(3);
@@ -117,7 +121,7 @@ class SchemaDriftRepairTest {
         given(MappingKinds.DATATYPE, CLS + "_archive/venue", "http://global/venue",
                 ModelMapping.ACCEPTED);
 
-        int rewritten = service.repairRenames(tenant,
+        int rewritten = service.repairRenames(tenant, PROJECT, DATASET,
                 List.of(new SchemaDriftService.IriRename(CLS, CLS + "_v2"))).rewritten();
 
         assertThat(rewritten).isZero();
@@ -132,7 +136,7 @@ class SchemaDriftRepairTest {
         // side. Only checking sourceIri would silently leave half the breakage in place.
         given(MappingKinds.DATATYPE, "http://global/venue", CLS + "/venue", ModelMapping.ACCEPTED);
 
-        service.repairRenames(tenant,
+        service.repairRenames(tenant, PROJECT, DATASET,
                 List.of(new SchemaDriftService.IriRename(CLS + "/venue", CLS + "/conference")));
 
         assertThat(current()).singleElement()
@@ -144,7 +148,7 @@ class SchemaDriftRepairTest {
     void preservesStatus() {
         given(MappingKinds.DATATYPE, CLS + "/venue", "http://global/venue", ModelMapping.SUGGESTED);
 
-        service.repairRenames(tenant,
+        service.repairRenames(tenant, PROJECT, DATASET,
                 List.of(new SchemaDriftService.IriRename(CLS + "/venue", CLS + "/conference")));
 
         assertThat(current()).singleElement()
@@ -158,7 +162,7 @@ class SchemaDriftRepairTest {
         // mapping being correct again is not the same as the schema being correct again.
         given(MappingKinds.DATATYPE, CLS + "/venue", "http://global/venue", ModelMapping.ACCEPTED);
 
-        SchemaDriftService.RepairResult result = service.repairRenames(tenant,
+        SchemaDriftService.RepairResult result = service.repairRenames(tenant, PROJECT, DATASET,
                 List.of(new SchemaDriftService.IriRename(CLS + "/venue", CLS + "/conference")));
 
         assertThat(result.models()).containsExactly(modelId);
@@ -167,7 +171,7 @@ class SchemaDriftRepairTest {
     @Test
     @DisplayName("repairing nothing is a no-op, not an error")
     void emptyRepair() {
-        assertThat(service.repairRenames(tenant, List.of()).rewritten()).isZero();
+        assertThat(service.repairRenames(tenant, PROJECT, DATASET, List.of()).rewritten()).isZero();
     }
 
     @Test
@@ -175,9 +179,49 @@ class SchemaDriftRepairTest {
     void removesTheStaleMapping() {
         given(MappingKinds.DATATYPE, CLS + "/venue", "http://global/venue", ModelMapping.ACCEPTED);
 
-        service.repairRenames(tenant,
+        service.repairRenames(tenant, PROJECT, DATASET,
                 List.of(new SchemaDriftService.IriRename(CLS + "/venue", CLS + "/conference")));
 
         assertThat(current()).hasSize(1);
+    }
+
+    @Test
+    @DisplayName("another project's mapping under the same IRIs is left alone")
+    void leavesOtherProjectsAlone() {
+        UUID otherModel = integrationModels.getOrCreate(tenant, UUID.randomUUID()).id();
+        ModelMapping theirs = integrationModels.addMapping(tenant, new ModelMapping(
+                UUID.randomUUID(), TENANT, otherModel, MappingKinds.DATATYPE, CLS + "/venue",
+                "http://global/venue", "label", ModelMapping.ACCEPTED, null, null, null,
+                Instant.now()));
+        given(MappingKinds.DATATYPE, CLS + "/venue", "http://global/venue", ModelMapping.ACCEPTED);
+
+        SchemaDriftService.RepairResult result = service.repairRenames(tenant, PROJECT, DATASET,
+                List.of(new SchemaDriftService.IriRename(CLS + "/venue", CLS + "/conference")));
+
+        assertThat(result.rewritten()).isEqualTo(1);
+        assertThat(result.models()).containsExactly(modelId);
+        assertThat(current()).filteredOn(m -> m.modelId().equals(otherModel)).singleElement()
+                .satisfies(m -> {
+                    assertThat(m.id()).isEqualTo(theirs.id());
+                    assertThat(m.sourceIri()).isEqualTo(CLS + "/venue");
+                });
+    }
+
+    @Test
+    @DisplayName("a rename whose fromIri is outside the dataset's source graph is refused, writing nothing")
+    void refusesARenameOutsideTheDataset() {
+        String elsewhere = NxVocab.SOURCE_NS + UUID.randomUUID() + "/papers";
+        given(MappingKinds.DATATYPE, CLS + "/venue", "http://global/venue", ModelMapping.ACCEPTED);
+        given(MappingKinds.DATATYPE, elsewhere + "/venue", "http://global/venue",
+                ModelMapping.ACCEPTED);
+
+        assertThatThrownBy(() -> service.repairRenames(tenant, PROJECT, DATASET, List.of(
+                new SchemaDriftService.IriRename(CLS + "/venue", CLS + "/conference"),
+                new SchemaDriftService.IriRename(elsewhere, elsewhere + "_v2"))))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("not one of this dataset's IRIs");
+
+        assertThat(current()).extracting(ModelMapping::sourceIri)
+                .containsExactlyInAnyOrder(CLS + "/venue", elsewhere + "/venue");
     }
 }

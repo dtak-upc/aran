@@ -81,7 +81,9 @@ public final class XsdTypes {
      * <p>DECIMAL(38,9): 38 is DuckDB's maximum precision; a 9-digit scale leaves 29 integer
      * digits, comfortably wider than BIGINT's 19, so promoting BIGINT into DECIMAL never loses
      * range. Scale-9 rounding for a genuine NUMERIC/DECIMAL source with more than 9 fractional
-     * digits is accepted until phase 4 harvests real precision/scale from the catalog. Any type
+     * digits is accepted: nothing harvests a source's real precision and scale (the relational
+     * catalog harvest reads row counts, distinct counts and foreign keys), so there is nothing
+     * finer to declare. Any type
      * this class does not otherwise widen to (including VARCHAR itself) is DuckDB's VARCHAR —
      * the same "never fail" fallback {@link #fromXsd} and {@link #widen} use.
      */

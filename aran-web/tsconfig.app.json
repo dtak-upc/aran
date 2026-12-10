@@ -31,8 +31,8 @@
     "noUnusedLocals": true,
     "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true
-    // Not enabled: noUncheckedIndexedAccess — 142 errors, a real piece of work
-    // rather than a flip. Recorded so the number is known.
+    // Not enabled: noUncheckedIndexedAccess — 527 errors when measured on 2026-10-08, a real
+    // piece of work rather than a flip. Recorded so the number is known.
   },
   "include": ["src"]
 }

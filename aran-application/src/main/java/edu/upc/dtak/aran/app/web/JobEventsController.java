@@ -1,5 +1,7 @@
 package edu.upc.dtak.aran.app.web;
 
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.tags.Tag;
 import edu.upc.dtak.aran.app.identity.CurrentUserResolver;
 import edu.upc.dtak.aran.app.web.dto.JobDtos.JobDto;
 import edu.upc.dtak.aran.core.domain.Job;
@@ -31,6 +33,7 @@ import tools.jackson.databind.ObjectMapper;
  * {@code SseAccessTokenFilter} lets this one route carry its token as a query
  * parameter instead.
  */
+@Tag(name = "Jobs")
 @RestController
 @RequestMapping("/api/jobs")
 @NullMarked
@@ -56,6 +59,7 @@ public class JobEventsController {
         this.objectMapper = objectMapper;
     }
 
+    @Operation(operationId = "streamJobEvents")
     @GetMapping(value = "/{jobId}/events", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter events(@PathVariable UUID jobId) {
         AuthenticatedUser caller = currentUser.require();
@@ -65,7 +69,7 @@ public class JobEventsController {
         Job job = jobs.requireVisible(caller, jobId);
 
         SseEmitter emitter = new SseEmitter(STREAM_TIMEOUT_MS);
-        publisher.register(jobId, emitter);
+        publisher.register(jobId, emitter, () -> jobs.mayStillRead(caller, job));
 
         try {
             emitter.send(SseEmitter.event().name("job")

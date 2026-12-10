@@ -15,10 +15,7 @@ import edu.upc.dtak.aran.core.domain.LakeClient;
 import edu.upc.dtak.aran.core.domain.ObjectStorageRepository;
 import edu.upc.dtak.aran.core.domain.RelationalDatabaseRepository;
 import edu.upc.dtak.aran.core.domain.TenantRole;
-import edu.upc.dtak.aran.core.fake.RecordingUsageEventRepository;
-import edu.upc.dtak.aran.core.fake.UncappedLicenses;
 import edu.upc.dtak.aran.core.identity.AuthenticatedUser;
-import edu.upc.dtak.aran.core.operator.OperatorOrchestrator;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -48,17 +45,12 @@ class DatasetConflictTest {
             new AuthenticatedUser(UUID.randomUUID(), "subject", tenantId, TenantRole.OWNER);
 
     private DatasetService service() {
-        return new DatasetService(
-                datasetRepository, repositoryService, lakeClient,
-                new OperatorOrchestrator(List.of()), mock(JobService.class),
-                new UsageService(new RecordingUsageEventRepository()),
-                UncappedLicenses.create(),
-                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(),
-                mock(IntegrationModelService.class), Optional.empty());
+        return DatasetServiceFixture.over(datasetRepository, repositoryService, lakeClient).build();
     }
 
     private void repositoryIs(DataRepository repository) {
-        when(repositoryService.getRepository(caller, projectId, repositoryId)).thenReturn(repository);
+        when(repositoryService.getRepository(eq(caller), eq(projectId), eq(repositoryId),
+                any())).thenReturn(repository);
     }
 
     private void datasetHasNoSnapshot(String name) {
@@ -77,7 +69,8 @@ class DatasetConflictTest {
         repositoryIs(federatedPostgres());
         datasetHasNoSnapshot("venues");
 
-        assertThatThrownBy(() -> service().previewRawDataset(caller, projectId, repositoryId, datasetId))
+        assertThatThrownBy(() -> service().previewRawDataset(caller, projectId, repositoryId, datasetId,
+                snapshotId -> java.util.Optional.empty()))
                 .isInstanceOf(ConflictException.class)
                 .hasMessageContaining("'venues' is read live")
                 .extracting(e -> ((ConflictException) e).errorCode())
@@ -95,7 +88,8 @@ class DatasetConflictTest {
                 "MINIO", "http://localhost:9000", "bucket", "AKID", "secret", "us-east-1"));
         datasetHasNoSnapshot("events.parquet");
 
-        assertThatThrownBy(() -> service().previewRawDataset(caller, projectId, repositoryId, datasetId))
+        assertThatThrownBy(() -> service().previewRawDataset(caller, projectId, repositoryId, datasetId,
+                snapshotId -> java.util.Optional.empty()))
                 .isInstanceOf(ConflictException.class)
                 .hasMessageContaining("'events.parquet' has no stored data yet")
                 .hasMessageNotContaining("read live");

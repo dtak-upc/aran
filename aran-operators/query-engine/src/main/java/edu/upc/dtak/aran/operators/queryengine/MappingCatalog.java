@@ -7,6 +7,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import edu.upc.dtak.aran.core.domain.ColumnProfile;
+import edu.upc.dtak.aran.core.domain.ModelSource;
 import edu.upc.dtak.aran.core.domain.SourceCatalog;
 
 /**
@@ -43,7 +44,33 @@ public record MappingCatalog(
         this(classes, joinProperties, objectProperties, List.of(), schemaVersionId);
     }
 
-    public record IntegratedClass(String iri, List<SourceView> sources) {}
+    public record IntegratedClass(String iri, List<SourceView> sources) {
+
+        /**
+         * The class's global property IRIs, sorted — the column vector of its {@code int_} view
+         * and of every union member, including properties a source does not supply (NULL-padded).
+         * Planner ordinals index into it and the executor projects in its order, so every reader
+         * takes it from here: two copies that disagree on order bind a column to the wrong value.
+         * Recomputed per call, never cached in a component, which would change record equality.
+         */
+        public List<String> globalColumns() {
+            return sources.stream()
+                    .flatMap(s -> s.columnMap().keySet().stream())
+                    .distinct()
+                    .sorted()
+                    .toList();
+        }
+
+        /**
+         * The sole source's profile for {@code globalIri}, or null — always null for a
+         * multi-source class: a UNION ALL can introduce or remove duplicates that no single
+         * source's profile accounts for, so the class's NDV is neither the sum, the max, nor
+         * either source's own; it is not knowable from per-source profiles at all.
+         */
+        public @Nullable ColumnProfile soleSourceProfile(String globalIri) {
+            return sources.size() == 1 ? sources.get(0).profileOf(globalIri) : null;
+        }
+    }
 
     /**
      * @param rowCount estimated total row count for this source, derived from column profiles
@@ -53,7 +80,7 @@ public record MappingCatalog(
      *                 Each profile's {@code columnName} is in columnMap-VALUE namespace —
      *                 whatever names the wrapper view exposes (source-property IRIs on a real
      *                 bootstrapped catalog) — because every plan-time lookup
-     *                 ({@code WrapperTable.profileAt} and its three siblings) resolves
+     *                 ({@link #profileOf}, and the key checks' own scan) resolves
      *                 ordinal → columnMap value → profile by name equality.
      *                 {@code MappingCatalogOperator.remapProfiles} renames freyja's raw
      *                 physical names into this namespace via {@code nx:sourceRef} at catalog
@@ -86,12 +113,17 @@ public record MappingCatalog(
                              long rowCount, List<ColumnProfile> profiles, String srcClass,
                              Map<String, String> columnTypes, Map<String, String> sourceRefs,
                              String expansionStatus) {
+        /** The {@code expansionStatus} of a wrapper verified to plan over its {@code src_} relation. */
+        public static final String EXPANDED = ModelSource.EXPANDED;
+        /** The {@code expansionStatus} of every other wrapper, and the default. */
+        public static final String OPAQUE = ModelSource.OPAQUE;
+
         public SourceView {
             if (sourceRefs == null) {
                 sourceRefs = Map.of();
             }
             if (expansionStatus == null) {
-                expansionStatus = "OPAQUE";
+                expansionStatus = OPAQUE;
             }
         }
 
@@ -121,7 +153,54 @@ public record MappingCatalog(
                           long rowCount, List<ColumnProfile> profiles, String srcClass,
                           Map<String, String> columnTypes) {
             this(datasetId, wrapperSql, columnMap, rowCount, profiles, srcClass, columnTypes,
-                    Map.of(), "OPAQUE");
+                    Map.of(), OPAQUE);
+        }
+
+        public boolean isExpanded() {
+            return EXPANDED.equals(expansionStatus);
+        }
+
+        /**
+         * This view carrying fresh profile evidence, every other component kept. A rebuild that
+         * listed the components by hand through a shorter constructor once defaulted columnTypes,
+         * sourceRefs and expansionStatus away, discarding every fact already harvested for the
+         * source (the phase-2 wipe bug, pinned by
+         * {@code sourceMetadataSurvivesProfileStatsReconstruction}).
+         */
+        public SourceView withEvidence(long rowCount, List<ColumnProfile> profiles) {
+            return new SourceView(datasetId, wrapperSql, columnMap, rowCount, profiles, srcClass,
+                    columnTypes, sourceRefs, expansionStatus);
+        }
+
+        /** This view with another wrapper text and every other component kept. */
+        public SourceView withWrapperSql(String wrapperSql) {
+            return new SourceView(datasetId, wrapperSql, columnMap, rowCount, profiles, srcClass,
+                    columnTypes, sourceRefs, expansionStatus);
+        }
+
+        /** This view with immutable copies of its collections, for a catalog that is cached. */
+        public SourceView frozen() {
+            return new SourceView(datasetId, wrapperSql, Map.copyOf(columnMap), rowCount,
+                    List.copyOf(profiles), srcClass, Map.copyOf(columnTypes),
+                    Map.copyOf(sourceRefs), expansionStatus);
+        }
+
+        /**
+         * This source's profile for the global column {@code globalIri}, or null: a column this
+         * source does not supply is NULL-padded in its view body, and a mapped column never
+         * profiled has no entry — both are "no evidence", not zero. The first name match wins.
+         */
+        public @Nullable ColumnProfile profileOf(String globalIri) {
+            String sourceColumn = columnMap.get(globalIri);
+            if (sourceColumn == null) {
+                return null;
+            }
+            for (ColumnProfile cp : profiles) {
+                if (cp.columnName().equals(sourceColumn)) {
+                    return cp;
+                }
+            }
+            return null;
         }
     }
 

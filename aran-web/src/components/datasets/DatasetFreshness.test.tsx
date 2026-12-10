@@ -124,3 +124,12 @@ describe('DatasetFreshness', () => {
     expect(html).toContain('7 days')
   })
 })
+
+describe('DatasetFreshness in a project the caller only reads', () => {
+  it('names the note that says why its schedule and Refresh now are disabled', () => {
+    const html = renderToStaticMarkup(
+      <DatasetFreshness policy={policy()} onRefreshNow={noop} onSetPolicy={noop} disabled disabledNoteId="dataset-read-only" />,
+    )
+    expect(html.match(/aria-describedby="dataset-read-only"/g)).toHaveLength(2)
+  })
+})

@@ -1,13 +1,13 @@
 """
-Refactored profiler.
+Column profiler.
 
 Single entrypoint: ``profile_snapshot(executor, options) -> ProfileSet``.
 
 The profiler is a *library* in the sense called out by the lake
 architecture: it does not own a DuckDB connection, does not read CSVs,
-does not write files. It receives a ``QueryExecutor`` (either the
-local DuckDB one or the lake one) and a small options object, and
-returns a structured ``ProfileSet``.
+does not write files. It receives a ``QueryExecutor`` (the lake one,
+or the federated scan one) and a small options object, and returns a
+structured ``ProfileSet``.
 
 Round-trip behaviour (against the lake):
 
@@ -22,14 +22,17 @@ Round-trip behaviour (against the lake):
 Total: ``1 + S + C`` round-trips, ``S`` being 1 for any ordinary width.
 Concurrency: the per-column queries (step 3) are
 independent and can be fanned out across a small thread pool. The
-``executor`` is thread-safe (httpx.Client for lake, lock for local
-DuckDB).
+``executor`` is thread-safe (httpx.Client for the lake, a lock around the
+scan executor's DuckDB connection).
 """
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+from functools import partial
+from typing import Any
 
 from freyja.executors.base import QueryExecutor
 from freyja.models.profile import ColumnProfile, ProfileSet
@@ -40,6 +43,10 @@ from freyja.profiling.metrics import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Why a column is named in ``ProfileSet.excluded``: said in the user's words, because the Profile
+# tab prints it as it is.
+EXCLUDED_ALL_NULL = "every value is NULL, so there is nothing to measure"
 
 
 # ----- Options ----- #
@@ -113,19 +120,24 @@ def profile_snapshot(
         if per_column_scalars[c.index]["_non_null"] > 0
     ]
 
+    def record(c: ColumnSpec, fetch: Callable[[], Mapping[str, Any]]) -> None:
+        try:
+            distribution_results[c.index] = (
+                DistributionAndCommonMetrics.parse_result(fetch(), row_count)
+            )
+        except Exception as e:
+            column_errors[c.index] = f"{type(e).__name__}: {e}"
+            logger.warning("distribution query failed for %s: %s", c.name, e)
+
+    def query(c: ColumnSpec) -> Mapping[str, Any]:
+        return executor.fetch_row(DistributionAndCommonMetrics.build_query(c))
+
     if options.max_concurrent_column_queries <= 1:
-        # Sequential path. Easier to debug.
+        # Sequential path. Easier to debug. A query that cannot be built is
+        # recorded as that column's error here; the pool builds every query
+        # at submit time, outside record, so there it fails the call.
         for c in columns_with_data:
-            try:
-                row = executor.fetch_row(
-                    DistributionAndCommonMetrics.build_query(c)
-                )
-                distribution_results[c.index] = (
-                    DistributionAndCommonMetrics.parse_result(row, row_count)
-                )
-            except Exception as e:
-                column_errors[c.index] = f"{type(e).__name__}: {e}"
-                logger.warning("distribution query failed for %s: %s", c.name, e)
+            record(c, partial(query, c))
     else:
         with ThreadPoolExecutor(
             max_workers=options.max_concurrent_column_queries,
@@ -139,20 +151,11 @@ def profile_snapshot(
                 for c in columns_with_data
             }
             for fut in as_completed(futures):
-                c = futures[fut]
-                try:
-                    row = fut.result()
-                    distribution_results[c.index] = (
-                        DistributionAndCommonMetrics.parse_result(row, row_count)
-                    )
-                except Exception as e:
-                    column_errors[c.index] = f"{type(e).__name__}: {e}"
-                    logger.warning(
-                        "distribution query failed for %s: %s", c.name, e,
-                    )
+                record(futures[fut], fut.result)
 
     # 4. Stitch scalar + distribution into one ColumnProfile per column.
     profiles: list[ColumnProfile] = []
+    excluded: dict[str, str] = {}
     for c in columns:
         scalar = per_column_scalars[c.index]
         non_null = scalar.pop("_non_null")
@@ -162,6 +165,9 @@ def profile_snapshot(
                 "downstream join discovery will not see this column",
                 c.name,
             )
+            # Named in the result, not only in this log: the caller shows it where the column
+            # would have been (J3-F10).
+            excluded[c.name] = EXCLUDED_ALL_NULL
             continue
         dist = distribution_results.get(c.index)
         if dist is None and c.index not in column_errors:
@@ -177,14 +183,13 @@ def profile_snapshot(
             )
         )
 
+    by_index = {c.index: c for c in columns}
     return ProfileSet(
         source_label=options.source_label,
         columns=profiles,
         row_count=row_count,
-        errors={c.name: err for c, err in (
-            (next((cc for cc in columns if cc.index == i), None), err)
-            for i, err in column_errors.items()
-        ) if c is not None},
+        errors={by_index[i].name: err for i, err in column_errors.items()},
+        excluded=excluded,
     )
 
 

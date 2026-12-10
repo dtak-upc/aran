@@ -12,7 +12,8 @@ import org.jspecify.annotations.Nullable;
  * <p>Tracks algorithm-execution state (RUNNING → DRAFT → PROMOTED, or FAILED) which is
  * distinct from the editorial {@link ModelMapping#status()}. For an incremental run
  * {@code baseVersionId} is the {@code G_I^old} it built on and {@code datasetId} the new
- * source added; both are null for a rebuild.
+ * source added; both are null for a rebuild. {@code modelRebuildSeq} is the model's change count
+ * before this run read it, null for a run older than the count.
  */
 @NullMarked
 public record IntegrationRun(
@@ -27,6 +28,7 @@ public record IntegrationRun(
         @Nullable UUID promotedVersionId,
         @Nullable String errorCode,
         @Nullable String errorMessage,
+        @Nullable Long modelRebuildSeq,
         Instant startedAt,
         Instant updatedAt
 ) {

@@ -2,17 +2,16 @@ package edu.upc.dtak.aran.core.service;
 
 import edu.upc.dtak.aran.core.domain.*;
 import edu.upc.dtak.aran.core.identity.AuthenticatedUser;
+import edu.upc.dtak.aran.core.identity.ProjectAccess;
 import edu.upc.dtak.aran.core.net.OutboundAddressGuard;
 import edu.upc.dtak.aran.core.source.RelationalEngine;
 import edu.upc.dtak.aran.core.source.RelationalEngines;
 import edu.upc.dtak.aran.core.source.SingerTapCatalog;
 import edu.upc.dtak.aran.core.source.TapConfig;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
+import edu.upc.dtak.aran.core.util.CredentialMask;
 import java.net.URI;
 import org.jspecify.annotations.Nullable;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
@@ -21,7 +20,6 @@ import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -48,6 +46,8 @@ public class DataRepositoryService {
     private final DataRepositoryRepository repositoryStore;
     private final ProjectService projectService;
     private final DriverDownloader driverDownloader;
+    private final RelationalConnectionTester connectionTester;
+    private final EndpointProbe endpointProbe;
     /** T1.8: repository deletion cascades its datasets (V7), so their model-side cleanup runs here first. */
     private final DatasetRepository datasetRepository;
     private final IntegrationModelService integrationModels;
@@ -56,8 +56,8 @@ public class DataRepositoryService {
     private final SingerTapCatalog taps;
     /**
      * T6: runs a tap, or null in a build without the bootstrapping operator on the classpath —
-     * the operator modules are {@code runtimeOnly}, the same reachable-null this service's
-     * {@code DriverDownloader} sibling in {@code DatasetService} handles.
+     * the operator modules are {@code runtimeOnly}, the same reachable-null {@code DatasetService}
+     * handles for its extractors ({@code tableExtractor} and the rest).
      */
     private final @Nullable SingerTapExtractor tapExtractor;
     /**
@@ -67,59 +67,32 @@ public class DataRepositoryService {
     private final @Nullable IcebergCatalogClient icebergCatalog;
     /**
      * V46: each stored repository's last explicit connection test, or null where no store is wired
-     * (the unit-test constructors) — then a test still runs and is simply not remembered.
+     * — then a test still runs and is simply not remembered.
      */
     private final @Nullable ConnectionCheckRepository connectionChecks;
-
-    /** The value a masked secret is echoed as, and the sentinel an update sends back unchanged. */
-    private static final String MASKED = "********";
-
-    /** Test-friendly constructor without the Iceberg catalog client — the pre-Gap-2 shape. */
-    public DataRepositoryService(
-            DataRepositoryRepository repositoryStore,
-            ProjectService projectService,
-            DriverDownloader driverDownloader,
-            DatasetRepository datasetRepository,
-            IntegrationModelService integrationModels,
-            boolean blockPrivateNetworks,
-            SingerTapCatalog taps,
-            Optional<SingerTapExtractor> tapExtractor) {
-        this(repositoryStore, projectService, driverDownloader, datasetRepository,
-                integrationModels, blockPrivateNetworks, taps, tapExtractor, Optional.empty());
-    }
-
-    /** Test-friendly constructor without the connection-check store — the pre-V46 shape. */
-    public DataRepositoryService(
-            DataRepositoryRepository repositoryStore,
-            ProjectService projectService,
-            DriverDownloader driverDownloader,
-            DatasetRepository datasetRepository,
-            IntegrationModelService integrationModels,
-            boolean blockPrivateNetworks,
-            SingerTapCatalog taps,
-            Optional<SingerTapExtractor> tapExtractor,
-            Optional<IcebergCatalogClient> icebergCatalog) {
-        this(repositoryStore, projectService, driverDownloader, datasetRepository,
-                integrationModels, blockPrivateNetworks, taps, tapExtractor, icebergCatalog,
-                Optional.empty());
-    }
 
     @org.springframework.beans.factory.annotation.Autowired
     public DataRepositoryService(
             DataRepositoryRepository repositoryStore,
             ProjectService projectService,
             DriverDownloader driverDownloader,
+            RelationalConnectionTester connectionTester,
+            EndpointProbe endpointProbe,
             DatasetRepository datasetRepository,
             IntegrationModelService integrationModels,
-            @Value("${aran.security.block-private-networks:false}") boolean blockPrivateNetworks,
+            // The one shared bean: it carries the list of Aran's own services, and a second guard
+            // built here would carry none of it.
+            OutboundAddressGuard addressGuard,
             SingerTapCatalog taps,
             Optional<SingerTapExtractor> tapExtractor,
             Optional<IcebergCatalogClient> icebergCatalog,
             Optional<ConnectionCheckRepository> connectionChecks) {
-        this.addressGuard = new OutboundAddressGuard(blockPrivateNetworks);
+        this.addressGuard = addressGuard;
         this.repositoryStore = repositoryStore;
         this.projectService = projectService;
         this.driverDownloader = driverDownloader;
+        this.connectionTester = connectionTester;
+        this.endpointProbe = endpointProbe;
         this.datasetRepository = datasetRepository;
         this.integrationModels = integrationModels;
         this.taps = taps;
@@ -133,34 +106,41 @@ public class DataRepositoryService {
      */
     @Transactional(readOnly = true)
     public List<DataRepository> listRepositories(AuthenticatedUser caller, UUID projectId) {
-        projectService.getVisibleProject(caller, projectId);
+        projectService.requireReadable(caller, projectId);
 
-        return repositoryStore.findAllByProject(new TenantContext(caller.tenantId().toString()), projectId);
+        return repositoryStore.findAllByProject(caller.tenant(), projectId);
     }
 
+    /**
+     * The repository, when it is the project's and the caller has {@code need} of the project.
+     * Every repository and dataset route reaches its project through here, read or change alike,
+     * so the caller names which it is.
+     */
     @Transactional(readOnly = true)
-    public DataRepository getRepository(AuthenticatedUser caller, UUID projectId, UUID repositoryId) {
-        projectService.getVisibleProject(caller, projectId);
+    public DataRepository getRepository(AuthenticatedUser caller, UUID projectId, UUID repositoryId,
+                                        ProjectAccess.Need need) {
+        requireProject(caller, projectId, need);
 
-        DataRepository repo = repositoryStore.findById(new TenantContext(caller.tenantId().toString()), repositoryId)
+        // Another project's repository answers exactly as one that does not exist: a different
+        // status or sentence would tell a reader of this project that the id is in use elsewhere.
+        return repositoryStore.findById(caller.tenant(), repositoryId)
+                .filter(repo -> repo.projectId().equals(projectId))
                 .orElseThrow(() -> new ResourceNotFoundException("Repository not found: " + repositoryId));
+    }
 
-        if (!repo.projectId().equals(projectId)) {
-            throw new AccessDeniedException("Repository " + repositoryId + " does not belong to project " + projectId);
+    /** The project gate for a method that serves both reads and changes. */
+    private void requireProject(AuthenticatedUser caller, UUID projectId, ProjectAccess.Need need) {
+        switch (need) {
+            case READ -> projectService.requireReadable(caller, projectId);
+            case CHANGE -> projectService.requireEditable(caller, projectId);
         }
-
-        return repo;
     }
 
     public DataRepository createRepository(AuthenticatedUser caller, UUID projectId, DataRepository repository) {
-        projectService.getVisibleProject(caller, projectId);
+        projectService.requireEditable(caller, projectId);
 
-        if (!repository.projectId().equals(projectId)) {
-            throw new IllegalArgumentException("Repository project ID must match target project");
-        }
-        if (!repository.tenantId().equals(caller.tenantId())) {
-            throw new IllegalArgumentException("Repository tenant ID must match caller's active tenant");
-        }
+        requireOwnedBy(repository, projectId, caller);
+        requireOfferedEngine(repository);
         if (repository instanceof SingerTapRepository tapRepo) {
             requireAllowedTap(tapRepo);
         }
@@ -169,7 +149,32 @@ public class DataRepositoryService {
         // on resolution: registration must not require the host to be live (the connect paths screen
         // strictly when they actually dial).
         screenStoredTarget(repository);
-        return repositoryStore.save(new TenantContext(caller.tenantId().toString()), repository);
+        return repositoryStore.save(caller.tenant(), repository);
+    }
+
+    /**
+     * An engine the build knows but does not offer is refused, so the API cannot reach what the
+     * published list hides. An unknown engine id is left to the paths that already refuse it.
+     */
+    private static void requireOfferedEngine(DataRepository repository) {
+        if (repository instanceof RelationalDatabaseRepository relational) {
+            RelationalEngines.defaults().find(relational.engine())
+                    .filter(engine -> !engine.offered())
+                    .ifPresent(engine -> {
+                        throw new IllegalArgumentException(
+                                "The " + engine.displayName() + " engine is not available in this release");
+                    });
+        }
+    }
+
+    /** A submitted repository must name the path's project and the caller's tenant as its own. */
+    private static void requireOwnedBy(DataRepository repository, UUID projectId, AuthenticatedUser caller) {
+        if (!repository.projectId().equals(projectId)) {
+            throw new IllegalArgumentException("Repository project ID must match target project");
+        }
+        if (!repository.tenantId().equals(caller.tenantId())) {
+            throw new IllegalArgumentException("Repository tenant ID must match caller's active tenant");
+        }
     }
 
     /**
@@ -189,9 +194,8 @@ public class DataRepositoryService {
     }
 
     public DataRepository updateRepository(AuthenticatedUser caller, UUID projectId, DataRepository repository) {
-        projectService.getVisibleProject(caller, projectId);
-
-        DataRepository existing = getRepository(caller, projectId, repository.id());
+        DataRepository existing = getRepository(caller, projectId, repository.id(), ProjectAccess.Need.CHANGE);
+        requireOfferedEngine(repository);
         DataRepository merged = withStoredSecrets(existing, repository, projectId, caller);
         if (merged instanceof SingerTapRepository tapRepo) {
             requireAllowedTap(tapRepo);
@@ -199,7 +203,7 @@ public class DataRepositoryService {
 
         // Screen the (possibly changed) target before it is stored — see createRepository (F-S1-1).
         screenStoredTarget(merged);
-        TenantContext tenant = new TenantContext(caller.tenantId().toString());
+        TenantContext tenant = caller.tenant();
         DataRepository saved = repositoryStore.save(tenant, merged);
         // The last check described the configuration this save replaced. Kept, it would read
         // "connected" for a host nobody has dialed yet (J2-F19).
@@ -220,12 +224,7 @@ public class DataRepositoryService {
      */
     private DataRepository withStoredSecrets(DataRepository existing, DataRepository repository,
                                              UUID projectId, AuthenticatedUser caller) {
-        if (!repository.projectId().equals(projectId)) {
-            throw new IllegalArgumentException("Repository project ID must match target project");
-        }
-        if (!repository.tenantId().equals(caller.tenantId())) {
-            throw new IllegalArgumentException("Repository tenant ID must match caller's active tenant");
-        }
+        requireOwnedBy(repository, projectId, caller);
 
         if (repository instanceof RelationalDatabaseRepository relational) {
             if (!(existing instanceof RelationalDatabaseRepository existingRelational)) {
@@ -233,7 +232,7 @@ public class DataRepositoryService {
                         "Repository type mismatch: stored record is not a RelationalDatabaseRepository");
             }
             String updatedPassword = relational.password();
-            if (MASKED.equals(updatedPassword)) {
+            if (CredentialMask.MASKED.equals(updatedPassword)) {
                 requireUnchangedCredentialTarget(
                         relational.host().equals(existingRelational.host())
                                 && relational.port() == existingRelational.port()
@@ -253,7 +252,7 @@ public class DataRepositoryService {
                         "Repository type mismatch: stored record is not an ObjectStorageRepository");
             }
             String updatedSecret = objectStorage.secretKey();
-            if (MASKED.equals(updatedSecret)) {
+            if (CredentialMask.MASKED.equals(updatedSecret)) {
                 requireUnchangedCredentialTarget(
                         objectStorage.endpoint().equals(existingOS.endpoint())
                                 && objectStorage.accessKey().equals(existingOS.accessKey()));
@@ -274,12 +273,12 @@ public class DataRepositoryService {
             // catalog URI, the data-plane secret to its endpoint+accessKey — masking one must not
             // let the other be pointed somewhere new (F-CRED-5, applied per plane).
             String updatedToken = iceberg.token();
-            if (MASKED.equals(updatedToken)) {
+            if (CredentialMask.MASKED.equals(updatedToken)) {
                 requireUnchangedCredentialTarget(iceberg.catalogUri().equals(existingIce.catalogUri()));
                 updatedToken = existingIce.token();
             }
             String updatedSecret = iceberg.secretKey();
-            if (MASKED.equals(updatedSecret)) {
+            if (CredentialMask.MASKED.equals(updatedSecret)) {
                 requireUnchangedCredentialTarget(
                         iceberg.endpoint().equals(existingIce.endpoint())
                                 && iceberg.accessKey().equals(existingIce.accessKey()));
@@ -302,6 +301,15 @@ public class DataRepositoryService {
             // entry by entry.
             java.util.Map<String, String> submittedConfig = TapConfig.toMap(tapRepo.configJson());
             java.util.Map<String, String> storedConfig = TapConfig.toMap(existingTap.configJson());
+            // A different tap is a different target, and the per-key rules below read the NEW
+            // tap's secret keys: a key only the old tap held secret would pass them, its stored
+            // value would be merged into the new tap's settings, and the response, masked by the
+            // new tap's keys, would return it in clear. So a change of tap keeps nothing.
+            if (!tapRepo.tapId().equals(existingTap.tapId())) {
+                requireUnchangedCredentialTarget(
+                        !submittedConfig.containsValue(CredentialMask.MASKED));
+                return tapRepo;
+            }
             requireUnchangedTapTargetWhenSecretKept(tapRepo.tapId(), submittedConfig, storedConfig);
             return new SingerTapRepository(
                     tapRepo.id(), tapRepo.projectId(), tapRepo.tenantId(),
@@ -314,11 +322,9 @@ public class DataRepositoryService {
     }
 
     public void deleteRepository(AuthenticatedUser caller, UUID projectId, UUID repositoryId) {
-        projectService.getVisibleProject(caller, projectId);
+        DataRepository repo = getRepository(caller, projectId, repositoryId, ProjectAccess.Need.CHANGE);
 
-        DataRepository repo = getRepository(caller, projectId, repositoryId);
-
-        TenantContext tenant = new TenantContext(caller.tenantId().toString());
+        TenantContext tenant = caller.tenant();
         // The V7 FK cascades this repository's dataset rows away with it — so the model-side
         // cleanup each dataset needs (reject mappings, flag rebuild, clear its source graph;
         // T1.8) must run first, while the datasets are still observable.
@@ -332,15 +338,29 @@ public class DataRepositoryService {
      * Structured result of a connectivity probe.
      *
      * @param success {@code true} when the target endpoint responded successfully.
-     * @param message Short human-readable summary (shown in the UI header).
-     * @param details Optional verbose detail, e.g. the raw driver or protocol error message.
+     * @param message the one sentence a person reads: what happened and what to check
+     * @param details the source's own words (a driver's message, a protocol error), when any
+     * @param cause   why it failed; null on success
+     * @param fields  the form fields the cause concerns, first one first; empty when none
      */
-    public record ConnectionTestResult(boolean success, String message, String details) {
-        static ConnectionTestResult ok(String message) {
-            return new ConnectionTestResult(true, message, null);
+    public record ConnectionTestResult(boolean success, String message, @Nullable String details,
+                                       @Nullable ConnectionCause cause, List<String> fields) {
+        public ConnectionTestResult {
+            fields = List.copyOf(fields);
         }
-        static ConnectionTestResult fail(String message, String details) {
-            return new ConnectionTestResult(false, message, details);
+
+        public static ConnectionTestResult ok(String message) {
+            return new ConnectionTestResult(true, message, null, null, List.of());
+        }
+
+        public static ConnectionTestResult fail(ConnectionFailures.Diagnosis diagnosis, @Nullable String details) {
+            return new ConnectionTestResult(false, diagnosis.sentence(), details, diagnosis.cause(),
+                    diagnosis.fields());
+        }
+
+        public static ConnectionTestResult fail(ConnectionCause cause, List<String> fields, String message,
+                                                @Nullable String details) {
+            return new ConnectionTestResult(false, message, details, cause, fields);
         }
     }
 
@@ -351,16 +371,19 @@ public class DataRepositoryService {
      * structured pass/fail signal together with human-readable diagnostics.
      */
     public ConnectionTestResult testConnection(AuthenticatedUser caller, UUID projectId, DataRepository repository) {
-        projectService.getVisibleProject(caller, projectId);
+        // A change, not a read: it makes the server dial a host the caller names.
+        projectService.requireEditable(caller, projectId);
 
         // Every response masks a stored credential as the sentinel, so a body carrying it is a GET
         // posted back — the list view's old path. Dialing it fails authentication and reads as
         // "unreachable" for a source that is fine (J2-F1); the stored-repository test
         // is the route that knows the credential.
-        Optional<String> masked = maskedCredentialIn(repository);
+        Optional<MaskedCredential> masked = maskedCredentialIn(repository);
         if (masked.isPresent()) {
-            return ConnectionTestResult.fail(masked.get() + " not provided",
-                    "This repository's " + masked.get().toLowerCase(java.util.Locale.ROOT)
+            String label = masked.get().label();
+            return ConnectionTestResult.fail(ConnectionCause.SETTINGS_REFUSED, List.of(masked.get().field()),
+                    label + " not provided",
+                    "This repository's " + label.toLowerCase(java.util.Locale.ROOT)
                             + " is masked in API responses. Test the saved repository, or re-enter "
                             + "it to test these settings.");
         }
@@ -390,16 +413,16 @@ public class DataRepositoryService {
     public ConnectionCheck testStoredConnection(AuthenticatedUser caller, UUID projectId,
                                                 UUID repositoryId, @Nullable DataRepository edits) {
         java.time.Instant readAt = java.time.Instant.now();
-        DataRepository stored = getRepository(caller, projectId, repositoryId);
+        DataRepository stored = getRepository(caller, projectId, repositoryId, ProjectAccess.Need.CHANGE);
         DataRepository target = edits == null
                 ? stored
                 : withStoredSecrets(stored, edits, projectId, caller);
 
         ConnectionTestResult result = probe(target);
         ConnectionCheck check = new ConnectionCheck(repositoryId, caller.tenantId(), result.success(),
-                result.message(), result.details(), readAt, caller.userId());
+                result.message(), result.details(), readAt, caller.userId(), result.cause(), result.fields());
         if (connectionChecks != null && target.equals(stored)) {
-            connectionChecks.save(new TenantContext(caller.tenantId().toString()), check);
+            connectionChecks.save(caller.tenant(), check);
         }
         return check;
     }
@@ -414,11 +437,45 @@ public class DataRepositoryService {
      */
     @Transactional(readOnly = true)
     public List<ListedRepository> listRepositoriesWithLastCheck(AuthenticatedUser caller, UUID projectId) {
-        List<DataRepository> repositories = listRepositories(caller, projectId);
+        return withLastChecks(caller, listRepositories(caller, projectId));
+    }
+
+    /**
+     * Every repository of every project the caller can see — the workspace lists' one read (UI
+     * audit J8-F2), where the SPA used to ask each project in turn and a slow or failing one
+     * silently hid its rows. The same rule as {@link #listRepositories}: a project the caller may
+     * not read contributes nothing, and its existence is not disclosed.
+     *
+     * <p>Grouped in the order of the caller's project list, so two loads of the same data list it
+     * the same way.
+     */
+    @Transactional(readOnly = true)
+    public List<DataRepository> listVisibleRepositories(AuthenticatedUser caller) {
+        List<UUID> projectIds = projectService.listReadableProjects(caller).stream()
+                .map(readable -> readable.project().id()).toList();
+        List<DataRepository> repositories = repositoryStore.findAllByProjects(
+                caller.tenant(), projectIds);
+        java.util.Map<UUID, Integer> position = new java.util.HashMap<>();
+        for (int i = 0; i < projectIds.size(); i++) {
+            position.put(projectIds.get(i), i);
+        }
+        // Stable: within a project the adapter's order stands, as it did per project.
+        return repositories.stream()
+                .sorted(java.util.Comparator.comparingInt(r -> position.getOrDefault(r.projectId(), Integer.MAX_VALUE)))
+                .toList();
+    }
+
+    /** {@link #listVisibleRepositories}, each with its last recorded check (J2-F19) — nothing is dialed. */
+    @Transactional(readOnly = true)
+    public List<ListedRepository> listVisibleRepositoriesWithLastCheck(AuthenticatedUser caller) {
+        return withLastChecks(caller, listVisibleRepositories(caller));
+    }
+
+    private List<ListedRepository> withLastChecks(AuthenticatedUser caller, List<DataRepository> repositories) {
         java.util.Map<UUID, ConnectionCheck> byRepository = new java.util.HashMap<>();
         if (connectionChecks != null && !repositories.isEmpty()) {
             for (ConnectionCheck check : connectionChecks.findAllByRepositoryIds(
-                    new TenantContext(caller.tenantId().toString()),
+                    caller.tenant(),
                     repositories.stream().map(DataRepository::id).toList())) {
                 byRepository.put(check.repositoryId(), check);
             }
@@ -428,29 +485,34 @@ public class DataRepositoryService {
                 .toList();
     }
 
+    /** A masked credential: its name for a sentence, and the request field that carries it. */
+    private record MaskedCredential(String label, String field) {
+    }
+
     /**
-     * The name of the first credential in {@code repository} that is the masked sentinel, if any.
+     * The first credential in {@code repository} that is the masked sentinel, if any.
      *
      * <p>A tap's secrets are the keys its catalogue entry declares; a tap the catalogue no longer
      * declares has no answer to "which setting is a secret", so any masked value counts.
      */
-    private Optional<String> maskedCredentialIn(DataRepository repository) {
+    private Optional<MaskedCredential> maskedCredentialIn(DataRepository repository) {
         return switch (repository) {
-            case RelationalDatabaseRepository jdbc ->
-                    MASKED.equals(jdbc.password()) ? Optional.of("Password") : Optional.empty();
-            case ObjectStorageRepository os ->
-                    MASKED.equals(os.secretKey()) ? Optional.of("Secret key") : Optional.empty();
-            case IcebergRestRepository ice -> MASKED.equals(ice.token())
-                    ? Optional.of("Catalog token")
-                    : MASKED.equals(ice.secretKey()) ? Optional.of("Secret key") : Optional.empty();
+            case RelationalDatabaseRepository jdbc -> CredentialMask.MASKED.equals(jdbc.password())
+                    ? Optional.of(new MaskedCredential("Password", "password")) : Optional.empty();
+            case ObjectStorageRepository os -> CredentialMask.MASKED.equals(os.secretKey())
+                    ? Optional.of(new MaskedCredential("Secret key", "secretKey")) : Optional.empty();
+            case IcebergRestRepository ice -> CredentialMask.MASKED.equals(ice.token())
+                    ? Optional.of(new MaskedCredential("Catalog token", "token"))
+                    : CredentialMask.MASKED.equals(ice.secretKey())
+                            ? Optional.of(new MaskedCredential("Secret key", "secretKey")) : Optional.empty();
             case SingerTapRepository tap -> {
                 java.util.Set<String> secretKeys = taps.find(tap.tapId())
                         .map(SingerTapCatalog.Tap::secretKeys)
                         .orElse(null);
                 yield TapConfig.toMap(tap.configJson()).entrySet().stream()
-                        .filter(e -> MASKED.equals(e.getValue()))
+                        .filter(e -> CredentialMask.MASKED.equals(e.getValue()))
                         .filter(e -> secretKeys == null || secretKeys.contains(e.getKey()))
-                        .map(e -> "Tap setting '" + e.getKey() + "'")
+                        .map(e -> new MaskedCredential("Tap setting '" + e.getKey() + "'", "config." + e.getKey()))
                         .findFirst();
             }
             case FileSystemRepository ignored -> Optional.empty();
@@ -463,11 +525,11 @@ public class DataRepositoryService {
             screenOutboundTarget(repository);
         } catch (OutboundAddressGuard.BlockedHostException e) {
             log.warn("Refused connection test to a blocked host — {}", e.getMessage());
-            return ConnectionTestResult.fail("Target host is not permitted", e.getMessage());
+            return ConnectionTestResult.fail(ConnectionFailures.refused(repository, e), null);
         }
 
         if (repository instanceof RelationalDatabaseRepository jdbcRepo) {
-            return testJdbcConnection(jdbcRepo);
+            return connectionTester.test(jdbcRepo);
         } else if (repository instanceof FileSystemRepository) {
             // Upload-only (D1): no directory, host or credential stands behind this kind, so there
             // is nothing to probe, and the message says so instead of reporting a check that never ran.
@@ -482,7 +544,8 @@ public class DataRepositoryService {
             return testIcebergConnection(icebergRepo);
         }
 
-        return ConnectionTestResult.fail("Unsupported repository type", null);
+        return ConnectionTestResult.fail(ConnectionCause.SETTINGS_REFUSED, List.of(),
+                "Aran cannot test this kind of repository.", null);
     }
 
     /**
@@ -496,120 +559,21 @@ public class DataRepositoryService {
      * <p>An {@link ObjectStorageRepository} with no endpoint falls through unscreened because
      * the provider defaults it to a public AWS/GCS/Azure URL — there is no caller-controlled
      * host to screen in that case.
-     *
-     * <p><b>An exhaustive switch over the sealed interface, deliberately — not an
-     * {@code instanceof} chain like the rest of this file.</b> A chain ends in an implicit
-     * "anything else is fine", so a new {@code DataRepository} subtype would compile
-     * cleanly and silently connect without ever being screened. A security control must fail
-     * closed: here, adding a subtype breaks the build until someone states its target.
      */
     private void screenOutboundTarget(DataRepository repository) {
-        switch (repository) {
-            case RelationalDatabaseRepository jdbcRepo -> addressGuard.checkHost(jdbcRepo.host());
-            case ObjectStorageRepository osRepo -> {
-                String endpoint = osRepo.endpoint();
-                if (endpoint != null && !endpoint.isBlank()) {
-                    addressGuard.checkUri(endpoint);
-                }
-            }
-            // Opens no socket — see above.
-            case FileSystemRepository ignored -> { }
-            // T6: Aran opens no socket for a tap either — the tap dials out itself, to whatever
-            // its own code decided, and no field on this repository is a target Aran could screen.
-            // What stands in for the screen is one level up and stronger: the executable is named
-            // by DEPLOYMENT configuration (SingerTapCatalog), so an operator has already decided
-            // which programs may reach the network as this backend. Screening a config VALUE here
-            // would be theatre — a tap's base URL is one of its own settings, and nothing makes
-            // the tap use it.
-            case SingerTapRepository ignored -> { }
-            // Gap 2: both planes are caller-chosen targets and both are dialed — the catalog by
-            // Aran's own HTTP client, the endpoint by DuckDB's httpfs.
-            case IcebergRestRepository icebergRepo -> {
-                addressGuard.checkUri(icebergRepo.catalogUri());
-                String endpoint = icebergRepo.endpoint();
-                if (endpoint != null && !endpoint.isBlank()) {
-                    addressGuard.checkUri(endpoint);
-                }
-            }
-        }
+        addressGuard.checkRepository(repository);
     }
 
     /**
      * The create/update-time twin of {@link #screenOutboundTarget}, but LENIENT on DNS resolution:
      * a host that does not resolve is allowed to be stored (registration must not require the target
      * to be live), while a host that resolves to a link-local/metadata address — a literal
-     * {@code 169.254.169.254} or a name pointing at one — is refused (sec-audit F-S1-1). The actual
-     * connect paths still apply the strict screen when they dial.
+     * {@code 169.254.169.254} or a name pointing at one — or to one of Aran's own services is
+     * refused (sec-audit F-S1-1). The actual connect paths still apply the strict screen when they
+     * dial.
      */
     private void screenStoredTarget(DataRepository repository) {
-        switch (repository) {
-            case RelationalDatabaseRepository jdbcRepo -> addressGuard.checkHostIfResolvable(jdbcRepo.host());
-            case ObjectStorageRepository osRepo -> {
-                String endpoint = osRepo.endpoint();
-                if (endpoint != null && !endpoint.isBlank()) {
-                    addressGuard.checkUriIfResolvable(endpoint);
-                }
-            }
-            case FileSystemRepository ignored -> { }
-            case SingerTapRepository ignored -> { }
-            case IcebergRestRepository icebergRepo -> {
-                addressGuard.checkUriIfResolvable(icebergRepo.catalogUri());
-                String endpoint = icebergRepo.endpoint();
-                if (endpoint != null && !endpoint.isBlank()) {
-                    addressGuard.checkUriIfResolvable(endpoint);
-                }
-            }
-        }
-    }
-
-    private ConnectionTestResult testJdbcConnection(RelationalDatabaseRepository repo) {
-        log.info("Testing connection to database engine {} at {}:{}", repo.engine(), repo.host(), repo.port());
-
-        Optional<JdbcDriverRegistry.DriverMetadata> metaOpt = JdbcDriverRegistry.get(repo.engine());
-        if (metaOpt.isEmpty()) {
-            String msg = "Engine '" + repo.engine() + "' is not registered in the driver registry";
-            log.warn(msg);
-            return ConnectionTestResult.fail("Unsupported database engine", msg);
-        }
-
-        JdbcDriverRegistry.DriverMetadata meta = metaOpt.get();
-        String url = meta.urlTemplate()
-                .replace("{host}", repo.host())
-                .replace("{port}", String.valueOf(repo.port()))
-                .replace("{database}", repo.database());
-
-        try {
-            Driver driver = driverDownloader.loadDriver(repo.engine());
-
-            Properties props = new Properties();
-            if (repo.username() != null) props.setProperty("user", repo.username());
-            if (repo.password() != null) props.setProperty("password", repo.password());
-
-            log.debug("Establishing connection using JDBC URL: {}", url);
-            try (Connection conn = driver.connect(url, props)) {
-                if (conn != null) {
-                    DatabaseMetaData dbMeta = conn.getMetaData();
-                    String versionInfo = dbMeta.getDatabaseProductName() + " " + dbMeta.getDatabaseProductVersion();
-                    log.info("Successfully connected to {} database — server: {}", repo.engine(), versionInfo);
-                    return ConnectionTestResult.ok("Connected to " + repo.engine() + " at " + repo.host() + ":" + repo.port() + ". Server: " + versionInfo);
-                }
-            }
-        } catch (java.sql.SQLException e) {
-            // SQL-level errors: authentication, bad DB name, SSL mismatch, etc.
-            String sqlState = e.getSQLState() != null ? " [SQLState=" + e.getSQLState() + "]" : "";
-            String detail = e.getMessage() + sqlState;
-            log.error("JDBC connection test failed — {}", detail);
-            return ConnectionTestResult.fail("Database connection refused", detail);
-        } catch (Exception e) {
-            if (e instanceof RuntimeException re) throw re;
-            // Network-level errors: host unreachable, TCP timeout, etc.
-            String detail = e.getClass().getSimpleName() + ": " + e.getMessage();
-            log.error("Failed to test connection to relational database", e);
-            return ConnectionTestResult.fail("Transport error — could not reach host", detail);
-        }
-
-        return ConnectionTestResult.fail("Driver returned null connection",
-                "JDBC driver connected but returned a null Connection object for URL: " + url);
+        addressGuard.checkRepositoryIfResolvable(repository);
     }
 
     /**
@@ -634,7 +598,7 @@ public class DataRepositoryService {
             java.util.Map<String, String> submitted, java.util.Map<String, String> stored) {
         java.util.Map<String, String> merged = new java.util.LinkedHashMap<>();
         submitted.forEach((key, value) -> merged.put(key,
-                MASKED.equals(value) ? stored.getOrDefault(key, value) : value));
+                CredentialMask.MASKED.equals(value) ? stored.getOrDefault(key, value) : value));
         return merged;
     }
 
@@ -663,7 +627,7 @@ public class DataRepositoryService {
                 .map(SingerTapCatalog.Tap::secretKeys)
                 .orElse(java.util.Set.of());
         boolean keepsAStoredSecret = secretKeys.stream()
-                .anyMatch(key -> MASKED.equals(submitted.get(key)) && stored.containsKey(key));
+                .anyMatch(key -> CredentialMask.MASKED.equals(submitted.get(key)) && stored.containsKey(key));
         if (!keepsAStoredSecret) {
             return;
         }
@@ -692,11 +656,16 @@ public class DataRepositoryService {
     private ConnectionTestResult testSingerTapConnection(SingerTapRepository repo) {
         try {
             requireAllowedTap(repo);
-        } catch (SingerTapCatalog.TapNotAllowedException | IllegalArgumentException e) {
-            return ConnectionTestResult.fail("Tap settings are not accepted", e.getMessage());
+        } catch (SingerTapCatalog.TapNotAllowedException e) {
+            return ConnectionTestResult.fail(ConnectionCause.SETTINGS_REFUSED, List.of("tapId"),
+                    "Tap settings are not accepted", e.getMessage());
+        } catch (IllegalArgumentException e) {
+            return ConnectionTestResult.fail(ConnectionCause.SETTINGS_REFUSED, List.of(),
+                    "Tap settings are not accepted", e.getMessage());
         }
         if (tapExtractor == null) {
-            return ConnectionTestResult.fail("Singer taps cannot run in this build",
+            return ConnectionTestResult.fail(ConnectionCause.DRIVER_UNAVAILABLE, List.of(),
+                    "Singer taps cannot run in this build",
                     "The bootstrapping operator, which runs a tap, is not on this server's classpath.");
         }
         log.info("Testing Singer tap {}", repo.tapId());
@@ -705,14 +674,16 @@ public class DataRepositoryService {
             return ConnectionTestResult.ok(
                     "Tap ran and offered " + streams.size() + " stream(s): " + streams);
         } catch (SingerTapCatalog.TapNotAllowedException e) {
-            return ConnectionTestResult.fail("Tap is not allowed here", e.getMessage());
+            return ConnectionTestResult.fail(ConnectionCause.SETTINGS_REFUSED, List.of("tapId"),
+                    "Tap is not allowed here", e.getMessage());
         } catch (RuntimeException e) {
             // The tap's own diagnostics, not a rewritten summary — "exited with status 1" is what
             // tells an operator which half of the setup is wrong. Values never appear in it: the
             // config travels by file, and the runner never echoes the file back.
             String detail = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
             log.warn("Singer tap {} failed its connection test — {}", repo.tapId(), detail);
-            return ConnectionTestResult.fail("The tap did not complete discovery", detail);
+            return ConnectionTestResult.fail(ConnectionCause.SOURCE_ERROR, List.of(),
+                    "The tap did not complete discovery", detail);
         }
     }
 
@@ -727,7 +698,8 @@ public class DataRepositoryService {
      */
     private ConnectionTestResult testIcebergConnection(IcebergRestRepository repo) {
         if (icebergCatalog == null) {
-            return ConnectionTestResult.fail("Iceberg catalogs cannot be reached in this build",
+            return ConnectionTestResult.fail(ConnectionCause.DRIVER_UNAVAILABLE, List.of(),
+                    "Iceberg catalogs cannot be reached in this build",
                     "The Iceberg adapter, which speaks the REST catalog protocol, is not on this "
                             + "server's classpath.");
         }
@@ -740,7 +712,7 @@ public class DataRepositoryService {
         } catch (RuntimeException e) {
             String detail = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
             log.warn("Iceberg catalog probe failed for {} — {}", repo.catalogUri(), detail);
-            return ConnectionTestResult.fail("Could not reach the Iceberg catalog", detail);
+            return ConnectionTestResult.fail(ConnectionFailures.catalog(repo, e), detail);
         }
     }
 
@@ -748,8 +720,9 @@ public class DataRepositoryService {
      * Probes an object-storage service with an HTTP GET to the configured endpoint.
      *
      * <p>Any HTTP response (including 403/404 — which indicate the service is up but the
-     * credentials or bucket are wrong) is treated as reachable. Only transport-level
-     * failures (timeout, DNS error, TLS handshake failure) return {@code false}.
+     * credentials or bucket are wrong) is treated as reachable, and the sentence says the keys,
+     * bucket and region were not checked: the request is unsigned and names no bucket. Only
+     * transport-level failures (timeout, DNS error, TLS handshake failure) return {@code false}.
      *
      * <p>Provider-specific endpoint defaults:
      * <ul>
@@ -771,56 +744,57 @@ public class DataRepositoryService {
         }
         if (endpoint == null || endpoint.isBlank()) {
             log.warn("ObjectStorage provider '{}' has no resolvable endpoint — cannot probe", repo.provider());
-            return ConnectionTestResult.fail("No endpoint configured",
-                    "Provider '" + repo.provider() + "' requires an explicit endpoint URL (no default is known).");
+            return ConnectionTestResult.fail(ConnectionCause.SETTINGS_REFUSED, List.of("endpoint"),
+                    "Provider '" + repo.provider() + "' has no default endpoint. Fill in the Custom Endpoint.",
+                    null);
         }
 
         final String resolvedEndpoint = endpoint;
         log.info("Testing Object Storage connection to endpoint: {}", resolvedEndpoint);
         try {
-            HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(resolvedEndpoint))
-                    .timeout(Duration.ofMillis(HTTP_TIMEOUT_MS))
-                    .GET()
-                    .build();
-            HttpResponse<Void> response = buildHttpClient()
-                    .send(request, HttpResponse.BodyHandlers.discarding());
-            int status = response.statusCode();
+            int status = endpointProbe.get(URI.create(resolvedEndpoint));
             log.info("Object Storage probe returned HTTP {} for endpoint {}", status, resolvedEndpoint);
-            return ConnectionTestResult.ok("Endpoint reachable — HTTP " + status + " from " + resolvedEndpoint);
-        } catch (Exception e) {
-            if (e instanceof RuntimeException re) throw re;
-            String detail = e.getClass().getSimpleName() + ": " + e.getMessage();
-            log.warn("Failed to reach Object Storage endpoint {} — {}", resolvedEndpoint, e.getMessage());
-            return ConnectionTestResult.fail("Could not reach storage endpoint", detail);
+            // A redirect is still an HTTP answer, so the endpoint is reachable; it is reported, not
+            // followed. The bare AWS default answers 307 to its marketing page, so treating a 3xx
+            // as a failure would fail the test for the most common configuration.
+            String redirect = isRedirect(status) ? ", a redirect, which Aran does not follow" : "";
+            return ConnectionTestResult.ok("The endpoint answered (HTTP " + status + redirect
+                    + "). Aran did not check the keys, the bucket or the region.");
+        } catch (EndpointProbe.NoAnswerException noAnswer) {
+            Throwable e = noAnswer.getCause();
+            // The exception's message can quote what the far end sent (a non-HTTP service's banner
+            // in an "invalid status line"), which would turn the probe into a banner grabber.
+            log.warn("Failed to reach Object Storage endpoint {} — {}", resolvedEndpoint,
+                    e.getClass().getSimpleName());
+            log.debug("Object Storage probe failure detail for {}", resolvedEndpoint, e);
+            boolean configured = repo.endpoint() != null && !repo.endpoint().isBlank();
+            String host = URI.create(resolvedEndpoint).getHost();
+            return ConnectionTestResult.fail(
+                    ConnectionFailures.endpoint(configured ? "endpoint" : null, "Custom Endpoint",
+                            host == null ? resolvedEndpoint : host, e, noAnswer.timedOut()),
+                    e.getClass().getSimpleName()
+                            + " (no usable HTTP answer; Aran logs the detail at DEBUG level).");
         }
     }
 
-    /** Connect timeout (ms) for HTTP probes. */
-    private static final int CONNECT_TIMEOUT_MS = 5_000;
-
-    /** Total timeout (ms) for HTTP probes. */
-    private static final int HTTP_TIMEOUT_MS = 10_000;
-
-    /** Shared factory for HTTP probes. A new client per probe keeps state simple. */
-    private HttpClient buildHttpClient() {
-        return HttpClient.newBuilder()
-                .connectTimeout(Duration.ofMillis(CONNECT_TIMEOUT_MS))
-                .followRedirects(HttpClient.Redirect.NORMAL)
-                .proxy(java.net.ProxySelector.getDefault())
-                .build();
+    /** 304 is a cache answer, not a redirect, so only the statuses that carry a Location count. */
+    private static boolean isRedirect(int status) {
+        return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
     }
 
     /**
      * Builds the libpq-style {@code postgresql://user:pass@host:port/db} connection URI
      * the lake's asyncpg import path speaks.
      *
-     * <p>{@code testConnection} builds a JDBC URL from {@code JdbcDriverRegistry}'s template
-     * plus a {@code Properties} object, which asyncpg cannot consume — so this is the one
-     * other place that reads the repository's stored credentials. User and password are
-     * URI-encoded so special characters survive the round-trip.
+     * <p>The JDBC paths build a URL from {@code JdbcDriverRegistry}'s template plus a
+     * {@code Properties} object, which asyncpg cannot consume, so the lake import gets its own
+     * spelling of the stored credentials. User and password are URI-encoded so special
+     * characters survive the round-trip.
      */
     public String buildPostgresConnectionUri(RelationalDatabaseRepository repo) {
+        // The lake dials this URI for an import: screen the stored host where it is about to be
+        // dialled, since registration accepts one that does not resolve yet.
+        addressGuard.checkHost(repo.host(), repo.port());
         String user = uriEncode(repo.username() == null ? "" : repo.username());
         String pass = uriEncode(repo.password() == null ? "" : repo.password());
         String userInfo = pass.isEmpty() ? user : user + ":" + pass;
@@ -850,8 +824,9 @@ public class DataRepositoryService {
      * branch is the only one that opens a socket here, and screening a kind this method never
      * dials would answer "host does not resolve" where the truth is "Aran cannot scan this kind".
      */
-    public List<String> listAvailableDatasets(AuthenticatedUser caller, UUID projectId, UUID repositoryId) {
-        DataRepository repo = getRepository(caller, projectId, repositoryId);
+    public List<String> listAvailableDatasets(AuthenticatedUser caller, UUID projectId, UUID repositoryId,
+                                              ProjectAccess.Need need) {
+        DataRepository repo = getRepository(caller, projectId, repositoryId, need);
         try {
             if (repo instanceof RelationalDatabaseRepository jdbcRepo) {
                 screenOutboundTarget(jdbcRepo);
@@ -886,15 +861,11 @@ public class DataRepositoryService {
         }
 
         JdbcDriverRegistry.DriverMetadata meta = metaOpt.get();
-        String url = meta.urlTemplate()
-                .replace("{host}", repo.host())
-                .replace("{port}", String.valueOf(repo.port()))
-                .replace("{database}", repo.database());
+        String url = meta.url(repo.host(), repo.port(), repo.database());
 
         Driver driver = driverDownloader.loadDriver(repo.engine());
-        Properties props = new Properties();
-        if (repo.username() != null) props.setProperty("user", repo.username());
-        if (repo.password() != null) props.setProperty("password", repo.password());
+        Properties props = JdbcDriverRegistry.connectionProperties(
+                repo.engine(), repo.username(), repo.password(), JdbcDriverRegistry.PROBE_SOCKET_TIMEOUT);
 
         try (Connection conn = driver.connect(url, props)) {
             return conn == null ? List.of() : listTables(conn, repo);
@@ -904,12 +875,13 @@ public class DataRepositoryService {
     /**
      * The relations this repository exposes, over an already-open connection.
      *
-     * <p>Shared with {@link #previewJdbcDataset} rather than copied into it: the list is what
-     * decides both what a user may pick and what a preview will accept, and two copies of the
+     * <p>Shared with {@link #previewJdbcDataset} and the relational connection test rather than
+     * copied into them: the list is what decides both what a user may pick and what a preview
+     * will accept, and two copies of the
      * {@code getTables} call could disagree about that — which is exactly how S2-7's second half
      * arose, a preview refusing names the scan had offered.
      */
-    private static List<String> listTables(Connection conn, RelationalDatabaseRepository repo)
+    public static List<String> listTables(Connection conn, RelationalDatabaseRepository repo)
             throws SQLException {
         List<String> tables = new ArrayList<>();
         DatabaseMetaData dbMeta = conn.getMetaData();
@@ -926,7 +898,7 @@ public class DataRepositoryService {
     }
 
     /** A blank schema means "wherever the connection looks", which JDBC spells as a null pattern. */
-    private static @Nullable String schemaPatternOf(RelationalDatabaseRepository repo) {
+    public static @Nullable String schemaPatternOf(RelationalDatabaseRepository repo) {
         return repo.schema() == null || repo.schema().isBlank() ? null : repo.schema();
     }
 
@@ -967,7 +939,7 @@ public class DataRepositoryService {
      * mistaken for the source being down.
      */
     public DatasetPreview previewDataset(AuthenticatedUser caller, UUID projectId, UUID repositoryId, String datasetName) {
-        DataRepository repo = getRepository(caller, projectId, repositoryId);
+        DataRepository repo = getRepository(caller, projectId, repositoryId, ProjectAccess.Need.READ);
         try {
             if (repo instanceof RelationalDatabaseRepository jdbcRepo) {
                 screenOutboundTarget(jdbcRepo);
@@ -976,9 +948,6 @@ public class DataRepositoryService {
         } catch (IllegalArgumentException | AccessDeniedException
                  | OutboundAddressGuard.BlockedHostException e) {
             throw e;
-        } catch (RuntimeException e) {
-            log.error("Failed to preview dataset {} in repository {}", datasetName, repositoryId, e);
-            throw new PreviewFailedException(e.getClass().getSimpleName() + ": " + e.getMessage(), e);
         } catch (Exception e) {
             log.error("Failed to preview dataset {} in repository {}", datasetName, repositoryId, e);
             throw new PreviewFailedException(e.getClass().getSimpleName() + ": " + e.getMessage(), e);
@@ -1016,15 +985,11 @@ public class DataRepositoryService {
                 .orElseThrow(() -> new IllegalArgumentException("Unsupported engine: " + repo.engine()));
 
         JdbcDriverRegistry.DriverMetadata meta = metaOpt.get();
-        String url = meta.urlTemplate()
-                .replace("{host}", repo.host())
-                .replace("{port}", String.valueOf(repo.port()))
-                .replace("{database}", repo.database());
+        String url = meta.url(repo.host(), repo.port(), repo.database());
 
         Driver driver = driverDownloader.loadDriver(repo.engine());
-        Properties props = new Properties();
-        if (repo.username() != null) props.setProperty("user", repo.username());
-        if (repo.password() != null) props.setProperty("password", repo.password());
+        Properties props = JdbcDriverRegistry.connectionProperties(
+                repo.engine(), repo.username(), repo.password(), JdbcDriverRegistry.PROBE_SOCKET_TIMEOUT);
 
         try (Connection conn = driver.connect(url, props)) {
             if (conn == null) {

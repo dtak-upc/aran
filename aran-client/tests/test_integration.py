@@ -122,6 +122,18 @@ class TestProposals:
         assert request["path"] == f"/api/projects/{PROJECT}/model/suggest"
         assert request["body"] == {"leftDatasetId": "left-id", "rightDatasetId": "right-id"}
 
+    def test_a_project_named_by_its_handle_is_addressed_by_its_id(self, server):
+        json_server(server, {
+            f"/api/projects/{PROJECT}/": SUGGESTIONS,
+            "/api/projects": [{"id": PROJECT, "name": "Research", "handle": "research"}],
+        })
+
+        aran.propose_mapping(connect(server), project_id="research",
+                             left_dataset_id="a", right_dataset_id="b")
+
+        assert [r["path"] for r in server.requests] == [
+            "/api/projects", f"/api/projects/{PROJECT}/model/suggest"]
+
     def test_proposing_changes_nothing(self, server):
         json_server(server, {"/api/projects": SUGGESTIONS})
 
@@ -248,6 +260,58 @@ class TestRegisterDataFrame:
                                     project_id=PROJECT, repository_id=REPOSITORY, name="x")
 
 
+class TestProfileDataset:
+    """A profiling job belongs to the dataset's project, so the request names it."""
+
+    @staticmethod
+    def _routes(server):
+        def responder(path, body):
+            if path.startswith("/api/operators/profiling/submit"):
+                return _json({"jobId": "job-profile"})
+            if path.startswith("/api/jobs/"):
+                return _json({"id": path.rsplit("/", 1)[-1], "status": "SUCCEEDED"})
+            if path == "/api/projects":
+                return _json([{"id": PROJECT, "name": "Research", "handle": "research"}])
+            return {"status": 404, "payload": b"{}"}
+
+        server.reply_with(responder)
+
+    @staticmethod
+    def _submitted(server):
+        return [r for r in server.requests if r["path"] == "/api/operators/profiling/submit"]
+
+    def test_the_project_is_sent_by_its_id(self, server):
+        self._routes(server)
+
+        aran.profile_dataset(connect(server), dataset_id="ds-9", snapshot_id="snap-9",
+                             project_id="research", poll_interval=0)
+
+        (submit,) = self._submitted(server)
+        assert submit["body"]["parameters"]["projectId"] == PROJECT
+        assert submit["body"]["parameters"]["datasetId"] == "ds-9"
+
+    def test_the_connections_project_is_the_default(self, server):
+        self._routes(server)
+
+        aran.profile_dataset(aran.Connection(server.base_url, TOKEN, project_id=PROJECT),
+                             dataset_id="ds-9", snapshot_id="snap-9", poll_interval=0)
+
+        (submit,) = self._submitted(server)
+        assert submit["body"]["parameters"]["projectId"] == PROJECT
+
+    def test_with_no_project_named_the_server_files_it_by_the_dataset(self, server):
+        # Aran derives the project from the dataset, so a connection with none must still
+        # profile; it sends no projectId rather than raising before the request.
+        self._routes(server)
+
+        aran.profile_dataset(aran.Connection(server.base_url, TOKEN),
+                             dataset_id="ds-9", snapshot_id="snap-9", poll_interval=0)
+
+        (submit,) = self._submitted(server)
+        assert "projectId" not in submit["body"]["parameters"]
+        assert submit["body"]["parameters"]["datasetId"] == "ds-9"
+
+
 def _json(payload):
     return {"status": 200, "payload": json.dumps(payload).encode(),
             "headers": {"Content-Type": "application/json"}}
@@ -356,7 +420,8 @@ class TestProfilingOnRegistration:
                       if r["path"] == "/api/operators/profiling/submit")
         assert submit["body"] == {
             "operation": "profile",
-            "parameters": {"snapshotId": "snap-1", "datasetId": "ds-1", "varcharOnly": "false"},
+            "parameters": {"snapshotId": "snap-1", "datasetId": "ds-1", "varcharOnly": "false",
+                           "projectId": PROJECT},
         }
 
     def test_profiling_waits_for_the_bootstrap_job_first(self, server):

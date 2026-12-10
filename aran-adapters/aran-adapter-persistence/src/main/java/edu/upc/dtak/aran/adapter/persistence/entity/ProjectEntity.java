@@ -4,7 +4,6 @@ import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.Id;
 import jakarta.persistence.Table;
-import jakarta.persistence.UniqueConstraint;
 import java.time.Instant;
 import java.util.UUID;
 import lombok.AccessLevel;
@@ -12,48 +11,26 @@ import lombok.AllArgsConstructor;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
-import org.hibernate.annotations.Filter;
-import org.hibernate.annotations.FilterDef;
-import org.hibernate.annotations.ParamDef;
 
 /**
  * JPA entity for a project — counterpart of
  * {@code edu.upc.dtak.aran.core.domain.Project}.
  *
  * <p><strong>This is a tenant-owned entity</strong>, so it carries the
- * shared-schema tenant discriminator and the Hibernate filter that enforces
- * isolation. The {@link FilterDef} is declared here (it only needs to be
- * declared once in the persistence unit) and the {@link Filter} applies the
- * {@code tenant_id = :tenantId} predicate to every query against this entity
- * once the filter is enabled on the session.
+ * shared-schema tenant discriminator, and every finder {@code ProjectJpaRepository}
+ * declares names {@code tenant_id} itself.
  *
- * <p>The filter is enabled transparently per request/invocation using the
- * {@code TenantFilterAspect} in this module, which automatically extracts the
- * active tenant context and enables Hibernate's {@code tenantFilter} on the current
- * session. That is what makes "every project query is tenant-scoped" an invariant
- * enforced by Hibernate, not by remembering to add a where-clause.
- *
- * <p>{@code (tenant_id, name)} is unique — project names are unique within
- * their tenant, not globally.
+ * <p>The name is a label and is not unique (V57): refusing a name in use told a member the
+ * name of a project they cannot read. The id identifies a project; {@code ProjectHandles}
+ * derives the name the JDBC, Iceberg and SDK doors call it by.
  */
 @Entity
-@Table(
-        name = "project",
-        uniqueConstraints = @UniqueConstraint(
-                name = "uq_project_tenant_name",
-                columnNames = {"tenant_id", "name"}
-        )
-)
-@FilterDef(
-        name = "tenantFilter",
-        parameters = @ParamDef(name = "tenantId", type = UUID.class)
-)
-@Filter(name = "tenantFilter", condition = "tenant_id = :tenantId")
+@Table(name = "project")
 @Getter
 @Setter
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
 @AllArgsConstructor
-public class ProjectEntity {
+public class ProjectEntity implements TenantOwned {
 
     @Id
     @Column(nullable = false, updatable = false)

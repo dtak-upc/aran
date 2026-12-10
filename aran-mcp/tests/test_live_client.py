@@ -124,10 +124,11 @@ async def test_read_product_resolves_by_id_too():
         assert payload["rowCount"] > 0
 
 
-async def test_unresolvable_product_is_a_content_error_not_a_protocol_error():
-    """§3 / _server.py's own comment: an agent can correct itself from a JSON error in the
-    tool result; a protocol-level failure is opaque to it. Assert the deliberate choice
-    holds against the real server, not just the stub."""
+async def test_unresolvable_product_is_a_coded_error_result_not_a_protocol_error():
+    """An agent can correct itself from a coded error in the tool result; a protocol-level
+    failure is opaque to it. Against the real server: the call comes back as an error result
+    whose text is the one object every failed tool call answers with, and the session still
+    answers the next call."""
     async with (
         stdio_client(_server_params()) as (read, write),
         ClientSession(read, write) as session,
@@ -136,9 +137,14 @@ async def test_unresolvable_product_is_a_content_error_not_a_protocol_error():
         result = await session.call_tool(
             "read_product", {"product": "definitely-not-a-real-product-xyz"}
         )
-        assert result.is_error is not True
+        assert result.is_error is True
         payload = json.loads(result.content[0].text)
-        assert "error" in payload
+        assert payload["code"] == "PRODUCT_NOT_FOUND"
+        assert payload["message"]
+        assert "list_products" in payload["remedy"]
+
+        listed = await session.call_tool("list_products", {})
+        assert listed.is_error is not True
 
 
 async def test_product_resource_returns_the_real_definition():

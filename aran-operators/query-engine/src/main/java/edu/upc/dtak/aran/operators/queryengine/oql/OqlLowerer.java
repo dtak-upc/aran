@@ -22,9 +22,31 @@ import java.util.Map;
 @NullMarked
 public final class OqlLowerer {
 
+    /**
+     * A query that parsed but whose shape the lowering refuses — a class outside the FROM path, a
+     * self-join, a cycle. {@link #token()} is the class name the refusal is about, as the query
+     * wrote it, and {@link #alternatives()} the classes that <em>are</em> in scope, in path order
+     * (W-B2): what a client offers instead without parsing the message, which stays as it was.
+     */
     public static final class OqlLowerException extends RuntimeException {
         private static final long serialVersionUID = 1L;
-        public OqlLowerException(String message) { super(message); }
+        private final @Nullable String token;
+        /** An array, not a {@code List}: an exception is {@code Serializable}, and {@code List} is not. */
+        private final String[] alternatives;
+
+        public OqlLowerException(String message) {
+            this(message, null, List.of());
+        }
+
+        public OqlLowerException(String message, @Nullable String token, List<String> alternatives) {
+            super(message);
+            this.token = token;
+            this.alternatives = alternatives.toArray(String[]::new);
+        }
+
+        public @Nullable String token() { return token; }
+
+        public List<String> alternatives() { return List.of(alternatives); }
     }
 
     private OqlLowerer() {}
@@ -34,6 +56,9 @@ public final class OqlLowerer {
 
         // class → alias map: t0 = primary, t1..tN = join hops.
         Map<String, String> classAlias = new HashMap<>();
+        // The same classes in path order — what a refusal offers as alternatives. The messages keep
+        // printing classAlias.keySet(), whose order they have always had.
+        List<String> inScope = new ArrayList<>();
         String primaryClass;
 
         if (path.isEmpty()) {
@@ -41,22 +66,27 @@ public final class OqlLowerer {
                     ? oql.explicitFrom()
                     : inferPrimaryClass(oql.select());
             classAlias.put(primaryClass, "t0");
+            inScope.add(primaryClass);
         } else {
             primaryClass = path.get(0).sourceClass();
             classAlias.put(primaryClass, "t0");
+            inScope.add(primaryClass);
             for (int hop = 0; hop < path.size(); hop++) {
                 OqlQuery.PathStep step = path.get(hop);
                 if (step.sourceClass().equals(step.targetClass())) {
                     throw new OqlLowerException(
                         "self-join is not supported: class '" + step.sourceClass()
-                        + "' appears on both sides of path step '" + step.joinProperty() + "'");
+                        + "' appears on both sides of path step '" + step.joinProperty() + "'",
+                        step.targetClass(), List.of());
                 }
                 if (classAlias.containsKey(step.targetClass())) {
                     throw new OqlLowerException(
                         "class '" + step.targetClass() + "' appears more than once in the FROM path "
-                        + "(cyclic joins are not supported)");
+                        + "(cyclic joins are not supported)",
+                        step.targetClass(), List.of());
                 }
                 classAlias.put(step.targetClass(), "t" + (hop + 1));
+                inScope.add(step.targetClass());
             }
         }
 
@@ -64,7 +94,7 @@ public final class OqlLowerer {
             if (proj.className() != null && !classAlias.containsKey(proj.className())) {
                 throw new OqlLowerException(
                     "class '" + proj.className() + "' referenced in SELECT is not in FROM; "
-                    + "known classes: " + classAlias.keySet());
+                    + "known classes: " + classAlias.keySet(), proj.className(), inScope);
             }
         }
 
@@ -72,7 +102,7 @@ public final class OqlLowerer {
             if (!classAlias.containsKey(f.className())) {
                 throw new OqlLowerException(
                     "class '" + f.className() + "' referenced in WHERE is not in FROM; "
-                    + "known classes: " + classAlias.keySet());
+                    + "known classes: " + classAlias.keySet(), f.className(), inScope);
             }
         }
 
@@ -80,7 +110,7 @@ public final class OqlLowerer {
             if (!classAlias.containsKey(gk.className())) {
                 throw new OqlLowerException(
                     "class '" + gk.className() + "' referenced in GROUP BY is not in FROM; "
-                    + "known classes: " + classAlias.keySet());
+                    + "known classes: " + classAlias.keySet(), gk.className(), inScope);
             }
         }
 
@@ -89,12 +119,13 @@ public final class OqlLowerer {
                     && !classAlias.containsKey(hp.className())) {
                 throw new OqlLowerException(
                     "class '" + hp.className() + "' referenced in HAVING is not in FROM; "
-                    + "known classes: " + classAlias.keySet());
+                    + "known classes: " + classAlias.keySet(), hp.className(), inScope);
             }
             if (hp.isAggregate() && hp.aggFn() != OqlQuery.AggFn.COUNT_STAR
                     && hp.className() != null && !classAlias.containsKey(hp.className())) {
                 throw new OqlLowerException(
-                    "class '" + hp.className() + "' referenced in HAVING aggregate is not in FROM");
+                    "class '" + hp.className() + "' referenced in HAVING aggregate is not in FROM",
+                    hp.className(), inScope);
             }
         }
 
@@ -124,7 +155,7 @@ public final class OqlLowerer {
         List<AliasedQuery.Predicate> predicates = new ArrayList<>();
         for (OqlQuery.Filter f : oql.where()) {
             String alias = classAlias.get(f.className());
-            predicates.add(new AliasedQuery.Predicate(alias, f.property(), toAliasedOp(f.op()), f.literal(), f.or()));
+            predicates.add(new AliasedQuery.Predicate(alias, f.property(), f.op(), f.literal(), f.or()));
         }
 
         List<AliasedQuery.GroupKey> groupBy = new ArrayList<>();
@@ -137,7 +168,7 @@ public final class OqlLowerer {
         for (OqlQuery.HavingPredicate hp : oql.having()) {
             @Nullable String alias = hp.className() != null ? classAlias.get(hp.className()) : null;
             having.add(new AliasedQuery.HavingPredicate(
-                    hp.aggFn(), alias, hp.property(), toAliasedOp(hp.op()), hp.literal()));
+                    hp.aggFn(), alias, hp.property(), hp.op(), hp.literal()));
         }
 
         // A bare key (className null) names a SELECT output, not a class member, so there is no
@@ -145,7 +176,8 @@ public final class OqlLowerer {
         for (OqlQuery.OrderKey ok : oql.orderBy()) {
             if (ok.className() != null && !classAlias.containsKey(ok.className()))
                 throw new OqlLowerException("class '" + ok.className()
-                        + "' in ORDER BY is not in FROM; known: " + classAlias.keySet());
+                        + "' in ORDER BY is not in FROM; known: " + classAlias.keySet(),
+                        ok.className(), inScope);
         }
         List<AliasedQuery.OrderKey> orderBy = new ArrayList<>();
         for (OqlQuery.OrderKey ok : oql.orderBy())
@@ -162,18 +194,5 @@ public final class OqlLowerer {
             if (p.className() != null) return p.className();
         }
         throw new OqlLowerException("SELECT list has no class reference — cannot infer primary class");
-    }
-
-    private static AliasedQuery.Op toAliasedOp(OqlQuery.Op op) {
-        return switch (op) {
-            case EQ          -> AliasedQuery.Op.EQ;
-            case NE          -> AliasedQuery.Op.NE;
-            case LT          -> AliasedQuery.Op.LT;
-            case LE          -> AliasedQuery.Op.LE;
-            case GT          -> AliasedQuery.Op.GT;
-            case GE          -> AliasedQuery.Op.GE;
-            case IS_NULL     -> AliasedQuery.Op.IS_NULL;
-            case IS_NOT_NULL -> AliasedQuery.Op.IS_NOT_NULL;
-        };
     }
 }

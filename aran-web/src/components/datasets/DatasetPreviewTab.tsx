@@ -2,6 +2,7 @@ import React from 'react';
 import { Loader2, ShieldAlert } from 'lucide-react';
 import { TerminalCard } from '@/components/TerminalCard';
 import type { DatasetPreview } from '@/services/types';
+import { previewCaption } from '@/lib/previewCaption';
 
 interface DatasetPreviewTabProps {
   datasetName: string;
@@ -24,9 +25,14 @@ export const DatasetPreviewTab: React.FC<DatasetPreviewTabProps> = ({
       {loading ? (
         <div className="flex flex-col items-center justify-center py-20 gap-3 text-muted-foreground text-xs font-mono flex-grow">
           <Loader2 size={24} className="animate-spin text-primary" />
-          Compiling integration catalog and retrieving records preview...
+          Reading the first rows of the snapshot…
         </div>
       ) : data ? (
+        <>
+        {/* A sample is labelled a sample (J2-F29): five rows used to pass for the file. */}
+        <p className="font-mono text-[10.5px] text-muted-foreground mb-2 shrink-0" data-testid="dataset-preview-caption">
+          {previewCaption(data)}
+        </p>
         <div className="overflow-auto border border-border rounded flex-1">
           <table data-testid="dataset-preview-table" className="w-full text-xs font-mono">
             <thead>
@@ -63,7 +69,7 @@ export const DatasetPreviewTab: React.FC<DatasetPreviewTabProps> = ({
                         className="px-4 py-2.5 max-w-[200px] truncate text-foreground border-r border-border/50 last:border-r-0 text-[11px]"
                       >
                         {val === '' ? (
-                          <span className="text-emerald-500/35 italic font-medium">[blank]</span>
+                          <span className="text-muted-foreground italic font-medium">[blank]</span>
                         ) : (
                           String(val)
                         )}
@@ -75,10 +81,11 @@ export const DatasetPreviewTab: React.FC<DatasetPreviewTabProps> = ({
             </tbody>
           </table>
         </div>
+        </>
       ) : (
         <TerminalCard command={`Preview — ${datasetName}`}>
           <div className="space-y-3 font-mono text-xs">
-            <div className="flex items-center gap-2 text-red-400">
+            <div className="flex items-center gap-2 text-error">
               <ShieldAlert size={14} />
               <span className="uppercase tracking-wider font-semibold">Preview failed</span>
             </div>
@@ -98,5 +105,3 @@ export const DatasetPreviewTab: React.FC<DatasetPreviewTabProps> = ({
     </div>
   );
 };
-
-export default DatasetPreviewTab;

@@ -1,3 +1,5 @@
+import { plural } from './format';
+
 /**
  * The alignments pipeline — enroll → align → review → compile → promote — derived from what the
  * server holds, not from what this browser session happened to do (audit J4-F5). The day after a
@@ -59,7 +61,7 @@ export function pipelineSteps(s: PipelineInputs): PipelineStep[] {
   const deferred = s.deferredCount ?? 0;
 
   const defs: Array<{ label: string; sub: string }> = [
-    { label: 'Enroll', sub: enrolled ? `${s.enrolledCount} source${s.enrolledCount === 1 ? '' : 's'}` : 'add sources' },
+    { label: 'Enroll', sub: enrolled ? plural(s.enrolledCount, 'source') : 'add sources' },
     { label: 'Align', sub: aligned ? `${s.acceptedCount} accepted` : 'browse schemas' },
     { label: 'Review', sub: s.pendingCount > 0 ? `${s.pendingCount} pending` : 'none pending' },
     {

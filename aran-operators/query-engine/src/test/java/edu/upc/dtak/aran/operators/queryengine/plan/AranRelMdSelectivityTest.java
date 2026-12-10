@@ -1,16 +1,15 @@
 package edu.upc.dtak.aran.operators.queryengine.plan;
 
 import edu.upc.dtak.aran.core.domain.ColumnProfile;
+import edu.upc.dtak.aran.core.domain.ColumnProfiles;
 import edu.upc.dtak.aran.operators.queryengine.MappingCatalog;
 import org.apache.calcite.plan.RelOptCluster;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.metadata.DefaultRelMetadataProvider;
 import org.apache.calcite.rel.metadata.JaninoRelMetadataProvider;
 import org.apache.calcite.rel.metadata.RelMetadataQuery;
-import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.schema.SchemaPlus;
-import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.tools.FrameworkConfig;
 import org.apache.calcite.tools.Frameworks;
 import org.apache.calcite.tools.RelBuilder;
@@ -20,7 +19,6 @@ import org.junit.jupiter.api.Test;
 
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
 import java.util.function.Function;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -33,14 +31,16 @@ import static org.assertj.core.api.Assertions.within;
  *
  * <p>Two properties matter, mirroring {@link AranRelMdRowCountTest}'s structure: that the
  * profile-backed estimate fires and is numerically correct when evidence exists, and — the
- * safety property — that everything else is byte-identical to (or, for the multi-source case,
- * as conservative as) stock Calcite. A regression that silently dropped into a worse estimate
- * would otherwise be invisible: plans stay valid, they just get worse.
+ * safety property — that everything else is byte-identical to stock Calcite. A regression that
+ * silently dropped into a worse estimate would otherwise be invisible: plans stay valid, they just
+ * get worse.
  */
 class AranRelMdSelectivityTest {
 
     private static final String NS = "http://example.com/";
     private static final String ITEM_IRI = NS + "Item";
+    /** Every fixture's Item has one source, {@code ds_items}: this is its union member. */
+    private static final String ITEM_VIEW = "u_ds_items_Item";
 
     /** Fixture profile: cardinality=50, incompleteness=0.2. */
     private static final String PROFILED = NS + "profiledProp";
@@ -48,16 +48,7 @@ class AranRelMdSelectivityTest {
     private static final String UNPROFILED = NS + "unprofiledProp";
 
     private static ColumnProfile profile(String column, long cardinality, double incompleteness) {
-        return new ColumnProfile(
-                UUID.randomUUID(), UUID.randomUUID(), column, 0, "VARCHAR",
-                cardinality, null, 0.0, incompleteness,
-                0.0, 0L, 0L, 0.0, 0.0,
-                0.0, 0.0, 0.0, 0.0,
-                0, 0, 0.0,
-                0L, 0, 0, 0.0, 0.0,
-                null, null,
-                false, false,
-                List.of(), List.of());
+        return ColumnProfiles.column(column).cardinality(cardinality).incompleteness(incompleteness).build();
     }
 
     /**
@@ -100,9 +91,9 @@ class AranRelMdSelectivityTest {
         return builder;
     }
 
-    /** Builds {@code Filter(scan("int_Item"), predicate)} and returns the handler's row-count estimate. */
+    /** Builds {@code Filter(scan(ITEM_VIEW), predicate)} and returns the handler's row-count estimate. */
     private static double filteredRowCount(RelBuilder builder, Function<RelBuilder, RexNode> predicate) {
-        builder.scan("int_Item");
+        builder.scan(ITEM_VIEW);
         builder.filter(predicate.apply(builder));
         RelNode filter = builder.build();
         RelMetadataQuery mq = filter.getCluster().getMetadataQuery();
@@ -157,7 +148,7 @@ class AranRelMdSelectivityTest {
     @DisplayName("getDistinctRowCount on a profiled column returns the profiled NDV")
     void distinctRowCountReturnsProfiledNdv() {
         RelBuilder builder = aranBuilder(catalog());
-        builder.scan("int_Item");
+        builder.scan(ITEM_VIEW);
         RelNode scan = builder.build();
         int ordinal = scan.getRowType().getFieldNames().indexOf(PROFILED);
         assertThat(ordinal).as("fixture column must be in the row type").isGreaterThanOrEqualTo(0);
@@ -185,7 +176,7 @@ class AranRelMdSelectivityTest {
         var catalog = new MappingCatalog(Map.of(ITEM_IRI, items), List.of(), List.of(), "v-test");
 
         RelBuilder aran = aranBuilder(catalog);
-        aran.scan("int_Item");
+        aran.scan(ITEM_VIEW);
         RelNode aranScan = aran.build();
         int ordinal = aranScan.getRowType().getFieldNames().indexOf(PROFILED);
         assertThat(ordinal).as("fixture column must be in the row type").isGreaterThanOrEqualTo(0);
@@ -193,7 +184,7 @@ class AranRelMdSelectivityTest {
                 .getDistinctRowCount(aranScan, ImmutableBitSet.of(ordinal), null);
 
         RelBuilder stock = stockCalciteBuilder(catalog);
-        stock.scan("int_Item");
+        stock.scan(ITEM_VIEW);
         RelNode stockScan = stock.build();
         Double stockCalcite = stockScan.getCluster().getMetadataQuery()
                 .getDistinctRowCount(stockScan, ImmutableBitSet.of(ordinal), null);
@@ -224,7 +215,7 @@ class AranRelMdSelectivityTest {
         var catalog = new MappingCatalog(Map.of(ITEM_IRI, items), List.of(), List.of(), "v-test");
 
         RelBuilder builder = aranBuilder(catalog);
-        builder.scan("int_Item");
+        builder.scan(ITEM_VIEW);
         RelNode scan = builder.build();
         int ordinal = scan.getRowType().getFieldNames().indexOf(PROFILED);
 
@@ -232,40 +223,5 @@ class AranRelMdSelectivityTest {
         Double ndv = mq.getDistinctRowCount(scan, ImmutableBitSet.of(ordinal), null);
 
         assertThat(ndv).isCloseTo(10.0, within(0.001));
-    }
-
-    // ── Regression guard: the union aggregates NDV away ───────────────────────
-
-    @Test
-    @DisplayName("a multi-source class never exposes a per-source NDV — the union aggregates it away")
-    void multiSourceClassDoesNotExposeProfiledNdv() {
-        // Two sources, each with a clean profile on the same global column. If IntegratedClassTable
-        // (wrongly) delegated to either source's profile, this would return 50 instead of null.
-        var twoSource = new MappingCatalog.IntegratedClass(ITEM_IRI, List.of(
-                new MappingCatalog.SourceView("ds_a", "SELECT 1",
-                        Map.of(PROFILED, "profiled_col"), 500L,
-                        List.of(profile("profiled_col", 50L, 0.2))),
-                new MappingCatalog.SourceView("ds_b", "SELECT 1",
-                        Map.of(PROFILED, "profiled_col"), 500L,
-                        List.of(profile("profiled_col", 50L, 0.2)))));
-        var catalog = new MappingCatalog(Map.of(ITEM_IRI, twoSource), List.of(), List.of(), "v-test");
-
-        RelBuilder builder = aranBuilder(catalog);
-        builder.scan("int_Item");
-        RelNode scan = builder.build();
-        int ordinal = scan.getRowType().getFieldNames().indexOf(PROFILED);
-
-        RelMetadataQuery mq = scan.getCluster().getMetadataQuery();
-
-        RexNode equalsPredicate = builder.getRexBuilder().makeCall(SqlStdOperatorTable.EQUALS,
-                RexInputRef.of(ordinal, scan.getRowType()), builder.getRexBuilder().makeLiteral("x"));
-
-        assertThat(mq.getDistinctRowCount(scan, ImmutableBitSet.of(ordinal), null))
-                .as("IntegratedClassTable.columnNdv must return null once a class has more than one source")
-                .isNull();
-        assertThat(mq.getSelectivity(scan, equalsPredicate))
-                .as("no 1/NDV shortcut may fire for a multi-source class's column either — Calcite's"
-                        + " default 0.15 equality guess must be what comes through instead")
-                .isCloseTo(0.15, within(0.001));
     }
 }

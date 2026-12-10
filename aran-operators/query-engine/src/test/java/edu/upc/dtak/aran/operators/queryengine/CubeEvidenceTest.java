@@ -1,14 +1,11 @@
 package edu.upc.dtak.aran.operators.queryengine;
 
+import edu.upc.dtak.aran.core.testing.TestProjects;
+
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import edu.upc.dtak.aran.core.domain.ColumnProfile;
-import edu.upc.dtak.aran.core.domain.DataProductRepository;
-import edu.upc.dtak.aran.core.domain.DataRepositoryRepository;
-import edu.upc.dtak.aran.core.domain.DatasetRepository;
-import edu.upc.dtak.aran.core.domain.GraphStore;
-import edu.upc.dtak.aran.core.domain.IntegrationModelRepository;
-import edu.upc.dtak.aran.core.domain.LakeClient;
+import edu.upc.dtak.aran.core.domain.ColumnProfiles;
 import edu.upc.dtak.aran.core.operator.OperatorRequest;
 import edu.upc.dtak.aran.core.operator.OperatorResult;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
@@ -18,8 +15,8 @@ import org.junit.jupiter.api.Test;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
 
+import static edu.upc.dtak.aran.operators.queryengine.QueryEngineFixtures.TENANT;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
@@ -34,24 +31,17 @@ import static org.mockito.Mockito.when;
  */
 class CubeEvidenceTest {
 
-    private static final String TENANT = "11111111-1111-1111-1111-111111111111";
     private static final String G = "http://ex.com/g/";
     private static final String XSD = "http://www.w3.org/2001/XMLSchema#";
 
     private final MappingCatalogOperator catalogOperator = mock(MappingCatalogOperator.class);
 
     private JsonNode evidence(MappingCatalog cat) throws Exception {
-        when(catalogOperator.getCatalog(any(TenantContext.class))).thenReturn(cat);
-        QueryEngineOperator operator = new QueryEngineOperator(
-                mock(GraphStore.class), catalogOperator, mock(LakeClient.class), new ObjectMapper(),
-                mock(IntegrationModelRepository.class),
-                mock(DatasetRepository.class),
-                mock(DataRepositoryRepository.class),
-                mock(SnapshotCache.class),
-                mock(DataProductRepository.class));
+        when(catalogOperator.getCatalog(any(TenantContext.class), any())).thenReturn(cat);
+        QueryEngineOperator operator = QueryEngineFixtures.operator().catalogOperator(catalogOperator).build();
 
         OperatorResult result = operator.execute(
-                new OperatorRequest(TENANT, null, "cube-evidence", Map.of()));
+                TestProjects.request(TENANT, null, "cube-evidence", Map.of()));
 
         assertThat(result.success()).as(String.valueOf(result.errorMessage())).isTrue();
         return new ObjectMapper().readTree(result.data().get("evidence"));
@@ -66,7 +56,7 @@ class CubeEvidenceTest {
         JsonNode sale = classByName(payload, "Sale");
 
         assertThat(sale.get("iri").asText()).isEqualTo(G + "Sale");
-        // Profile-derived, summed over the class's sources exactly as IntegratedClassTable does.
+        // Profile-derived, summed over the class's sources.
         assertThat(sale.get("rowCount").asLong()).isEqualTo(500L);
 
         JsonNode amount = propertyByName(sale, "amount");
@@ -320,17 +310,8 @@ class CubeEvidenceTest {
 
     private static ColumnProfile profile(String columnName, long cardinality, double uniqueness,
                                          double incompleteness, String subject) {
-        return new ColumnProfile(
-                UUID.randomUUID(), UUID.randomUUID(), columnName, 0, "VARCHAR",
-                cardinality, null, uniqueness, incompleteness,
-                0.0, 0L, 0L, 0.0, 0.0,
-                0.0, 0.0, 0.0, 0.0,
-                0, 0, 0.0,
-                0L, 0, 0, 0.0, 0.0,
-                null, null,
-                false, false,
-                List.of(), List.of(),
-                subject, null);
+        return ColumnProfiles.column(columnName).cardinality(cardinality).uniqueness(uniqueness)
+                .incompleteness(incompleteness).subject(subject).build();
     }
 
     // ── payload navigation ───────────────────────────────────────────────────

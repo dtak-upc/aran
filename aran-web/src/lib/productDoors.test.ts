@@ -2,8 +2,9 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
-  JDBC_DRIVER_ARTIFACT, allRowsDownload, builtAgainstLabel, downloadFailureMessage, connectionDetails, deleteImpact, deleteNeedsTypedName, focusAfterClose,
-  openButtonTestId, previewsOnOpen, productDoors,
+  baseTableName,
+  JDBC_DRIVER_ARTIFACT, allRowsDownload, builtAgainstLabel, downloadFailure, downloadRetryable, connectionDetails, deleteImpact, deleteNeedsTypedName,
+  openButtonTestId, previewsOnOpen, productDeleteRequest, productDoors,
 } from './productDoors'
 import type { DataProduct } from '@/services/types'
 
@@ -80,10 +81,15 @@ describe('productDoors (J6-F4) — where a READY product can be read from', () =
     expect(deleteImpact(product({ servedOverIceberg: false })).join('\n')).not.toMatch(/Iceberg/)
   })
 
+  it('names the project\'s catalog in the JDBC statement when the handle is known', () => {
+    expect(productDoors(product(), 'papers_lab').jdbc).toBe('SELECT * FROM papers_lab.products.Papers_per_year')
+    expect(productDoors(product(), 'papers_lab').iceberg).toEqual({ served: true, table: 'products.Papers_per_year' })
+  })
+
   it('offers no door for a product that has never been built', () => {
     const doors = productDoors(product({ status: 'DRAFT', snapshotId: null }))
     expect(doors.jdbc).toBeNull()
-    expect(doors.iceberg).toMatchObject({ served: false, reason: expect.stringMatching(/refresh/i) })
+    expect(doors.iceberg).toMatchObject({ served: false, reason: expect.stringMatching(/^Not built yet — build it/) })
   })
 })
 
@@ -105,26 +111,13 @@ describe('previewsOnOpen (J6-F19) — opening a product never queries its source
   })
 })
 
-describe('focusAfterClose — where keyboard focus lands when the detail closes', () => {
-  const list = [product({ id: 'a', name: 'alpha' }), product({ id: 'b', name: 'beta' }), product({ id: 'c', name: 'gamma' })]
-
-  it('returns to the product it was opened from', () => {
-    expect(focusAfterClose('b', list, false)).toBe('beta')
+describe('openButtonTestId', () => {
+  it('is the product-open-<name> the products page object clicks, and where focus returns', () => {
     expect(openButtonTestId('beta')).toBe('product-open-beta')
-  })
-
-  it('moves to the next row after a delete, or the previous one at the end', () => {
-    expect(focusAfterClose('b', list, true)).toBe('gamma')
-    expect(focusAfterClose('c', list, true)).toBe('beta')
-  })
-
-  it('has nowhere to go when the last product was deleted, or the product is not listed', () => {
-    expect(focusAfterClose('a', [list[0]], true)).toBeNull()
-    expect(focusAfterClose('zzz', list, false)).toBeNull()
   })
 })
 
-describe('allRowsDownload / downloadFailureMessage (J6-F4) — getting every row out', () => {
+describe('allRowsDownload / downloadFailure (J6-F4) — getting every row out', () => {
   it('offers a built product that the file route serves, and any VIRTUAL one', () => {
     expect(allRowsDownload(product())).toEqual({ available: true })
     expect(allRowsDownload(product({ accessMode: 'VIRTUAL', snapshotId: null }))).toEqual({ available: true })
@@ -132,17 +125,34 @@ describe('allRowsDownload / downloadFailureMessage (J6-F4) — getting every row
 
   it('says why not for a never-built product, or one the file route does not serve', () => {
     expect(allRowsDownload(product({ status: 'DRAFT', snapshotId: null })))
-      .toMatchObject({ available: false, reason: expect.stringMatching(/refresh it first/) })
+      .toMatchObject({ available: false, reason: 'Not built yet — build it first' })
     expect(allRowsDownload(product({ servedOverIceberg: false })))
       .toMatchObject({ available: false, reason: expect.stringMatching(/refresh it once/) })
   })
 
   it('turns the route\'s 404 into what happened and what to do, not "download failed: 404"', () => {
     const notFound = Object.assign(new Error('download failed: 404'), { status: 404 })
-    expect(downloadFailureMessage(notFound)).toMatch(/no longer served — reload the list .* or refresh the product/)
-    expect(downloadFailureMessage(Object.assign(new Error('egress limit reached'), { status: 429 })))
-      .toBe('egress limit reached')
-    expect(downloadFailureMessage('boom')).toBe('boom')
+    expect((downloadFailure(notFound) as Error).message).toMatch(/no longer served — reload the list .* or refresh the product/)
+    const other = Object.assign(new Error('egress limit reached'), { status: 429 })
+    expect(downloadFailure(other)).toBe(other)
+    expect(downloadFailure('boom')).toBe('boom')
+  })
+
+  // Tier D merge review: the failure was flattened to a string, losing the ApiError's correlation id.
+  it('keeps the error itself — its kind and correlation id — when it rewords a 404', () => {
+    const withMessage = function (this: object, message: string) { return { ...this, message, reworded: true } }
+    const notFound = { status: 404, kind: 'not-found', correlationId: 'c-1', message: 'Not found', withMessage }
+    expect(downloadFailure(notFound)).toMatchObject({ kind: 'not-found', correlationId: 'c-1', reworded: true })
+  })
+
+  it('offers Retry only where it can succeed: never on a 402 or a 404, nor after a stop', () => {
+    expect(downloadRetryable({ status: 402, kind: 'licence' })).toBe(false)
+    expect(downloadRetryable({ status: 404, kind: 'not-found' })).toBe(false)
+    expect(downloadRetryable({ status: 403, kind: 'forbidden' })).toBe(false)
+    expect(downloadRetryable({ status: 0, kind: 'cancelled' })).toBe(false)
+    expect(downloadRetryable({ status: 0, kind: 'network' })).toBe(true)
+    expect(downloadRetryable({ status: 503, kind: 'server' })).toBe(true)
+    expect(downloadRetryable(new TypeError('Failed to fetch'))).toBe(true)
   })
 })
 
@@ -154,15 +164,19 @@ describe('connectionDetails (J6-F4) — how a client reaches the doors', () => {
       'jdbc:avatica:remote:url=https://aran.example/api/jdbc;serialization=json;authentication=BASIC;'
         + 'avatica_user=aran;avatica_password=<your-token>',
     )
-    expect(repoFile('docs-site/docs/programmatic-access/jdbc.md'))
+    expect(repoFile('docs-site/docs/tools/jdbc.md'))
       .toContain('/api/jdbc;serialization=json;authentication=BASIC;avatica_user=aran;avatica_password=<your-token>')
   })
 
   it('names the driver class the docs name, from the avatica-core version the server is built with', () => {
     expect(c.jdbcDriverClass).toBe('org.apache.calcite.avatica.remote.Driver')
-    expect(repoFile('docs-site/docs/programmatic-access/jdbc.md')).toContain(`Driver class: ${c.jdbcDriverClass}`)
-    const version = JDBC_DRIVER_ARTIFACT.replace('avatica-core ', '')
+    expect(repoFile('docs-site/docs/tools/jdbc.md')).toContain(`Driver class: ${c.jdbcDriverClass}`)
+    // The page names `avatica`, the one-jar artifact a tool can load by itself; the server builds
+    // against `avatica-core` of the same release, whose jar alone fails with NoClassDefFoundError.
+    expect(JDBC_DRIVER_ARTIFACT).toMatch(/^avatica \d+\.\d+\.\d+$/)
+    const version = JDBC_DRIVER_ARTIFACT.replace('avatica ', '')
     expect(repoFile('aran-application/build.gradle')).toContain(`org.apache.calcite.avatica:avatica-core:${version}'`)
+    expect(repoFile('docs-site/docs/tools/jdbc.md')).toContain(`avatica-${version}.jar`)
   })
 
   it('gives the Iceberg REST catalog URI without /v1 (clients append it) and the one namespace', () => {
@@ -181,6 +195,13 @@ describe('deleteImpact / deleteNeedsTypedName (J6-F17)', () => {
     expect(deleteNeedsTypedName(product())).toBe(true)
   })
 
+  it('names the JDBC statement with the project handle, as the Access tab does', () => {
+    expect(deleteImpact(product(), 'research').join('\n'))
+      .toContain('JDBC clients: SELECT * FROM research.products.Papers_per_year stops resolving.')
+    expect(productDeleteRequest(product(), 'research').consequences?.join('\n'))
+      .toContain('research.products.Papers_per_year')
+  })
+
   it('asks for no typed name for a DRAFT nobody can read, and says nothing reads it', () => {
     const draft = product({ status: 'DRAFT', snapshotId: null })
     expect(deleteNeedsTypedName(draft)).toBe(false)
@@ -197,14 +218,35 @@ describe('deleteImpact / deleteNeedsTypedName (J6-F17)', () => {
     expect(deleteImpact(failed).join('\n')).toMatch(/JDBC clients: SELECT \* FROM products\.Papers_per_year stops resolving/)
   })
 
-  it('does not claim agents lose a product the sidecar already hides (FAILED, MATERIALIZING)', () => {
-    for (const status of ['FAILED', 'MATERIALIZING'] as const) {
-      expect(deleteImpact(product({ status })).join('\n')).not.toMatch(/Agents \(MCP\)/)
+  it('says agents lose a product whose refresh is running or failed: the sidecar serves its previous build', () => {
+    for (const status of ['FAILED', 'MATERIALIZING', 'STALE'] as const) {
+      expect(deleteImpact(product({ status })).join('\n'), status).toMatch(/Agents \(MCP\)/)
     }
-    expect(deleteImpact(product({ status: 'STALE' })).join('\n')).toMatch(/Agents \(MCP\)/)
+  })
+
+  it('does not claim agents lose a virtual product the sidecar already hides (its query no longer plans)', () => {
+    const broken = product({ accessMode: 'VIRTUAL', status: 'FAILED', snapshotId: null })
+    expect(deleteImpact(broken).join('\n')).not.toMatch(/Agents \(MCP\)/)
+    expect(deleteImpact({ ...broken, status: 'READY' }).join('\n')).toMatch(/Agents \(MCP\)/)
   })
 
   it('always asks for the name of a VIRTUAL product — it is readable the moment it exists', () => {
     expect(deleteNeedsTypedName(product({ accessMode: 'VIRTUAL', snapshotId: null }))).toBe(true)
+  })
+})
+
+describe('baseTableName — the table a product is served as, before a collision suffix', () => {
+  it.each([
+    ['papers_by_author', 'papers_by_author'],
+    ['  Papers with authors ', 'Papers_with_authors'],
+    ['2024 papers', 'p_2024_papers'],
+    ['int_papers', 'p_int_papers'],
+    ['src_x', 'p_src_x'],
+    ['Int_papers', 'Int_papers'],
+    ['---', 'product'],
+    ['', 'product'],
+    ['café', 'caf_'],
+  ])('%j → %j', (name, table) => {
+    expect(baseTableName(name)).toBe(table)
   })
 })

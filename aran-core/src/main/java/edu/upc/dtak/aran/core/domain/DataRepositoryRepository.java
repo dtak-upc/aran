@@ -1,6 +1,7 @@
 package edu.upc.dtak.aran.core.domain;
 
 import edu.upc.dtak.aran.core.tenant.TenantContext;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -16,6 +17,17 @@ import org.jspecify.annotations.NullMarked;
 public interface DataRepositoryRepository {
 
     List<DataRepository> findAllByProject(TenantContext tenant, UUID projectId);
+
+    /**
+     * Every repository of the given projects (UI audit J8-F2: the workspace lists read every
+     * visible project's sources in one request, not one per project). The default walks
+     * {@link #findAllByProject}; the persistence adapter answers with one query.
+     */
+    default List<DataRepository> findAllByProjects(TenantContext tenant, Collection<UUID> projectIds) {
+        return projectIds.stream()
+                .flatMap(projectId -> findAllByProject(tenant, projectId).stream())
+                .toList();
+    }
 
     Optional<DataRepository> findById(TenantContext tenant, UUID repositoryId);
 

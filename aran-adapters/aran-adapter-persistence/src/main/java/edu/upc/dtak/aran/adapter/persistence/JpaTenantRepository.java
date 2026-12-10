@@ -18,7 +18,7 @@ import org.springframework.stereotype.Component;
  * JPA-backed implementation of the core {@link TenantRepository} port.
  *
  * <p>Covers both tenants and the membership rows that connect users to them.
- * Not tenant-filtered: this port answers questions that exist before a tenant
+ * Not tenant-scoped: this port answers questions that exist before a tenant
  * context does (which tenants a user may enter).
  */
 @Component

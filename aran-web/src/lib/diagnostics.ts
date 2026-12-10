@@ -9,14 +9,18 @@
  * ports go behind "Operator details" (J8-F22).
  */
 
-export type ProbeStatus = 'unknown' | 'operational' | 'outage';
+import type { ProbeStatus } from './backendHealth';
+import { IDENTITY_REALM, IDENTITY_URL } from '@/services/identityConfig';
+
+/** A row's status: a probe's answer, or `unknown` before the first one. */
+export type RowStatus = ProbeStatus | 'unknown';
 
 export interface SystemRow {
   key: 'api' | 'iam' | 'db' | 'gateway';
   name: string;
   role: string;
   operatorDetail: string;
-  status: ProbeStatus;
+  status: RowStatus;
 }
 
 const DEFINITIONS: Array<Omit<SystemRow, 'status'>> = [
@@ -30,7 +34,7 @@ const DEFINITIONS: Array<Omit<SystemRow, 'status'>> = [
     key: 'iam',
     name: 'Sign-in service',
     role: 'Checks who you are when you sign in.',
-    operatorDetail: 'Keycloak (realm aran), reached through this page’s /auth path.',
+    operatorDetail: `Keycloak (realm ${IDENTITY_REALM}), probed at the address this page signs in through.`,
   },
   {
     key: 'db',
@@ -42,21 +46,31 @@ const DEFINITIONS: Array<Omit<SystemRow, 'status'>> = [
     key: 'gateway',
     name: 'Web gateway',
     role: 'Serves this page and forwards its requests.',
-    operatorDetail: 'The reverse proxy or dev server in front of the app. Not probed directly: it is up when the server or the sign-in service answers through it.',
+    operatorDetail: 'The reverse proxy or dev server in front of the app. Not probed directly: it is up when the server answers through it, or the sign-in service does when the sign-in service is served from the same address as this page.',
   },
 ];
 
 export const INITIAL_SYSTEMS: SystemRow[] = DEFINITIONS.map((d) => ({ ...d, status: 'unknown' }));
 
-/** Rows from the three real probes. The gateway is derived: both probes travel through it. */
-export function systemsFromProbes(probes: {
-  api: Exclude<ProbeStatus, 'unknown'>;
-  iam: Exclude<ProbeStatus, 'unknown'>;
-  db: Exclude<ProbeStatus, 'unknown'>;
-}): SystemRow[] {
+/**
+ * Whether the sign-in probe travels through the gateway: only when the sign-in service sits under
+ * this page's own address (the standalone image's /auth). A development or test stack reaches
+ * Keycloak on its own port, and its answer would show the gateway up while nothing that passes
+ * through it answered.
+ */
+function identityThroughGateway(): boolean {
+  return typeof window !== 'undefined' && IDENTITY_URL.startsWith(`${window.location.origin}/`);
+}
+
+/** Rows from the three real probes. The gateway is derived from the probes that travel through it. */
+export function systemsFromProbes(
+  probes: { api: ProbeStatus; iam: ProbeStatus; db: ProbeStatus },
+  options: { identityThroughGateway?: boolean } = {},
+): SystemRow[] {
+  const iamCounts = options.identityThroughGateway ?? identityThroughGateway();
   const gateway: ProbeStatus =
-    probes.api === 'operational' || probes.iam === 'operational' ? 'operational' : 'outage';
-  const status: Record<SystemRow['key'], ProbeStatus> = { ...probes, gateway };
+    probes.api === 'operational' || (iamCounts && probes.iam === 'operational') ? 'operational' : 'outage';
+  const status: Record<SystemRow['key'], RowStatus> = { ...probes, gateway };
   return DEFINITIONS.map((d) => ({ ...d, status: status[d.key] }));
 }
 
@@ -65,6 +79,31 @@ export function outageCount(rows: SystemRow[]): number {
 }
 
 /** The status word shown beside a row. */
-export function statusLabel(status: ProbeStatus): string {
+export function statusLabel(status: RowStatus): string {
   return status === 'unknown' ? 'checking' : status;
 }
+
+/** What the components that do not answer are called in a sentence: "sign-in service". */
+function failingNames(rows: SystemRow[]): string[] {
+  // The gateway is derived from the other probes, so it never names a cause of its own.
+  return rows.filter((r) => r.status === 'outage' && r.key !== 'gateway').map((r) => r.name.toLowerCase());
+}
+
+export interface OverallHealth {
+  state: 'checking' | 'offline' | 'degraded' | 'online';
+  label: string;
+}
+
+/**
+ * The top bar's one word. "Offline" only when the Aran server does not answer: a component down
+ * behind a server that answers is named instead, because a person signed in keeps working, and an
+ * OFFLINE they can see is wrong teaches them to ignore the one that is right.
+ */
+export function overallHealth(rows: SystemRow[]): OverallHealth {
+  if (rows.every((r) => r.status === 'unknown')) return { state: 'checking', label: 'checking…' };
+  if (rows.some((r) => r.key === 'api' && r.status === 'outage')) return { state: 'offline', label: 'offline' };
+  const failing = failingNames(rows);
+  if (failing.length > 0) return { state: 'degraded', label: `degraded: ${failing.join(', ')}` };
+  return { state: 'online', label: 'online' };
+}
+

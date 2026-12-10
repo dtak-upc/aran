@@ -4,6 +4,7 @@ import edu.upc.dtak.aran.core.domain.DatasetRefresh;
 import edu.upc.dtak.aran.core.domain.DatasetRefreshRepository;
 import edu.upc.dtak.aran.core.domain.Job;
 import edu.upc.dtak.aran.core.identity.AuthenticatedUser;
+import edu.upc.dtak.aran.core.identity.ProjectAccess;
 import edu.upc.dtak.aran.core.source.RefreshPolicy;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
 import java.time.Instant;
@@ -14,6 +15,7 @@ import org.jspecify.annotations.NullMarked;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 /**
@@ -62,15 +64,25 @@ public class DatasetRefreshService {
     @Transactional(readOnly = true)
     public Optional<DatasetRefresh> find(AuthenticatedUser caller, UUID projectId,
                                          UUID repositoryId, UUID datasetId) {
-        repositories.getRepository(caller, projectId, repositoryId);
-        return refreshes.findByDataset(tenantOf(caller), datasetId);
+        return refreshIn(caller, projectId, repositoryId, datasetId, ProjectAccess.Need.READ);
     }
 
     /** Every refresh policy under a repository, for listing datasets with their freshness. */
     @Transactional(readOnly = true)
     public List<DatasetRefresh> findAll(AuthenticatedUser caller, UUID projectId, UUID repositoryId) {
-        repositories.getRepository(caller, projectId, repositoryId);
-        return refreshes.findAllByRepository(tenantOf(caller), repositoryId);
+        repositories.getRepository(caller, projectId, repositoryId, ProjectAccess.Need.READ);
+        return refreshes.findAllByRepository(caller.tenant(), repositoryId);
+    }
+
+    /**
+     * The refresh records under repositories a list has already been authorised to show this
+     * tenant's caller (J2-F17: the dataset list's freshness column, in one read). Not access-checked
+     * itself — {@link #findAll} is the route for a caller naming a repository.
+     */
+    @Transactional(readOnly = true)
+    public List<DatasetRefresh> findAllForListedRepositories(TenantContext tenant,
+                                                             java.util.Collection<UUID> repositoryIds) {
+        return refreshes.findAllByRepositories(tenant, repositoryIds);
     }
 
     /**
@@ -82,9 +94,8 @@ public class DatasetRefreshService {
      */
     public DatasetRefresh setPolicy(AuthenticatedUser caller, UUID projectId, UUID repositoryId,
                                     UUID datasetId, RefreshPolicy policy) {
-        repositories.getRepository(caller, projectId, repositoryId);
-        TenantContext tenant = tenantOf(caller);
-        DatasetRefresh current = refreshes.findByDataset(tenant, datasetId)
+        TenantContext tenant = caller.tenant();
+        DatasetRefresh current = refreshIn(caller, projectId, repositoryId, datasetId, ProjectAccess.Need.CHANGE)
                 .orElseThrow(() -> new NoUpstreamException(
                         "This dataset has no upstream to refresh from — its data was uploaded, so "
                         + "the file it was created from is the source. Import it from a repository "
@@ -100,11 +111,26 @@ public class DatasetRefreshService {
      * force one — which is worse for the source database than the manual refresh they asked for.
      */
     public Job refreshNow(AuthenticatedUser caller, UUID projectId, UUID repositoryId, UUID datasetId) {
-        repositories.getRepository(caller, projectId, repositoryId);
-        DatasetRefresh refresh = refreshes.findByDataset(tenantOf(caller), datasetId)
+        DatasetRefresh refresh = refreshIn(caller, projectId, repositoryId, datasetId, ProjectAccess.Need.CHANGE)
                 .orElseThrow(() -> new NoUpstreamException(
                         "This dataset has no upstream to refresh from."));
         return datasets.refreshDataset(caller, projectId, repositoryId, datasetId, refresh);
+    }
+
+    /**
+     * The dataset's refresh record, after checking the dataset is the path repository's.
+     *
+     * <p>{@code findByDataset} is tenant-scoped, so without the check a member of one project
+     * could read, re-schedule or start the refresh of another project's dataset by putting its id
+     * under their own repository's URL. The dataset is checked, not the record: an unknown id and
+     * another repository's dataset then give the same 404 whether or not it has a record, so the
+     * answer never says the dataset exists elsewhere.
+     */
+    private Optional<DatasetRefresh> refreshIn(AuthenticatedUser caller, UUID projectId,
+                                               UUID repositoryId, UUID datasetId,
+                                               ProjectAccess.Need need) {
+        datasets.getDataset(caller, projectId, repositoryId, datasetId, need);
+        return refreshes.findByDataset(caller.tenant(), datasetId);
     }
 
     /**
@@ -114,10 +140,16 @@ public class DatasetRefreshService {
      * propagated: one unreachable source database must not stop every other tenant's schedule.
      * {@code claimDue} has already advanced the next run, so a failure here costs one interval of
      * staleness rather than a retry loop, and the reason is recorded on the row by
-     * {@code DatasetService.refreshDataset}.
+     * {@code DatasetService.refreshDataset}. A dataset whose copy another job holds is skipped
+     * without a recorded failure.
+     *
+     * <p>Outside any transaction, so each row's refresh commits or rolls back in its own: in one
+     * shared transaction a single refused or failing row marked the poll rollback-only, and the
+     * commit then threw away every other row's submitted job.
      *
      * @return how many refreshes were started
      */
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public int runDue(Instant now) {
         List<DatasetRefresh> due = refreshes.claimDue(now, MAX_PER_POLL);
         int started = 0;
@@ -128,12 +160,18 @@ public class DatasetRefreshService {
                         refresh.datasetId(), refresh);
                 started++;
             } catch (RuntimeException e) {
-                log.warn("Scheduled refresh of dataset {} could not be started: {}",
-                        refresh.datasetId(), e.toString());
-                TenantContext tenant = new TenantContext(refresh.tenantId().toString());
-                refreshes.findByDataset(tenant, refresh.datasetId())
-                        .ifPresent(current -> refreshes.save(tenant, current.failed(
-                                e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage())));
+                if (e instanceof ConflictException c && DatasetVersionService.DATASET_BUSY.equals(c.errorCode())) {
+                    // Another job is replacing this copy right now. Not a failure of the schedule:
+                    // what runs brings the copy up to date, and the next due time looks again.
+                    log.debug("Scheduled refresh of dataset {} skipped: {}", refresh.datasetId(), e.getMessage());
+                } else {
+                    log.warn("Scheduled refresh of dataset {} could not be started: {}",
+                            refresh.datasetId(), e.toString());
+                    TenantContext tenant = TenantContext.of(refresh.tenantId());
+                    refreshes.findByDataset(tenant, refresh.datasetId())
+                            .ifPresent(current -> refreshes.save(tenant, current.failed(
+                                    e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage())));
+                }
             }
         }
         if (started > 0) {
@@ -162,19 +200,22 @@ public class DatasetRefreshService {
         var membership = identity.soleMembership(user.id())
                 .filter(m -> m.tenantId().equals(refresh.tenantId()))
                 .orElseThrow(() -> new IllegalStateException(
-                        "the account this schedule runs as no longer belongs to tenant "
+                        "the account this schedule runs as no longer belongs to organization "
                         + refresh.tenantId()));
         return new AuthenticatedUser(user.id(), user.subject(), membership.tenantId(), membership.role());
     }
 
-    private static TenantContext tenantOf(AuthenticatedUser caller) {
-        return new TenantContext(caller.tenantId().toString());
-    }
+    /**
+     * A dataset whose data was uploaded has no upstream, so there is nothing to refresh from. A
+     * conflict, not a server fault: the dataset's state refuses the request, and a dataset
+     * imported from a repository would accept it.
+     */
+    public static class NoUpstreamException extends ConflictException {
+        @java.io.Serial
+        private static final long serialVersionUID = 1L;
 
-    /** A dataset whose data was uploaded has no upstream, so there is nothing to refresh from. */
-    public static class NoUpstreamException extends RuntimeException {
         public NoUpstreamException(String message) {
-            super(message);
+            super(NO_UPSTREAM, message);
         }
     }
 }

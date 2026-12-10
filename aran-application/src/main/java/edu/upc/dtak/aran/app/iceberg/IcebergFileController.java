@@ -1,11 +1,15 @@
 package edu.upc.dtak.aran.app.iceberg;
 
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
+import io.swagger.v3.oas.annotations.tags.Tag;
 import edu.upc.dtak.aran.adapter.iceberg.IcebergProductTable;
 import edu.upc.dtak.aran.app.identity.CurrentUserResolver;
 import edu.upc.dtak.aran.core.domain.ProductTable;
 import edu.upc.dtak.aran.core.domain.UsageKind;
 import edu.upc.dtak.aran.core.identity.AuthenticatedUser;
 import edu.upc.dtak.aran.core.licensing.LicenseService;
+import edu.upc.dtak.aran.core.service.ResourceNotFoundException;
 import edu.upc.dtak.aran.core.service.UsageService;
 import jakarta.servlet.http.HttpServletRequest;
 import java.io.FilterInputStream;
@@ -14,7 +18,6 @@ import java.io.InputStream;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Optional;
 import java.util.UUID;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
@@ -35,7 +38,7 @@ import org.springframework.web.bind.annotation.RestController;
  * external Iceberg engines: they read every byte from here, never from the lake.
  *
  * <p>Tenancy: the path names a product id, but authority comes from the caller — the product must
- * be one of the <em>caller's tenant's</em> servable tables and the path's snapshot must be its
+ * be a servable table of a <em>project the caller can read</em> and the path's snapshot must be its
  * <em>current</em> snapshot, or the answer is 404. A refresh therefore invalidates old locations
  * at the moment it lands, and a stale client re-loads the table through the catalog.
  *
@@ -49,10 +52,14 @@ import org.springframework.web.bind.annotation.RestController;
  * both: a metadata.json is protocol traffic a client must fetch before it can decide to read
  * nothing, the same call the JDBC surface leaves unmetered for its catalog.
  */
+@Tag(name = "Iceberg catalog")
 @RestController
 @RequestMapping("/api/iceberg/files")
 @NullMarked
 public class IcebergFileController {
+
+    private static final String STALE = "No such file for a current snapshot of a product you can"
+            + " read. Load the table again through the catalog.";
 
     private static final MediaType AVRO = MediaType.parseMediaType("application/avro");
     private static final MediaType PARQUET =
@@ -74,28 +81,28 @@ public class IcebergFileController {
         this.usage = usage;
     }
 
+    @Operation(operationId = "getIcebergMetadataFile")
     @GetMapping("/{productId}/{snapshotId}/metadata/{file:.+}")
     public ResponseEntity<byte[]> metadataFile(@PathVariable UUID productId,
                                                @PathVariable String snapshotId,
                                                @PathVariable String file,
                                                HttpServletRequest request) {
         AuthenticatedUser caller = currentUser.require();
-        Optional<ProductTable> table = currentTable(caller, productId, snapshotId);
-        if (table.isEmpty()) {
-            return ResponseEntity.notFound().build();
-        }
+        ProductTable table = currentTable(caller, productId, snapshotId);
         IcebergProductTable.Artifacts artifacts =
-                service.artifactsFor(caller, table.get(), filesBaseUrl.forRequest(request));
+                service.artifactsFor(caller, table, filesBaseUrl.forRequest(request));
         byte[] bytes = artifacts.files().get("metadata/" + file);
         if (bytes == null) {
             // A manifest name from a metadata.json generated before an artifact-cache eviction;
             // the regenerated set has fresh names. 404 sends the client back through loadTable.
-            return ResponseEntity.notFound().build();
+            throw new ResourceNotFoundException(STALE);
         }
         MediaType type = file.endsWith(".json") ? MediaType.APPLICATION_JSON : AVRO;
         return ResponseEntity.ok().contentType(type).body(bytes);
     }
 
+    @Operation(operationId = "getIcebergDataFile")
+    @ApiResponse(responseCode = "402", description = "The organization has used its monthly egress allowance.")
     @GetMapping("/{productId}/{snapshotId}/data/" + IcebergProductTable.DATA_FILE)
     public ResponseEntity<Resource> dataFile(@PathVariable UUID productId,
                                              @PathVariable String snapshotId) {
@@ -105,27 +112,28 @@ public class IcebergFileController {
         // Before staging: refusing after a lake download has already run spends exactly the
         // bytes the ceiling exists to bound.
         licenses.requireWithinEgressLimit(caller);
-        if (currentTable(caller, productId, snapshotId).isEmpty()) {
-            return ResponseEntity.notFound().build();
-        }
+        currentTable(caller, productId, snapshotId);
         Path staged = service.stagedDataFile(caller, snapshotId);
         try {
             return ResponseEntity.ok()
                     .contentType(PARQUET)
                     .contentLength(Files.size(staged))
-                    .body(new MeteredResource(staged, caller));
+                    .body(new MeteredResource(staged, caller, productId));
         } catch (IOException e) {
             throw new IllegalStateException("staged parquet unreadable: " + e.getMessage(), e);
         }
     }
 
-    /** The caller's servable table with this product id whose CURRENT snapshot is the path's. */
-    private Optional<ProductTable> currentTable(AuthenticatedUser caller, UUID productId,
-                                                String snapshotId) {
-        return service.icebergTables(caller).stream()
-                .filter(t -> t.product().id().equals(productId))
+    /**
+     * The caller's servable table with this product id whose CURRENT snapshot is the path's. A
+     * thrown refusal rather than an empty 404, so the client reads the Iceberg error body and
+     * its sentence.
+     */
+    private ProductTable currentTable(AuthenticatedUser caller, UUID productId,
+                                      String snapshotId) {
+        return service.servableTable(caller, productId)
                 .filter(t -> snapshotId.equals(t.product().snapshotId()))
-                .findFirst();
+                .orElseThrow(() -> new ResourceNotFoundException(STALE));
     }
 
     /**
@@ -153,9 +161,12 @@ public class IcebergFileController {
 
         private final FileSystemResource delegate;
         private final AuthenticatedUser caller;
+        /** The product the file belongs to, so its page counts this read (V49, UI Tier C1). */
+        private final UUID productId;
         private final long started = System.currentTimeMillis();
 
-        MeteredResource(Path file, AuthenticatedUser caller) {
+        MeteredResource(Path file, AuthenticatedUser caller, UUID productId) {
+            this.productId = productId;
             this.delegate = new FileSystemResource(file);
             this.caller = caller;
         }
@@ -190,7 +201,7 @@ public class IcebergFileController {
                         // (a probe, an aborted client) is not egress worth a row.
                         if (!recorded && served > 0) {
                             recorded = true;
-                            usage.record(caller, UsageKind.ICEBERG,
+                            usage.recordForProduct(caller, UsageKind.ICEBERG, productId,
                                     System.currentTimeMillis() - started, null, served);
                         }
                     }

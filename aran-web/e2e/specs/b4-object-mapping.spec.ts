@@ -91,12 +91,13 @@ test('object properties from two nested JSON sources align', async ({
   });
 
   await test.step('Match up the paper properties that mean the same thing', async () => {
-    // `dblp` renders TWO nodes labelled `title` — the top-level one and
-    // `conference.title` (F18). `clickGraphNode` resolves the ambiguity by IRI
-    // length and the nested one is always longer (it carries an extra `.conference`
-    // path segment), so this reliably picks the top-level property. That is also
-    // why the nested venue label is NOT aligned below: the page object cannot
-    // address the longer of two same-labelled nodes, and B4 does not need it.
+    // `dblp` holds TWO elements labelled `title` — the top-level one and
+    // `conference.title` (F18). `AlignmentsPage.pickElement` picks in the schema's
+    // list twin, choosing the shallowest `data-iri` among same-labelled options;
+    // the nested one is always longer (it carries an extra `.conference` path
+    // segment), so this reliably picks the top-level property. That is also why
+    // the nested venue label is NOT aligned below: the page object cannot address
+    // the longer of two same-labelled elements, and B4 does not need it.
     await alignments.addAlignment({
       leftProp: 'name', rightProp: 'title', label: 'title', kind: 'datatype',
     });

@@ -1,14 +1,14 @@
 package edu.upc.dtak.aran.app.web;
 
-import edu.upc.dtak.aran.app.identity.CurrentUserResolver;
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.tags.Tag;
 import edu.upc.dtak.aran.app.web.dto.CubeDtos.CreateCubeRequest;
 import edu.upc.dtak.aran.app.web.dto.CubeDtos.CubeDefinitionDto;
 import edu.upc.dtak.aran.app.web.dto.CubeDtos.CubeDto;
 import edu.upc.dtak.aran.core.domain.cube.CubeEvidence;
 import edu.upc.dtak.aran.core.identity.AuthenticatedUser;
-import edu.upc.dtak.aran.core.identity.ProjectAccess;
 import edu.upc.dtak.aran.core.service.CubeService;
-import edu.upc.dtak.aran.core.tenant.TenantContext;
+import jakarta.validation.Valid;
 import java.net.URI;
 import java.util.List;
 import java.util.UUID;
@@ -49,27 +49,25 @@ import org.springframework.web.bind.annotation.RestController;
  * feature does not exist for that deployment, and a 403 would both assert that it does and invite
  * a retry with different credentials.
  */
+@Tag(name = "Cubes")
 @RestController
 @ConditionalOnProperty(name = "aran.cubes.enabled", havingValue = "true")
 @RequestMapping("/api/projects/{projectId}/cubes")
 public class CubeController {
 
     private final CubeService cubeService;
-    private final CurrentUserResolver currentUser;
-    private final ProjectAccess projectAccess;
+    private final ProjectCaller projectCaller;
 
-    public CubeController(CubeService cubeService, CurrentUserResolver currentUser,
-                          ProjectAccess projectAccess) {
+    public CubeController(CubeService cubeService, ProjectCaller projectCaller) {
         this.cubeService = cubeService;
-        this.currentUser = currentUser;
-        this.projectAccess = projectAccess;
+        this.projectCaller = projectCaller;
     }
 
+    @Operation(operationId = "listCubes")
     @GetMapping
     public List<CubeDto> list(@PathVariable UUID projectId) {
-        AuthenticatedUser caller = currentUser.require();
-        projectAccess.getVisibleProject(caller, projectId);
-        return cubeService.list(tenant(caller), projectId).stream().map(CubeDto::from).toList();
+        AuthenticatedUser caller = projectCaller.requireRead(projectId);
+        return cubeService.list(caller.tenant(), projectId).stream().map(CubeDto::from).toList();
     }
 
     /**
@@ -86,18 +84,18 @@ public class CubeController {
      * <p>Mapped ahead of {@code /{cubeId}} by Spring's literal-over-template precedence; the
      * declaration order here is not what decides it.
      */
+    @Operation(operationId = "getCubeEvidence")
     @GetMapping("/evidence")
     public CubeEvidence evidence(@PathVariable UUID projectId) {
-        AuthenticatedUser caller = currentUser.require();
-        projectAccess.getVisibleProject(caller, projectId);
-        return cubeService.evidence(tenant(caller));
+        AuthenticatedUser caller = projectCaller.requireRead(projectId);
+        return cubeService.evidence(caller.tenant(), projectId);
     }
 
+    @Operation(operationId = "createCube")
     @PostMapping
     public ResponseEntity<CubeDto> create(@PathVariable UUID projectId,
-                                          @RequestBody CreateCubeRequest body) {
-        AuthenticatedUser caller = currentUser.require();
-        projectAccess.getVisibleProject(caller, projectId);
+                                          @Valid @RequestBody CreateCubeRequest body) {
+        AuthenticatedUser caller = projectCaller.requireWrite(projectId);
         // Missing pieces of the body must be a legible 400, not an NPE's 500 (V48).
         if (body.name() == null || body.name().isBlank()) {
             throw new IllegalArgumentException("name is required");
@@ -107,7 +105,7 @@ public class CubeController {
         }
         CubeDefinitionDto definition = body.definition();
         CubeService.CubeCreation created = cubeService.create(
-                tenant(caller), projectId, body.name(), body.description(),
+                caller.tenant(), projectId, body.name(), body.description(),
                 definition.factClassIri(), definition.toMeasures(), definition.toDimensions(),
                 definition.toCalendar(), caller.userId());
         CubeDto dto = CubeDto.from(created.cube(), created.jobIds());
@@ -116,34 +114,30 @@ public class CubeController {
                 .body(dto);
     }
 
+    @Operation(operationId = "getCube")
     @GetMapping("/{cubeId}")
     public CubeDto get(@PathVariable UUID projectId, @PathVariable UUID cubeId) {
-        AuthenticatedUser caller = currentUser.require();
-        projectAccess.getVisibleProject(caller, projectId);
-        return CubeDto.from(cubeService.get(tenant(caller), projectId, cubeId));
+        AuthenticatedUser caller = projectCaller.requireRead(projectId);
+        return CubeDto.from(cubeService.get(caller.tenant(), projectId, cubeId));
     }
 
     /** The cube as {@code cube.yaml} — the payload <em>is</em> the text, so it is not wrapped. */
+    @Operation(operationId = "getCubeYaml")
     @GetMapping("/{cubeId}/yaml")
     public ResponseEntity<String> yaml(@PathVariable UUID projectId, @PathVariable UUID cubeId) {
-        AuthenticatedUser caller = currentUser.require();
-        projectAccess.getVisibleProject(caller, projectId);
-        cubeService.get(tenant(caller), projectId, cubeId);
+        AuthenticatedUser caller = projectCaller.requireRead(projectId);
+        cubeService.get(caller.tenant(), projectId, cubeId);
         return ResponseEntity.ok()
                 .contentType(MediaType.TEXT_PLAIN)
-                .body(cubeService.getYaml(tenant(caller), cubeId));
+                .body(cubeService.getYaml(caller.tenant(), cubeId));
     }
 
+    @Operation(operationId = "deleteCube")
     @DeleteMapping("/{cubeId}")
     public ResponseEntity<Void> delete(@PathVariable UUID projectId, @PathVariable UUID cubeId) {
-        AuthenticatedUser caller = currentUser.require();
-        projectAccess.getVisibleProject(caller, projectId);
-        cubeService.get(tenant(caller), projectId, cubeId);
-        cubeService.delete(tenant(caller), cubeId);
+        AuthenticatedUser caller = projectCaller.requireWrite(projectId);
+        cubeService.get(caller.tenant(), projectId, cubeId);
+        cubeService.delete(caller.tenant(), cubeId);
         return ResponseEntity.noContent().build();
-    }
-
-    private static TenantContext tenant(AuthenticatedUser caller) {
-        return new TenantContext(caller.tenantId().toString());
     }
 }

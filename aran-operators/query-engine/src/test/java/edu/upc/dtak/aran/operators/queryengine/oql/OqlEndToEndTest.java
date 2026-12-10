@@ -1,14 +1,11 @@
 package edu.upc.dtak.aran.operators.queryengine.oql;
 
-import edu.upc.dtak.aran.operators.queryengine.MappingCatalog;
 import edu.upc.dtak.aran.operators.queryengine.plan.OqlPlanner;
 import edu.upc.dtak.aran.operators.queryengine.plan.PlanExecutor;
 import org.apache.calcite.rel.RelNode;
 import org.junit.jupiter.api.Test;
 
-import java.util.List;
-import java.util.Map;
-
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.catalog;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -16,30 +13,6 @@ import static org.assertj.core.api.Assertions.assertThat;
  * via OqlParser → OqlPlanner → PlanExecutor.
  */
 class OqlEndToEndTest {
-
-    private static final String NS  = "http://www.essi.upc.edu/DTIM/NextiaDI/";
-    private static final String SRC = NS + "source/";
-
-    private static final String ARTWORKS  = NS + "integration/Artworks";
-    private static final String IARTIST   = NS + "integration/IArtist";
-    private static final String P_TITLE   = NS + "integration/title";
-    private static final String P_NAME    = NS + "integration/name";
-    private static final String P_AID     = SRC + "ds1/CMOA/artist_id";
-    private static final String P_ID      = SRC + "ds2/Artist/id";
-    private static final String HAS_ARTIST = NS + "integration/hasArtist";
-
-    private MappingCatalog catalog() {
-        var artworks = new MappingCatalog.IntegratedClass(ARTWORKS, List.of(
-                new MappingCatalog.SourceView("ds1", "SELECT 1",
-                        Map.of(P_TITLE, "title", P_AID, "artist_id"))));
-        var iartist = new MappingCatalog.IntegratedClass(IARTIST, List.of(
-                new MappingCatalog.SourceView("ds2", "SELECT 1",
-                        Map.of(P_ID, "id", P_NAME, "name"))));
-        var join = new MappingCatalog.JoinProperty(HAS_ARTIST, ARTWORKS, IARTIST, P_AID, P_ID);
-        return new MappingCatalog(
-                Map.of(ARTWORKS, artworks, IARTIST, iartist),
-                List.of(join), List.of(), "v1");
-    }
 
     @Test
     void joinQueryProducesSelectWithJoin() {

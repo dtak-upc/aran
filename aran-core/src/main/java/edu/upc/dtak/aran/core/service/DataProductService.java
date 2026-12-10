@@ -1,5 +1,6 @@
 package edu.upc.dtak.aran.core.service;
 
+import edu.upc.dtak.aran.core.domain.BuildProvenance;
 import edu.upc.dtak.aran.core.domain.DataProduct;
 import edu.upc.dtak.aran.core.domain.DataProductRepository;
 import edu.upc.dtak.aran.core.domain.DataProductStatus;
@@ -7,8 +8,12 @@ import edu.upc.dtak.aran.core.domain.GraphStore;
 import edu.upc.dtak.aran.core.domain.GraphVersion;
 import edu.upc.dtak.aran.core.domain.LakeClient;
 import edu.upc.dtak.aran.core.domain.ProductAccessMode;
+import edu.upc.dtak.aran.core.domain.ProductCatalog;
+import edu.upc.dtak.aran.core.domain.ProductColumn;
 import edu.upc.dtak.aran.core.domain.UsageKind;
 import edu.upc.dtak.aran.core.domain.cube.CubeRepository;
+import edu.upc.dtak.aran.core.domain.worksheet.Worksheet;
+import edu.upc.dtak.aran.core.domain.worksheet.WorksheetRepository;
 import edu.upc.dtak.aran.core.licensing.LicenseService;
 import edu.upc.dtak.aran.core.operator.OperatorOrchestrator;
 import edu.upc.dtak.aran.core.operator.OperatorRequest;
@@ -52,8 +57,12 @@ public class DataProductService {
 
     private static final Logger log = LoggerFactory.getLogger(DataProductService.class);
 
-    /** Same content type the lake's materialize handler registers for parquet snapshots. */
-    static final String PARQUET_CONTENT_TYPE = "application/vnd.apache.parquet";
+    /**
+     * The {@code materialize-oql} parameter a product build sets. A build is a tracked background
+     * job, legitimately long-running, so the engine runs its {@code COPY} without the ceiling it
+     * puts on an export or a JDBC read; every other caller gets the ceiling by default.
+     */
+    public static final String PRODUCT_BUILD = "productBuild";
 
     private final DataProductRepository repository;
     private final GraphStore graphStore;
@@ -63,6 +72,7 @@ public class DataProductService {
     private final UsageService usage;
     private final LicenseService licenses;
     private final CubeRepository cubes;
+    private final WorksheetRepository worksheets;
 
     public DataProductService(DataProductRepository repository,
                               GraphStore graphStore,
@@ -71,7 +81,8 @@ public class DataProductService {
                               LakeClient lake,
                               UsageService usage,
                               LicenseService licenses,
-                              CubeRepository cubes) {
+                              CubeRepository cubes,
+                              WorksheetRepository worksheets) {
         this.repository = repository;
         this.graphStore = graphStore;
         this.orchestrator = orchestrator;
@@ -80,6 +91,7 @@ public class DataProductService {
         this.usage = usage;
         this.licenses = licenses;
         this.cubes = cubes;
+        this.worksheets = worksheets;
     }
 
     /** A project's products, newest first. */
@@ -88,14 +100,22 @@ public class DataProductService {
     }
 
     /**
-     * The tenant's products across every project, oldest first.
-     *
-     * <p>The JDBC {@code products} schema is the caller: a JDBC connection is authenticated as a
-     * tenant and has no project in its tree, so the schema it browses is the tenant's whole
-     * registry. {@link ProductCatalog} turns this list into table names.
+     * The tenant's products across every project — for a listing that filters by the caller's
+     * readable projects itself.
      */
     public List<DataProduct> listAll(TenantContext tenant) {
         return repository.findAll(tenant);
+    }
+
+    /**
+     * A project's products as they are served, named over that project's registry — the one
+     * derivation the query engine, the JDBC tree, the Iceberg catalog, the product pages and cube
+     * naming share, so a name one of them shows is the name the others serve. Per project because
+     * the engine serves one project's products per statement: a collision suffix forced by another
+     * project's product would name a table nothing serves.
+     */
+    public ProductCatalog catalog(TenantContext tenant, UUID projectId) {
+        return ProductCatalog.of(list(tenant, projectId));
     }
 
     /** @throws ResourceNotFoundException when the product does not exist (or is not visible) */
@@ -156,6 +176,28 @@ public class DataProductService {
     public DataProduct create(TenantContext tenant, UUID projectId, String name,
                               @Nullable String description, String oql, @Nullable UUID actor,
                               ProductAccessMode accessMode) {
+        return create(tenant, projectId, name, description, oql, actor, accessMode, null, null);
+    }
+
+    /**
+     * As above, recording where the query came from (W-B10): the saved worksheet and its tab. The
+     * origin is written here, at creation, and never again — there is no update path (D12).
+     *
+     * <p>It is checked, not trusted, because the products screen links to it: the worksheet must
+     * exist in this tenant and belong to the product's own project (a product's readers must not
+     * be shown a worksheet of a project they may not see), and a tab, when named, must be in the
+     * worksheet as last saved — no foreign key can reach inside its tabs document.
+     *
+     * @throws ProductOriginException   when the origin is not one of this project's saved
+     *                                  worksheets and tabs (a 400 carrying {@code ORIGIN_NOT_SAVED},
+     *                                  so a client can create the product without it)
+     * @throws IllegalArgumentException when a tab is named without a worksheet
+     */
+    public DataProduct create(TenantContext tenant, UUID projectId, String name,
+                              @Nullable String description, String oql, @Nullable UUID actor,
+                              ProductAccessMode accessMode, @Nullable UUID originWorksheetId,
+                              @Nullable String originTabId) {
+        requireOrigin(tenant, projectId, originWorksheetId, originTabId);
         // Before planning, which is the slow part: a create retried after the browser gave up
         // waiting finds its own first attempt here and says so as a 409 (J6-F6), instead of
         // re-planning and then failing V18's unique key as a generic 500. The key stays the
@@ -171,14 +213,14 @@ public class DataProductService {
         }
 
         OperatorRequest validate = new OperatorRequest(
-                tenant.value(), actor, "rewrite-oql", Map.of("oql", oql));
+                tenant.value(), actor, "rewrite-oql", Map.of("oql", oql, "projectId", projectId.toString()));
         OperatorResult result = orchestrator.execute("query-engine", validate);
         if (!result.success()) {
             throw new IllegalArgumentException("Invalid OQL: "
-                    + (result.errorMessage() != null ? result.errorMessage() : result.errorCode()));
+                    + result.errorMessageOr(result.errorCode()));
         }
 
-        GraphVersion current = graphStore.currentVersion(tenant);
+        GraphVersion current = graphStore.currentVersion(tenant, projectId);
         if (current == null) {
             throw new IllegalArgumentException(
                     "No schema version to pin — promote an integrated schema first.");
@@ -190,12 +232,36 @@ public class DataProductService {
         }
 
         DataProduct product = DataProduct.draft(
-                UUID.randomUUID(), UUID.fromString(tenant.value()), projectId,
+                UUID.randomUUID(), tenant.uuid(), projectId,
                 name.trim(), description, oql, current.id(), actor, Instant.now(), accessMode);
+        if (originWorksheetId != null) {
+            product = product.withOrigin(originWorksheetId, originTabId);
+        }
         if (accessMode == ProductAccessMode.VIRTUAL) {
             product = product.virtualReady(result.data().get("columns"));
         }
         return repository.save(tenant, product);
+    }
+
+    private void requireOrigin(TenantContext tenant, UUID projectId, @Nullable UUID worksheetId,
+                               @Nullable String tabId) {
+        if (worksheetId == null) {
+            if (tabId != null) {
+                throw new IllegalArgumentException(
+                        "A product records a tab only beside the saved worksheet it belongs to.");
+            }
+            return;
+        }
+        Worksheet origin = worksheets.findById(tenant, worksheetId)
+                .filter(w -> w.projectId().equals(projectId))
+                .orElseThrow(() -> new ProductOriginException(
+                        "The worksheet named as this product's origin is not a saved worksheet of this "
+                                + "project. Save the worksheet to this project first, or create the "
+                                + "product without its origin."));
+        if (tabId != null && !origin.hasTab(tabId)) {
+            throw new ProductOriginException("The tab named as this product's origin is not in '"
+                    + origin.title() + "' as last saved. Save the worksheet first, then create the product.");
+        }
     }
 
     /**
@@ -228,11 +294,31 @@ public class DataProductService {
         // Checked here rather than inside the job, so an over-quota tenant is told at the click
         // instead of watching a job start and fail. The size is unknown until the query runs, so
         // this asks only whether the tenant is already over.
-        licenses.requireWithinStorageLimit(UUID.fromString(tenant.value()), 0);
+        licenses.requireWithinStorageLimit(tenant.uuid(), 0);
         return jobService.submit(
                 tenant, product.projectId(), "product:materialize",
                 Map.of("productId", productId.toString()), actor,
-                progress -> runMaterialization(tenant, productId, actor, progress)).id();
+                progress -> runMaterialization(tenant, productId, actor, progress),
+                // A build stuck past the deadline never reaches its own catch below, and its
+                // product would read MATERIALIZING until a restart.
+                () -> failBuildIfStillMaterializing(tenant, productId)).id();
+    }
+
+    /**
+     * The deadline's cleanup: only a product still MATERIALIZING is failed. A build that saved
+     * its product READY just before the sweep's write won the job row has published fresh rows,
+     * and a Failed label over them would send the person to rebuild for nothing.
+     */
+    private void failBuildIfStillMaterializing(TenantContext tenant, UUID productId) {
+        repository.findById(tenant, productId)
+                .filter(p -> p.status() == DataProductStatus.MATERIALIZING)
+                .ifPresent(p -> repository.save(tenant, p.failed(
+                        "The build ran past the job time limit and was stopped. Refresh to run it again.")));
+    }
+
+    /** What a failed build does to its product: FAILED with the reason, its last snapshot kept. */
+    private void failBuild(TenantContext tenant, UUID productId, String reason) {
+        repository.save(tenant, get(tenant, productId).failed(reason));
     }
 
     private Map<String, String> runMaterialization(TenantContext tenant, UUID productId,
@@ -245,12 +331,14 @@ public class DataProductService {
         try {
             progress.stage("executing query");
             OperatorRequest request = new OperatorRequest(
-                    tenant.value(), actor, "materialize-oql", Map.of("oql", product.oql()));
+                    tenant.value(), actor, "materialize-oql",
+                    Map.of("oql", product.oql(), PRODUCT_BUILD, "true",
+                            "projectId", product.projectId().toString()));
             OperatorResult result = orchestrator.execute("query-engine", request);
             if (!result.success()) {
                 throw new JobFailureException(
-                        result.errorCode() != null ? result.errorCode() : "MATERIALIZE_FAILED",
-                        result.errorMessage() != null ? result.errorMessage() : "materialization failed");
+                        result.errorCodeOr("MATERIALIZE_FAILED"),
+                        result.errorMessageOr("materialization failed"));
             }
             Path parquet = Path.of(result.data().get("parquetPath"));
             long rowCount = Long.parseLong(result.data().get("rowCount"));
@@ -263,19 +351,29 @@ public class DataProductService {
             // pin — is what the rows mean. Read off the engine's own catalog, not re-read here,
             // so a promote landing mid-build cannot make the record disagree with the rows.
             UUID builtAgainst = parseUuidOrNull(result.data().get("schemaVersionId"));
+            // What this build read — live or which lake copy, and whether the planner ran out of
+            // budget (UI Tier D6, J6-F16). Recorded now because placement is decided per query and
+            // the copies move on: it cannot be reconstructed from a later read. An engine that
+            // reports none (its own lookup is fail-open) gets an explicit "unavailable" marker, never
+            // null: a null would leave the PREVIOUS build's account in place over rows it did not
+            // read, and a page would word it as "built before builds recorded this" (UD2.B2).
+            String provenance = blankToNull(result.data().get("buildProvenance"));
+            if (provenance == null) {
+                provenance = BuildProvenance.unavailableDocument(
+                        "the query engine reported no account of what this build read");
+            }
 
             String snapshotId;
             long byteCount;
             try {
+                // A build that comes back after its job was ended must not publish a snapshot.
+                progress.requireLive();
                 progress.stage("uploading snapshot");
-                byte[] bytes = Files.readAllBytes(parquet);
-                byteCount = bytes.length;
-                UUID tenantUuid = UUID.fromString(tenant.value());
-                LakeClient.InitUploadResponse init =
-                        lake.initUpload(tenantUuid, productId, bytes.length, PARQUET_CONTENT_TYPE);
-                lake.uploadToS3(init.uploadUrl(), bytes, PARQUET_CONTENT_TYPE);
-                snapshotId = lake.completeUpload(
-                        tenantUuid, init.uploadId(), lake.computeSha256(bytes), bytes.length);
+                // Streamed from disk: a product larger than the free heap, or than the 2 GiB a
+                // byte array can hold, failed here when the file was read into memory first.
+                byteCount = Files.size(parquet);
+                snapshotId = LakeUploads.upload(lake, tenant.uuid(), productId, parquet,
+                        LakeUploads.PARQUET_CONTENT_TYPE);
             } finally {
                 try { Files.deleteIfExists(parquet); } catch (Exception ignore) { /* best effort */ }
             }
@@ -283,17 +381,25 @@ public class DataProductService {
             // Recorded on success only, and after the upload, so `bytes` is the size actually
             // moved into the lake rather than the size we hoped to write. `actor` is null for a
             // scheduled refresh — that is the unattributed row on the admin screen, not a gap.
-            usage.record(UUID.fromString(tenant.value()), actor, UsageKind.MATERIALIZE,
+            // On the product's own row too (V49), so its page lists its builds beside its reads.
+            usage.recordForProduct(tenant.uuid(), actor, UsageKind.MATERIALIZE, productId,
                     System.currentTimeMillis() - started, rowCount, byteCount);
 
+            progress.requireLive();
             DataProduct ready = get(tenant, productId)
-                    .materialized(snapshotId, rowCount, outputSchema, Instant.now(), builtAgainst);
+                    .materialized(snapshotId, rowCount, outputSchema, Instant.now(), builtAgainst, provenance);
             repository.save(tenant, ready);
             progress.stage("done");
-            return Map.of("snapshotId", snapshotId, "rowCount", Long.toString(rowCount));
+            // The build's account is in the job's own result too, so whoever watches the job (and
+            // the jobs list) sees what it read without opening the product.
+            Map<String, String> done = new java.util.LinkedHashMap<>();
+            done.put("snapshotId", snapshotId);
+            done.put("rowCount", Long.toString(rowCount));
+            done.put("buildProvenance", provenance);
+            return done;
         } catch (Exception e) {
             String error = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
-            repository.save(tenant, get(tenant, productId).failed(error));
+            failBuild(tenant, productId, error);
             throw e;
         }
     }
@@ -309,21 +415,227 @@ public class DataProductService {
      * to go stale against — it reads whatever schema is ACTIVE at each read, so a version change
      * is exactly the freshness a virtual product promises, not a staleness event.
      */
-    public void markStaleForVersionChange(TenantContext tenant) {
-        GraphVersion current = graphStore.currentVersion(tenant);
+    public void markStaleForVersionChange(TenantContext tenant, UUID projectId) {
+        GraphVersion current = graphStore.currentVersion(tenant, projectId);
         if (current == null) {
             return;
         }
-        for (DataProduct product : repository.findByStatus(tenant, DataProductStatus.READY)) {
-            if (product.accessMode() == ProductAccessMode.VIRTUAL) {
-                continue;
-            }
-            if (!product.schemaVersionId().equals(current.id())) {
+        // The project's products only: another project's products read another live schema,
+        // which this promote did not move.
+        for (DataProduct product : repository.findByProject(tenant, projectId)) {
+            if (turnsStaleWhenActive(product, current.id())) {
                 repository.save(tenant, product.withStatus(DataProductStatus.STALE));
                 log.info("Data product {} marked STALE (pinned {}, active now {})",
                         product.id(), product.schemaVersionId(), current.id());
             }
         }
+        recheckVirtualProducts(tenant, projectId, current);
+    }
+
+    /**
+     * Whether {@link #markStaleForVersionChange} turns this product STALE once {@code versionId} is
+     * ACTIVE; the promote impact reads the same rule, so the dialog's count is what the promote does.
+     */
+    static boolean turnsStaleWhenActive(DataProduct product, UUID versionId) {
+        return product.status() == DataProductStatus.READY
+                && product.accessMode() != ProductAccessMode.VIRTUAL
+                && !product.schemaVersionId().equals(versionId);
+    }
+
+    /** What a VIRTUAL product that no longer resolves carries as its error (J6-F12). */
+    static final String NO_LONGER_PLANS = "Its query no longer resolves against the active schema v";
+
+    /**
+     * Re-check every VIRTUAL product against the version just promoted (UI Tier C1, audit J6-F12):
+     * a virtual product re-plans at every read, so one whose OQL names a class or property the new
+     * version dropped fails every read from now on — and used to keep saying READY. Each one whose
+     * query no longer resolves turns FAILED with the engine's own reason; one this check failed
+     * before and that resolves again returns to READY.
+     *
+     * <p>One {@code oql-references} call for all of them: lowering against the new catalog, never
+     * Volcano and never DuckDB (P1), so a promote with many products does not pay a plan each. It
+     * checks names and shape — what changes when a schema does — not that a read will run (a source
+     * can be offline); a failure to ask is logged and never fails the promote that triggered it.
+     *
+     * <p>A product that resolves also takes the row shape it resolves to as its {@code
+     * output_schema} when that differs from the recorded one (D8): a read runs against the ACTIVE
+     * version, so the columns the JDBC {@code products} tree lists — recorded once, at definition —
+     * would otherwise go on naming what a read no longer returns (a renamed star column, a widened
+     * type, a property the version added under {@code Class.*}). An answer without a row shape
+     * leaves the recorded one alone.
+     */
+    private void recheckVirtualProducts(TenantContext tenant, UUID projectId, GraphVersion current) {
+        List<DataProduct> virtual = new java.util.ArrayList<>(repository.findByStatus(tenant, DataProductStatus.READY));
+        virtual.addAll(repository.findByStatus(tenant, DataProductStatus.FAILED));
+        virtual.removeIf(p -> p.accessMode() != ProductAccessMode.VIRTUAL || !p.projectId().equals(projectId));
+        if (virtual.isEmpty()) {
+            return;
+        }
+        try {
+            String oqls = new com.fasterxml.jackson.databind.ObjectMapper()
+                    .writeValueAsString(virtual.stream().map(DataProduct::oql).toList());
+            OperatorResult result = orchestrator.execute("query-engine", new OperatorRequest(
+                    tenant.value(), null, "oql-references",
+                    Map.of("oqls", oqls, "projectId", projectId.toString())));
+            if (!result.success()) {
+                log.warn("VIRTUAL products not re-checked after promote of v{}: {}", current.versionNumber(),
+                        result.errorMessage());
+                return;
+            }
+            com.fasterxml.jackson.databind.JsonNode refs = new com.fasterxml.jackson.databind.ObjectMapper()
+                    .readTree(result.data().getOrDefault("references", "[]"));
+            for (int i = 0; i < virtual.size(); i++) {
+                DataProduct product = virtual.get(i);
+                com.fasterxml.jackson.databind.JsonNode ref = refs.path(i);
+                boolean resolves = "ok".equals(ref.path("status").asText());
+                if (!resolves && product.status() == DataProductStatus.READY) {
+                    repository.save(tenant, product.failed(NO_LONGER_PLANS + current.versionNumber() + ": "
+                            + ref.path("message").asText("the query does not resolve")));
+                    log.info("VIRTUAL data product {} no longer resolves against v{}", product.id(),
+                            current.versionNumber());
+                } else if (resolves && product.status() == DataProductStatus.FAILED
+                        && product.lastError() != null && product.lastError().startsWith(NO_LONGER_PLANS)) {
+                    repository.save(tenant, product.virtualReady(columnsNow(product, ref)));
+                } else if (resolves && product.status() == DataProductStatus.READY) {
+                    String now = columnsNow(product, ref);
+                    if (!java.util.Objects.equals(now, product.outputSchema())) {
+                        repository.save(tenant, product.virtualReady(now));
+                        log.info("VIRTUAL data product {} re-records its columns under v{}", product.id(),
+                                current.versionNumber());
+                    }
+                }
+            }
+        } catch (Exception e) {
+            log.warn("VIRTUAL products not re-checked after promote of v{}", current.versionNumber(), e);
+        }
+    }
+
+    /**
+     * The {@code output_schema} a resolving VIRTUAL product should carry after a re-check: the row
+     * shape {@code oql-references} reported for it, or the recorded one when the answer has none
+     * or names the same columns (compared as columns, so key order in the JSON is not a change).
+     */
+    private static @Nullable String columnsNow(DataProduct product, com.fasterxml.jackson.databind.JsonNode ref) {
+        com.fasterxml.jackson.databind.JsonNode columns = ref.path("columns");
+        if (!columns.isArray() || columns.isEmpty()) {
+            return product.outputSchema();
+        }
+        List<ProductColumn> now = ProductColumn.fromJson(columns.toString());
+        if (now.isEmpty() || now.equals(ProductColumn.fromJson(product.outputSchema()))) {
+            return product.outputSchema();
+        }
+        return ProductColumn.toJson(now);
+    }
+
+    /**
+     * A column the lowering named after its FROM-path alias: {@code t0_title}, {@code t1_full_name}.
+     * What a star across a join was called before D8 (audit J5-F10); never again, since a star's
+     * columns are class-qualified.
+     */
+    private static final java.util.regex.Pattern LOWERING_ALIAS_COLUMN = java.util.regex.Pattern.compile("^t\\d+_.+");
+
+    /**
+     * A grouped query. Its result once ignored its SELECT list — the group keys first, each under
+     * its full property IRI — and now follows it, so a product recorded then names columns its
+     * reads no longer return. Only a prefilter for {@link #recordedBeforeARename}: a false match
+     * costs one lowering.
+     */
+    private static final java.util.regex.Pattern GROUPED_QUERY =
+            java.util.regex.Pattern.compile("\\bgroup\\s+by\\b", java.util.regex.Pattern.CASE_INSENSITIVE);
+
+    /**
+     * Whether {@code product}'s recorded columns may predate a change to how the engine names a
+     * row: a star across a join once named by FROM-path alias (D8), or a grouped query whose keys
+     * were recorded under IRIs. Both conditions stop holding once the columns are re-recorded, so
+     * a later start asks the engine nothing for this product. A star over one class, which once
+     * answered under IRIs and now under local names, is not matched: installations start fresh at
+     * the release that renamed it, and the promote's re-check re-records such a product anyway.
+     */
+    private static boolean recordedBeforeARename(DataProduct product) {
+        List<ProductColumn> columns = ProductColumn.fromJson(product.outputSchema());
+        return columns.stream().anyMatch(c -> LOWERING_ALIAS_COLUMN.matcher(c.name()).matches())
+                || (GROUPED_QUERY.matcher(product.oql()).find()
+                        && columns.stream().anyMatch(c -> c.name().contains("://")));
+    }
+
+    /**
+     * Startup half of D8 for VIRTUAL products (UD3.B3): re-record, for every tenant, the columns of
+     * a READY VIRTUAL product that were recorded before the engine changed how it names a row —
+     * the old lowering-alias names ({@code t0_title}), or a grouped query's keys under IRIs
+     * ({@link #recordedBeforeARename}).
+     *
+     * <p>A virtual product re-plans at every read, so the upgrade changes what its reads return the
+     * moment it starts — they come back {@code Paper_title} — while the columns the JDBC
+     * {@code products} tree lists were recorded once, at definition, and are only re-derived at the
+     * next promote ({@link #markStaleForVersionChange}). Until then {@code getColumns} would name
+     * columns the product no longer returns. This closes that window at the first start after the
+     * upgrade.
+     *
+     * <p>It asks the engine for the row shape by lowering only ({@code oql-references}: no Volcano,
+     * no DuckDB — P1 holds, and a start does not pay a plan per product) and nothing else changes:
+     * a product whose query no longer resolves is left alone for the promote's re-check to fail, and
+     * an engine that cannot answer (the graph store is not up yet) leaves everything as it was, to
+     * be tried again at the next start. Never throws: a start must not fail over metadata.
+     *
+     * @return how many products had their columns re-recorded
+     */
+    public int reRecordLegacyVirtualColumns() {
+        int recorded = 0;
+        for (UUID tenantId : repository.tenantsWithVirtualProducts()) {
+            try {
+                recorded += reRecordLegacyVirtualColumns(TenantContext.of(tenantId));
+            } catch (Exception e) {
+                log.warn("VIRTUAL product columns of tenant {} not re-recorded at startup", tenantId, e);
+            }
+        }
+        return recorded;
+    }
+
+    /**
+     * {@link #reRecordLegacyVirtualColumns()} for one tenant: one engine call per project, each
+     * against that project's own live schema, which is the one its products read.
+     */
+    private int reRecordLegacyVirtualColumns(TenantContext tenant) throws Exception {
+        Map<UUID, List<DataProduct>> byProject = repository.findByStatus(tenant, DataProductStatus.READY).stream()
+                .filter(p -> p.accessMode() == ProductAccessMode.VIRTUAL)
+                .filter(DataProductService::recordedBeforeARename)
+                .collect(java.util.stream.Collectors.groupingBy(DataProduct::projectId,
+                        java.util.LinkedHashMap::new, java.util.stream.Collectors.toList()));
+        int recorded = 0;
+        for (Map.Entry<UUID, List<DataProduct>> project : byProject.entrySet()) {
+            recorded += reRecordLegacyVirtualColumns(tenant, project.getKey(), project.getValue());
+        }
+        return recorded;
+    }
+
+    private int reRecordLegacyVirtualColumns(TenantContext tenant, UUID projectId, List<DataProduct> legacy)
+            throws Exception {
+        OperatorResult result = orchestrator.execute("query-engine", new OperatorRequest(
+                tenant.value(), null, "oql-references", Map.of("oqls", new com.fasterxml.jackson.databind.ObjectMapper()
+                        .writeValueAsString(legacy.stream().map(DataProduct::oql).toList()),
+                        "projectId", projectId.toString())));
+        if (!result.success()) {
+            log.warn("VIRTUAL product columns of tenant {} not re-recorded at startup: {}", tenant.value(),
+                    result.errorMessage());
+            return 0;
+        }
+        com.fasterxml.jackson.databind.JsonNode refs = new com.fasterxml.jackson.databind.ObjectMapper()
+                .readTree(result.data().getOrDefault("references", "[]"));
+        int recorded = 0;
+        for (int i = 0; i < legacy.size(); i++) {
+            DataProduct product = legacy.get(i);
+            com.fasterxml.jackson.databind.JsonNode ref = refs.path(i);
+            if (!"ok".equals(ref.path("status").asText())) {
+                continue; // no longer resolves: the promote's re-check owns failing it
+            }
+            String now = columnsNow(product, ref);
+            if (!java.util.Objects.equals(now, product.outputSchema())) {
+                repository.save(tenant, product.virtualReady(now));
+                recorded++;
+                log.info("VIRTUAL data product {} re-records its columns at startup", product.id());
+            }
+        }
+        return recorded;
     }
 
     /**
@@ -341,15 +653,45 @@ public class DataProductService {
      * @throws IllegalArgumentException when a MATERIALIZED product has never been materialized
      */
     public String preview(TenantContext tenant, UUID productId, int limit) {
+        return preview(tenant, productId, limit, null);
+    }
+
+    /**
+     * {@link #preview}, metered as a {@link UsageKind#PREVIEW} of this product for {@code reader}
+     * (V49, UI Tier C1): the products page and an agent's {@code read_product} both come through
+     * here, and the product's page counts them among its readers (J6-F9). A failed preview is not
+     * metered — nothing was read. {@code reader} null meters nothing (a caller with no person).
+     */
+    public String preview(TenantContext tenant, UUID productId, int limit, @Nullable UUID reader) {
+        long started = System.currentTimeMillis();
+        String payload = previewPayload(tenant, productId, limit);
+        if (reader != null) {
+            usage.recordForProduct(tenant.uuid(), reader, UsageKind.PREVIEW, productId,
+                    System.currentTimeMillis() - started, rowCountOf(payload), null);
+        }
+        return payload;
+    }
+
+    private static @Nullable Long rowCountOf(String payload) {
+        try {
+            com.fasterxml.jackson.databind.JsonNode count =
+                    new com.fasterxml.jackson.databind.ObjectMapper().readTree(payload).path("rowCount");
+            return count.isNumber() ? count.asLong() : null;
+        } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+            return null;
+        }
+    }
+
+    private String previewPayload(TenantContext tenant, UUID productId, int limit) {
         DataProduct product = get(tenant, productId);
         if (product.accessMode() == ProductAccessMode.VIRTUAL) {
             OperatorRequest request = new OperatorRequest(
                     tenant.value(), null, "run-oql",
-                    Map.of("oql", product.oql(), "limit", Integer.toString(limit)));
+                    Map.of("oql", product.oql(), "limit", Integer.toString(limit),
+                            "projectId", product.projectId().toString()));
             OperatorResult result = orchestrator.execute("query-engine", request);
             if (!result.success()) {
-                throw new IllegalStateException("Preview failed: "
-                        + (result.errorMessage() != null ? result.errorMessage() : result.errorCode()));
+                throw previewFailure(result);
             }
             return result.data().get("result");
         }
@@ -359,13 +701,41 @@ public class DataProductService {
         }
         OperatorRequest request = new OperatorRequest(
                 tenant.value(), null, "preview-parquet",
-                Map.of("snapshotId", product.snapshotId(), "limit", Integer.toString(limit)));
+                Map.of("snapshotId", product.snapshotId(), "limit", Integer.toString(limit),
+                        "projectId", product.projectId().toString()));
         OperatorResult result = orchestrator.execute("query-engine", request);
         if (!result.success()) {
-            throw new IllegalStateException("Preview failed: "
-                    + (result.errorMessage() != null ? result.errorMessage() : result.errorCode()));
+            throw previewFailure(result);
         }
         return result.data().get("result");
+    }
+
+    /**
+     * Why a preview failed, in the terms the caller can act on. A refusal the engine names (an
+     * unknown class, no active schema) is the engine's own code and sentence, as the query routes
+     * answer them, so the product page and an agent's {@code read_product} say why. An outage is
+     * the 503 naming the component. The engine's catch-alls are neither: their text is a raw
+     * exception message, which can carry a neighbour's address, and a 422 would tell the caller
+     * the query is wrong; they stay the generic server error.
+     */
+    private static RuntimeException previewFailure(OperatorResult result) {
+        DependencyUnavailableException outage = DependencyUnavailableException.fromFailure(result);
+        if (outage != null) {
+            return outage;
+        }
+        String code = result.errorCodeOr("QUERY_ENGINE_ERROR");
+        if (ENGINE_CATCH_ALL_CODES.contains(code)) {
+            return new IllegalStateException("Preview failed (" + code + "): " + result.errorMessage());
+        }
+        return new QueryFailedException(code, result.errorMessageOr("The preview failed (" + code + ")."));
+    }
+
+    /** The codes the engine and the orchestrator give an exception they did not anticipate. */
+    private static final java.util.Set<String> ENGINE_CATCH_ALL_CODES =
+            java.util.Set.of("QUERY_ENGINE_ERROR", "OPERATOR_EXECUTION_FAILURE");
+
+    private static @Nullable String blankToNull(@Nullable String raw) {
+        return raw == null || raw.isBlank() ? null : raw;
     }
 
     private static @Nullable UUID parseUuidOrNull(@Nullable String raw) {

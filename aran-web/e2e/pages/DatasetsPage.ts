@@ -24,24 +24,25 @@ export class DatasetsPage {
     await expect(this.page.getByTestId('datasets-register-button')).toBeVisible();
   }
 
-  private async openWizard(projectName: string, repoName: string): Promise<void> {
-    // No retries. This used to reload and re-click (the Register button was live before the
-    // project list loaded) and then re-click "next step" (the repositories arrived in a second
-    // fetch, and confirming before it found none and no-opped with a toast) — F9. Since UI
-    // audit J1-F16 / J2-F31 the button is disabled until projects AND repositories have
-    // loaded, and Playwright's click waits for it to be enabled, so both races are gone by
-    // construction. A load that fails keeps the button disabled beside `datasets-load-error`;
-    // this then times out on a visible failure instead of retrying past it, and a project with
-    // no repository says so in the dialog (`datasets-no-repository`) instead of no-opping.
+  /**
+   * Open "Add datasets" (UI Tier C3) on a project and repository. The sheet replaced the two-step
+   * project → repository chooser: both are selects in the sheet itself, preset from the working
+   * project, so this picks them explicitly — by the repository's NAME (`data-name` on its option),
+   * never by position. No retries: Register is disabled until projects and repositories have
+   * loaded (F9, J1-F16, J2-F31), and Playwright's click waits for it to be enabled; a load that
+   * fails keeps it disabled beside `datasets-load-error` and this times out on a visible failure.
+   */
+  private async openWizard(projectName: string, repoName: string): Promise<Locator> {
     await this.page.goto('/datasets');
     await this.page.getByTestId('datasets-register-button').click();
-    await expect(this.page.getByTestId(`datasets-project-${projectName}`)).toBeVisible();
-    await this.page.getByTestId(`datasets-project-${projectName}`).click();
-    await this.page.getByTestId('datasets-project-confirm').click();
-    await expect(this.page.getByTestId(`datasets-repo-${repoName}`)).toBeVisible();
-    await this.page.getByTestId(`datasets-repo-${repoName}`).click();
-    await this.page.getByTestId('datasets-repo-confirm').click();
-    await expect(this.page.getByTestId('dataset-name-input')).toBeVisible();
+    const sheet = this.page.getByTestId('dataset-add-dialog');
+    await expect(sheet).toBeVisible();
+    await sheet.getByTestId('datasets-add-project').selectOption({ label: projectName });
+    const repository = sheet.getByTestId('datasets-add-repository');
+    const value = await repository.locator(`option[data-name="${repoName}"]`).getAttribute('value');
+    expect(value, `no repository named ${repoName} in ${projectName}`).toBeTruthy();
+    await repository.selectOption(value!);
+    return sheet;
   }
 
   /**
@@ -54,23 +55,69 @@ export class DatasetsPage {
     datasetName: string,
     fixtureFile: string,
   ): Promise<void> {
-    await this.openWizard(projectName, repoName);
-    await this.page.getByTestId('dataset-name-input').fill(datasetName);
-    await this.page.getByTestId('dataset-description-input').fill(`e2e ${path.basename(fixtureFile)}`);
-    await this.page
+    const sheet = await this.openWizard(projectName, repoName);
+    // Upload is the only way a file-system repository takes data, and the last a database offers.
+    await sheet.getByTestId('dataset-mode-upload').click();
+    await sheet.getByTestId('dataset-name-input').fill(datasetName);
+    await sheet.getByTestId('dataset-description-input').fill(`e2e ${path.basename(fixtureFile)}`);
+    await sheet
       .getByTestId('dataset-file-input')
       .setInputFiles(path.isAbsolute(fixtureFile) ? fixtureFile : fixturePath(fixtureFile));
-    await this.page.getByTestId('dataset-submit').click();
-    await expect(this.page.getByTestId(`datasets-row-${datasetName}`)).toBeVisible();
+    // The file must not have replaced the identifier typed first (it only fills an empty one).
+    await expect(sheet.getByTestId('dataset-name-input')).toHaveValue(datasetName);
+    await sheet.getByTestId('dataset-submit').click();
+    await expect(this.row(datasetName, projectName)).toBeVisible();
   }
 
-  /** M9: snapshot a Postgres table into the lake as parquet, then bootstrap it. */
+  /**
+   * A dataset's row in the list, which shows every project the person reads. Two projects may
+   * each hold a dataset of one name, so a row is told apart by its project cell when one is given.
+   */
+  row(datasetName: string, projectName?: string): Locator {
+    const rows = this.page.getByTestId(`datasets-row-${datasetName}`);
+    return projectName ? rows.filter({ hasText: projectName }) : rows;
+  }
+
+  /** The id of the dataset whose page is open, read off its address (`/datasets/<id>`). */
+  openedId(): string {
+    const id = /\/datasets\/([^/?#]+)/.exec(new URL(this.page.url()).pathname)?.[1];
+    if (!id) throw new Error(`no dataset page is open: ${this.page.url()}`);
+    return id;
+  }
+
+  /** What a dataset's address shows when the person may not read it, or it does not exist. */
+  notFound(): Locator {
+    return this.page.getByText('Dataset not found');
+  }
+
+  /**
+   * M9: snapshot a Postgres table into the lake as parquet, then bootstrap it — ticked in the
+   * sheet's schema browser (C3, J2-F9), which lists the repository's tables once.
+   */
   async importTable(projectName: string, repoName: string, tableName: string): Promise<void> {
-    await this.openWizard(projectName, repoName);
-    await this.page.getByTestId('dataset-mode-import').click();
-    await this.page.getByTestId('dataset-table-select').selectOption(tableName);
-    await this.page.getByTestId('dataset-submit').click();
+    const sheet = await this.openWizard(projectName, repoName);
+    await sheet.getByTestId('dataset-mode-import').click();
+    await sheet.getByTestId(`dataset-table-${tableName}`).check();
+    await sheet.getByTestId('dataset-submit').click();
     await expect(this.page.getByTestId(`datasets-row-${tableName}`)).toBeVisible();
+  }
+
+  /**
+   * Register tables a federated repository reads live, several at once (C3, J2-F8): no copy is
+   * made, and the sheet states that cost before the mode is chosen. No spec calls it yet: it is
+   * kept for the live check of that batch over a Postgres and an Iceberg table (V91).
+   */
+  async readTablesLive(projectName: string, repoName: string, tableNames: string[]): Promise<void> {
+    const sheet = await this.openWizard(projectName, repoName);
+    await sheet.getByTestId('dataset-mode-live').click();
+    await expect(sheet.getByTestId('dataset-live-cost')).toBeVisible();
+    for (const table of tableNames) {
+      await sheet.getByTestId(`dataset-table-${table}`).check();
+    }
+    await sheet.getByTestId('dataset-submit').click();
+    for (const table of tableNames) {
+      await expect(this.page.getByTestId(`datasets-row-${table}`)).toBeVisible();
+    }
   }
 
   /**
@@ -78,8 +125,9 @@ export class DatasetsPage {
    * job event stream, so the badge leaving its PENDING text is the honest
    * completion signal — UI-observable, no polling or sleeping from the test.
    *
-   * DatasetsListView renders one of three mutually exclusive badges sharing
-   * this testid, with distinct literal text: "Bootstrapping…", "Failed",
+   * The datasets list's name cell (components/datasets/DatasetNameCell.tsx)
+   * renders one of three mutually exclusive badges sharing this testid, with
+   * distinct literal text: "Bootstrapping…", "Failed",
    * "Ready" (DatasetStatus is PENDING/READY/FAILED for this
    * flow — see DatasetService.runBootstrapPipeline). A naive "not PENDING"
    * check would also pass on FAILED, which is exactly the outcome this must
@@ -239,7 +287,10 @@ export class DatasetsPage {
     const table = this.page.getByTestId(testId);
     await expect(table).toBeVisible();
 
-    const headers = (await table.locator('thead th').allTextContents()).map((h) => h.trim());
+    // The wrapper preview heads a column aliased to a property IRI by its name and keeps the
+    // column's own name in `data-column`; the specs compare the column, so that is what is read.
+    const headers = (await table.locator('thead th').evaluateAll((ths) =>
+      ths.map((th) => (th as HTMLElement).dataset.column ?? th.textContent ?? ''))).map((h) => h.trim());
 
     const rowLocators = table.locator('tbody tr');
     const rowCount = await rowLocators.count();
@@ -336,12 +387,13 @@ export class DatasetsPage {
    *    instantly by the FIRST save's toast and this returns before the second PUT has been sent.
    *    Waiting for the toast to be GONE first is what makes the wait a statement about THIS save
    *    — the same trap `AlignmentsPage.promote` documents for a second promotion's ACTIVE badge.
-   * 2. **`handleSaveWrapper` shows the toast before awaiting its model reload**, so the badge and
-   *    the editor can still be rendering the PREVIOUS model when this returns. Closing and
-   *    reopening the panel forces a fresh `loadModelForDataset`, so everything a caller reads
-   *    afterwards comes from the server rather than from pre-save state. The saved value itself
-   *    is deliberately NOT asserted here: proving the save round-tripped is the caller's claim,
-   *    and asserting it here would make the caller's own assertion vacuous.
+   * 2. **`handleSaveWrapper` (the model session's `saveWrapper`) shows the toast before awaiting
+   *    its model reload**, so the badge and the editor can still be rendering the PREVIOUS model
+   *    when this returns. Closing and reopening the panel forces a fresh read (the session's
+   *    `load`), so everything a caller reads afterwards comes from the server rather than from
+   *    pre-save state. The saved value itself is deliberately NOT asserted here: proving the save
+   *    round-tripped is the caller's claim, and asserting it here would make the caller's own
+   *    assertion vacuous.
    */
   async saveWrapper(datasetName: string, sql: string): Promise<void> {
     await this.enrolInModel(datasetName);
@@ -360,7 +412,7 @@ export class DatasetsPage {
     }
     await expect(toast).toBeHidden({ timeout: 15_000 });
     await this.page.getByTestId('dataset-wrapper-save').click();
-    await expect(toast).toContainText('Wrapper SQL saved to the integration model.', {
+    await expect(toast).toContainText('Wrapper saved. Queries use it after the next rebuild and promote.', {
       timeout: 60_000,
     });
 
@@ -458,22 +510,21 @@ export class DatasetsPage {
    * Run LIMA discovery for the selected class and wait for the job to finish.
    *
    * The honest completion signal is the button's own disabled → enabled transition:
-   * `handleDiscoverConstraints` disables it synchronously on click and
-   * `handleDiscoverJobDone` — the JobCard's terminal-state callback — is the only thing that
-   * clears it. Waiting only for "enabled" is true the instant before React re-renders, so the
-   * disabled edge is waited for first (the same trap `DriftPage.reBootstrapExpectingApply`
-   * documents). The toast is then asserted by the caller when it wants the SUCCEEDED/FAILED
-   * distinction, since the button re-enables under both.
+   * `handleDiscoverConstraints` (components/datasets/useDatasetConstraints.tsx) disables it
+   * synchronously on click and `handleDiscoverJobDone` — the JobCard's terminal-state callback, in
+   * the same hook — is the only thing that clears it. Waiting only for "enabled" is true the
+   * instant before React re-renders, so the disabled edge is waited for first (the same trap
+   * `DriftPage.reBootstrapExpectingApply` documents). The toast is then asserted by the caller when
+   * it wants the SUCCEEDED/FAILED distinction, since the button re-enables under both.
    *
    * **The enabled edge is not enough to read the results.** `handleDiscoverJobDone` clears the
-   * disabled flag and only THEN fires `void loadModelForDataset(…)` — un-awaited. React batches
-   * both into one commit today, so the tab briefly renders its "Loading integration model…"
-   * branch (the button and the class picker both leave the DOM), which means the enabled edge
-   * does imply the reload STARTED — but nothing about it having finished, and
+   * disabled flag and only THEN fires `void session.getState().reload()` — un-awaited — so the
+   * enabled edge implies at most that the reload STARTED, nothing about it having finished, and
    * `constraints()` has no retry of its own: a slow reload hands the caller `[]` and the
-   * headline assertion flakes red. So this waits for the tab body to be back, and — when the
-   * caller says candidates are expected — for at least one row to have rendered, which turns a
-   * genuinely empty discovery into a named failure rather than an opaque timeout.
+   * headline assertion flakes red. So this waits for the tab body (the class select) to be
+   * visible, and — when the caller says candidates are expected — for at least one row to have
+   * rendered, which turns a genuinely empty discovery into a named failure rather than an opaque
+   * timeout.
    *
    * @param opts.expectCandidates the caller asserts discovery will persist at least one row
    */
@@ -527,6 +578,10 @@ export class DatasetsPage {
    * the server refuses its PATCH (V43), so this helper would hang on such a row rather
    * than fail usefully — assert `constraintRow(expr).locator('input[type=checkbox]')` is
    * disabled instead.
+   *
+   * Enforcing asks first (UI Tier C2, audit J4-F4): the click opens a confirmation that counts the
+   * rows the rule would set aside, and this helper accepts it once the count has answered (its
+   * confirm button waits for the check). Disabling is not asked about.
    */
   async setConstraintEnforced(expression: string, enforced: boolean): Promise<void> {
     const row = this.constraintRow(expression);
@@ -542,9 +597,12 @@ export class DatasetsPage {
     // `data-enforced` attribute waits for the server to have agreed, which is the honest
     // signal anyway. The outer retry re-reads the attribute FIRST, so a click that did land
     // while the list was re-rendering is never sent twice (which would toggle it back).
+    const confirmEnforce = this.page.getByTestId('constraint-enforce-confirm');
     await expect(async () => {
       if ((await row.getAttribute('data-enforced')) === String(enforced)) return;
-      await box.click({ timeout: 5_000 });
+      // A confirmation left open by an earlier attempt is answered, not clicked through.
+      if (!(await confirmEnforce.isVisible())) await box.click({ timeout: 5_000 });
+      if (enforced) await confirmEnforce.click({ timeout: 60_000 });
       await expect(row).toHaveAttribute('data-enforced', String(enforced), { timeout: 15_000 });
     }).toPass({ timeout: 90_000 });
   }

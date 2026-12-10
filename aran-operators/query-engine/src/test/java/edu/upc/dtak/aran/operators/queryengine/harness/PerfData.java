@@ -44,8 +44,8 @@ import java.util.stream.Collectors;
  *
  * <p>On its own {@code jdbc:duckdb:} connection, never through {@code DuckDbExecutor}: the
  * executor's {@code prepare()} would try to build catalog views it has no catalog for, and
- * {@code restrictFilesystemTo} would have to allow the write target. Same idiom as
- * {@code SnapshotCacheTest} and {@code QueryEngineOperatorBehaviourTest.writeParquet}.
+ * {@code restrictFilesystemTo} would have to allow the write target. Same idiom as aran-core's
+ * test-fixture {@code ParquetFiles}.
  */
 final class PerfData {
 

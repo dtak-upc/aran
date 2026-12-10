@@ -36,8 +36,54 @@ public class JpaUsageEventRepository implements UsageEventRepository {
     public UsageEvent save(UsageEvent event) {
         entityManager.persist(new UsageEventEntity(
                 event.id(), event.tenantId(), event.userId(), event.kind().name(),
-                event.occurredAt(), event.durationMs(), event.rowCount(), event.byteCount()));
+                event.occurredAt(), event.durationMs(), event.rowCount(), event.byteCount(),
+                event.productId()));
         return event;
+    }
+
+    /**
+     * One product's rows, by kind (builds included) and by reader (builds excluded) — two small
+     * aggregates over the partial index {@code idx_usage_event_product_time} (V49), never the
+     * events themselves.
+     */
+    @Override
+    @Transactional(readOnly = true)
+    @SuppressWarnings("unchecked")
+    public ProductUsage productUsage(UUID tenantId, UUID productId, Instant since) {
+        List<Object[]> kinds = entityManager.createNativeQuery("""
+                SELECT kind, COUNT(*), COALESCE(SUM(row_count), 0), COALESCE(SUM(byte_count), 0),
+                       MAX(occurred_at)
+                  FROM usage_event
+                 WHERE tenant_id = :tenantId AND product_id = :productId AND occurred_at >= :since
+                 GROUP BY kind
+                 ORDER BY COUNT(*) DESC, kind
+                """)
+                .setParameter("tenantId", tenantId)
+                .setParameter("productId", productId)
+                .setParameter("since", since)
+                .getResultList();
+        // Readers are people who READ it: a build (MATERIALIZE, the one STORED kind) is Aran
+        // writing the product, so the owner who refreshed it three times and nobody who read it
+        // is not "read 3 times" under the page's Reads (review of C1). The builds still count in
+        // the by-kind aggregate above, where they are labelled as builds.
+        List<Object[]> readers = entityManager.createNativeQuery("""
+                SELECT user_id, COUNT(*), MAX(occurred_at)
+                  FROM usage_event
+                 WHERE tenant_id = :tenantId AND product_id = :productId AND occurred_at >= :since
+                   AND kind NOT IN (:builds)
+                 GROUP BY user_id
+                 ORDER BY MAX(occurred_at) DESC
+                """)
+                .setParameter("tenantId", tenantId)
+                .setParameter("productId", productId)
+                .setParameter("since", since)
+                .setParameter("builds", UsageKind.namesWithDirection(UsageKind.Direction.STORED))
+                .getResultList();
+        return new ProductUsage(
+                kinds.stream().map(r -> new KindUsage((String) r[0], ((Number) r[1]).longValue(),
+                        ((Number) r[2]).longValue(), ((Number) r[3]).longValue(), toInstant(r[4]))).toList(),
+                readers.stream().map(r -> new ReaderUsage((UUID) r[0], ((Number) r[1]).longValue(),
+                        toInstant(r[2]))).toList());
     }
 
     @Override

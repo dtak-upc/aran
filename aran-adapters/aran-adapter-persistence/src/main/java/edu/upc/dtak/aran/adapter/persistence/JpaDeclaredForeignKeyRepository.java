@@ -15,8 +15,7 @@ import org.springframework.transaction.annotation.Transactional;
 /**
  * JPA-backed {@link DeclaredForeignKeyRepository} (V33, Phase 4B).
  *
- * <p>Tenant scoping is explicit in every query, like {@code JpaDatasetRefreshRepository} — no
- * {@code @Filter}/{@code TenantFilterAspect} registration needed for this entity.
+ * <p>Tenant scoping is explicit in every query, like {@code JpaDatasetRefreshRepository}.
  */
 @Component
 @NullMarked
@@ -30,7 +29,7 @@ class JpaDeclaredForeignKeyRepository implements DeclaredForeignKeyRepository {
 
     @Override
     public List<DeclaredForeignKey> findAllByTenant(TenantContext tenant) {
-        return jpa.findAllByTenantId(tenantId(tenant)).stream()
+        return jpa.findAllByTenantId(tenant.uuid()).stream()
                 .map(EntityMapper::toDomain)
                 .toList();
     }
@@ -45,7 +44,7 @@ class JpaDeclaredForeignKeyRepository implements DeclaredForeignKeyRepository {
     @Transactional
     public void replaceForRepository(TenantContext tenant, UUID repositoryId,
                                       List<DeclaredForeignKey> foreignKeys) {
-        UUID tenantId = tenantId(tenant);
+        UUID tenantId = tenant.uuid();
         List<DeclaredForeignKeyEntity> existing =
                 jpa.findAllByTenantIdAndRepositoryId(tenantId, repositoryId);
         if (!existing.isEmpty()) {
@@ -57,9 +56,5 @@ class JpaDeclaredForeignKeyRepository implements DeclaredForeignKeyRepository {
         if (!fresh.isEmpty()) {
             jpa.saveAll(fresh);
         }
-    }
-
-    private static UUID tenantId(TenantContext tenant) {
-        return UUID.fromString(tenant.value());
     }
 }

@@ -11,6 +11,7 @@ describe('describeWrapperSaveCheck', () => {
 
   it('a stored wrapper equal to the one submitted is a save that landed', () => {
     expect(describeWrapperSaveCheck(sql, sql)).toMatchObject({ kind: 'saved' })
+    expect(describeWrapperSaveCheck(sql, sql).message).toMatch(/Queries use it after the next rebuild and promote\.$/)
   })
 
   it('a different stored wrapper is not yet saved, and says not to save again', () => {

@@ -12,16 +12,16 @@ import org.jspecify.annotations.Nullable;
  *
  * <p>That is the load-bearing decision. A new engine implements the four required methods and
  * overrides only what it can genuinely do; anything left alone degrades to an honest "no" rather
- * than to a failure at query time. The arrangement this replaces failed the other way —
- * {@code JdbcConnector} declares a binding strategy nothing implements, and the user finds out
- * when a query says "No snapshot recorded for dataset".
+ * than to a failure at query time. The arrangement this replaced failed the other way: a connector
+ * declared a capability nothing implemented, and the user found out when a query said "No snapshot
+ * recorded for dataset".
  *
  * <h2>Adding an engine</h2>
  *
  * <ol>
  *   <li>Add its {@code DriverMetadata} to {@code JdbcDriverRegistry} — coordinates, driver class,
  *       URL template, and the SHA-256 of the JAR.</li>
- *   <li>Implement this interface as a {@code @Component}.</li>
+ *   <li>Implement this interface and add the instance to {@code RelationalEngines}' list.</li>
  * </ol>
  *
  * <p>There is no step 3. If a future engine needs one, this interface is missing a method — that
@@ -71,6 +71,15 @@ public interface RelationalEngine {
         return schema == null || schema.isBlank()
                 ? quoteIdentifier(table)
                 : quoteIdentifier(schema) + "." + quoteIdentifier(table);
+    }
+
+    /**
+     * Whether this release offers the engine: the published list omits an engine that is not
+     * offered and a repository naming it is refused. Offered by default; the engine's code stays
+     * either way, so turning one on is one override.
+     */
+    default boolean offered() {
+        return true;
     }
 
     // ---- capabilities: absent unless overridden ----
@@ -149,7 +158,7 @@ public interface RelationalEngine {
          * discovered was imaginary at query time. So this stays a separate question from
          * {@link RelationalEngine#bulkExtract()}, and a mechanism only answers yes here once a
          * caller actually invokes it: {@link #JDBC_GENERIC} flipped when
-         * {@code DatasetService.registerDatasetByJdbcExtract} started calling
+         * {@code DatasetService.materializeByJdbcExtract} started calling
          * {@code TableExtractor}.
          *
          * <p>{@link #NONE} is not "unimplemented" — it is an engine truthfully saying it has no

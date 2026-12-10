@@ -48,6 +48,8 @@ class JdbcBootstrapDriverPathTest {
 
     private Path database;
 
+    private Properties propertiesSeen;
+
     /**
      * Hands back a DuckDB-backed driver whatever engine it is asked for, and records the asking —
      * the same stand-in shape {@code JdbcTableExtractorSchemaTest} uses, for the same reason: the
@@ -62,15 +64,12 @@ class JdbcBootstrapDriverPathTest {
             enginesAsked.add(engine);
             return new DuckDbStandIn();
         }
-
-        @Override
-        public void unloadDriver(String engine) {
-        }
     }
 
     /** A {@link Driver} that ignores the MySQL URL and opens the test's DuckDB file. */
     private final class DuckDbStandIn implements Driver {
         @Override public Connection connect(String url, Properties info) throws SQLException {
+            propertiesSeen = info;
             return DriverManager.getConnection("jdbc:duckdb:" + database.toAbsolutePath());
         }
         @Override public boolean acceptsURL(String url) { return true; }
@@ -117,29 +116,20 @@ class JdbcBootstrapDriverPathTest {
     }
 
     @Test
-    @DisplayName("the connect step is bounded per connection, in each driver's own unit")
-    void connectTimeoutIsSetPerEngine() {
-        // Postgres reads connectTimeout in SECONDS; MySQL and MariaDB read the same property name
-        // in MILLISECONDS. One shared number would mean "10 milliseconds" on two of the three
-        // engines that can reach this class, and every connection would fail instantly.
-        assertThat(JdbcBootstrap.connectionProperties(connectionOn("POSTGRESQL")))
-                .containsEntry("connectTimeout", "10")
-                .containsEntry("user", "app")
-                .containsEntry("password", "secret");
-        assertThat(JdbcBootstrap.connectionProperties(connectionOn("MYSQL")))
-                .containsEntry("connectTimeout", "10000");
-        assertThat(JdbcBootstrap.connectionProperties(connectionOn("MARIADB")))
-                .containsEntry("connectTimeout", "10000");
-        assertThat(JdbcBootstrap.connectionProperties(connectionOn("ORACLE")))
-                .as("an engine whose property name and unit are not stated here gets no bound, "
-                        + "rather than a guess that could mean 10 milliseconds")
-                .doesNotContainKey("connectTimeout");
-        assertThat(JdbcBootstrap.connectionProperties(connectionOn(null)))
-                .doesNotContainKey("connectTimeout");
-    }
+    @DisplayName("the bootstrap connection carries the connect and socket bounds in the driver's own unit")
+    void connectionIsBoundedPerEngine() throws Exception {
+        // The per-engine names and units are JdbcDriverRegistryTest's; this pins that bootstrap
+        // takes them from there, with the probes' socket timeout.
+        new JdbcConnector(new RecordingDownloader()).introspect(
+                SourceDescriptor.ofJdbc("ds-mysql", "orders", null,
+                        new SourceDescriptor.Connection(MYSQL_URL, "app", "secret", null,
+                                "orders", "MYSQL")));
 
-    private static SourceDescriptor.Connection connectionOn(String engine) {
-        return new SourceDescriptor.Connection(MYSQL_URL, "app", "secret", null, "orders", engine);
+        assertThat(propertiesSeen)
+                .containsEntry("user", "app")
+                .containsEntry("password", "secret")
+                .containsEntry("connectTimeout", "10000")
+                .containsEntry("socketTimeout", "60000");
     }
 
     private static List<String> labels(Model model) {

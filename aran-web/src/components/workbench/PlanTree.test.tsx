@@ -1,14 +1,15 @@
 import { describe, it, expect } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { PlanTree } from './PlanTree'
+import type { PlanShapeNode } from '@/services/types'
 
 /**
  * The plan view used to regex-parse `optimizedPlan`/`logicalPlan` STRINGS into a tree —
  * a second, drift-prone description of the same plan the golden corpus already pins via
  * `PlanShape`. This suite pins the replacement: the optimized tree renders from the
  * structured `planShape` contract only, and a missing/garbled one degrades to text
- * rather than a guessed or crashing tree. No jsdom in this project; `renderToStaticMarkup`
- * is enough for output assertions.
+ * rather than a guessed or crashing tree. These are output assertions, so
+ * `renderToStaticMarkup` is enough.
  */
 
 // Mirrors PlanShapeTest.joinShape() (aran-operators/query-engine), byte-matched against the
@@ -109,6 +110,18 @@ describe('PlanTree — optimized view renders the structured planShape', () => {
     expect(() => render({ planShape: withNullInput, optimizedPlan: 'EnumerableProject(...)' }))
       .not.toThrow()
     const html = render({ planShape: withNullInput, optimizedPlan: 'EnumerableProject(...)' })
+
+    expect(html).toContain('unstructured')
+    expect(html).not.toContain('pn-root')
+  })
+
+  it('renders a run\'s planShape, which arrives as an object, exactly as the same shape encoded', () => {
+    expect(render({ planShape: JSON.parse(TWO_CLASS_JOIN_SHAPE) })).toBe(render({ planShape: TWO_CLASS_JOIN_SHAPE }))
+  })
+
+  it('checks an object planShape too: a misshapen one falls back to text', () => {
+    const misshapen = { kind: 'PROJECT', detail: 'title', inputs: [{ kind: 'SCAN' }] } as unknown as PlanShapeNode
+    const html = render({ planShape: misshapen, optimizedPlan: 'EnumerableProject(...)' })
 
     expect(html).toContain('unstructured')
     expect(html).not.toContain('pn-root')

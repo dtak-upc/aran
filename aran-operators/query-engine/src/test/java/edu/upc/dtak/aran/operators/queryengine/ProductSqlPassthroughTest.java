@@ -1,26 +1,20 @@
 package edu.upc.dtak.aran.operators.queryengine;
 
+import edu.upc.dtak.aran.core.testing.TestProjects;
+
 import edu.upc.dtak.aran.core.domain.DataProduct;
 import edu.upc.dtak.aran.core.domain.LakeClient;
 import edu.upc.dtak.aran.core.domain.ProductAccessMode;
 import edu.upc.dtak.aran.core.domain.ProductColumn;
 import edu.upc.dtak.aran.core.operator.OperatorRequest;
 import edu.upc.dtak.aran.core.operator.OperatorResult;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import edu.upc.dtak.aran.core.domain.DataRepositoryRepository;
-import edu.upc.dtak.aran.core.domain.DatasetRepository;
-import edu.upc.dtak.aran.core.domain.GraphStore;
-import edu.upc.dtak.aran.core.domain.IntegrationModelRepository;
+import edu.upc.dtak.aran.core.testing.ParquetFiles;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.sql.Connection;
-import java.sql.DriverManager;
-import java.sql.ResultSet;
-import java.sql.Statement;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -28,6 +22,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
+import static edu.upc.dtak.aran.core.testing.ParquetFiles.rowsWithoutNulls;
+import static edu.upc.dtak.aran.operators.queryengine.QueryEngineFixtures.TENANT;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -45,7 +41,6 @@ import static org.mockito.Mockito.when;
  */
 class ProductSqlPassthroughTest {
 
-    private static final String TENANT = "11111111-1111-1111-1111-111111111111";
     private static final String OTHER_TENANT = "22222222-2222-2222-2222-222222222222";
     private static final Instant T0 = Instant.parse("2026-01-01T10:00:00Z");
 
@@ -56,14 +51,9 @@ class ProductSqlPassthroughTest {
     private final Map<String, Path> snapshots = new HashMap<>();
 
     private QueryEngineOperator operator() {
-        return new QueryEngineOperator(
-                mock(GraphStore.class), mock(MappingCatalogOperator.class), lake, new ObjectMapper(),
-                mock(IntegrationModelRepository.class), mock(DatasetRepository.class),
-                mock(DataRepositoryRepository.class),
-                // Caching disabled: this is about execution, and a cache would make "was the
-                // snapshot fetched?" depend on test order.
-                new SnapshotCache(lake, "", 0L),
-                registry);
+        // The builder's snapshot cache is disabled: this is about execution, and a cache would make
+        // "was the snapshot fetched?" depend on test order.
+        return QueryEngineFixtures.operator().lake(lake).products(registry).build();
     }
 
     @AfterEach
@@ -81,9 +71,9 @@ class ProductSqlPassthroughTest {
     /** Register a materialized product of {@code tenant} whose snapshot is {@code query}'s result. */
     private DataProduct materializedProduct(String tenant, String name, String query) throws Exception {
         String snapshotId = "snap-" + name;
-        snapshots.put(snapshotId, writeParquet(query));
+        snapshots.put(snapshotId, ParquetFiles.write("aran-product-fixture-", query));
         DataProduct product = DataProduct.draft(UUID.randomUUID(), UUID.fromString(tenant),
-                        UUID.randomUUID(), name, null, "SELECT Paper.title FROM Paper",
+                        TestProjects.DEFAULT, name, null, "SELECT Paper.title FROM Paper",
                         UUID.randomUUID(), null, T0)
                 .materialized(snapshotId, 2L,
                         ProductColumn.toJson(List.of(
@@ -101,7 +91,7 @@ class ProductSqlPassthroughTest {
      */
     private DataProduct virtualProduct(String tenant, String name, String oql) {
         DataProduct product = DataProduct.draft(UUID.randomUUID(), UUID.fromString(tenant),
-                        UUID.randomUUID(), name, null, oql, UUID.randomUUID(), null, T0,
+                        TestProjects.DEFAULT, name, null, oql, UUID.randomUUID(), null, T0,
                         ProductAccessMode.VIRTUAL)
                 .virtualReady(null);
         registry.add(product);
@@ -119,12 +109,38 @@ class ProductSqlPassthroughTest {
                 });
     }
 
+    @Test
+    @DisplayName("a runaway statement over the products is stopped at the export ceiling")
+    void runawayStatementIsStopped() {
+        QueryEngineOperator operator = operator();
+        operator.setExportTimeout(java.time.Duration.ofSeconds(1));
+
+        long started = System.currentTimeMillis();
+        OperatorResult result = operator.execute(TestProjects.request(TENANT, null,
+                "materialize-product-sql", Map.of("sql", "SELECT count(*) AS n FROM generate_series(1, 2000000000) a, generate_series(1, 2000000000) b")));
+
+        assertThat(System.currentTimeMillis() - started).isLessThan(30_000L);
+        assertThat(result.success()).isFalse();
+        assertThat(result.errorCode()).isEqualTo("QUERY_ENGINE_ERROR");
+        assertThat(result.errorMessage()).contains("took longer than 1 second");
+    }
+
+    @Test
+    @DisplayName("an error that spells 'interrupt' keeps its own message: only the ceiling makes a timeout")
+    void anErrorNamingInterruptIsNotATimeout() {
+        OperatorResult result = run("SELECT CAST('interrupted' AS INTEGER) AS n");
+
+        assertThat(result.success()).isFalse();
+        assertThat(result.errorMessage()).doesNotContain("took longer than")
+                .contains("interrupted");
+    }
+
     private OperatorResult run(String sql) {
         return run(TENANT, sql);
     }
 
     private OperatorResult run(String tenant, String sql) {
-        OperatorResult result = operator().execute(new OperatorRequest(
+        OperatorResult result = operator().execute(TestProjects.request(
                 tenant, null, "materialize-product-sql", Map.of("sql", sql)));
         String path = result.success() ? result.data().get("path") : null;
         if (path != null) {
@@ -151,7 +167,20 @@ class ProductSqlPassthroughTest {
                 .isEqualTo(sql);
         assertThat(result.data().get("products")).isEqualTo("Sales_report");
         assertThat(result.data().get("rowCount")).isEqualTo("1");
-        assertThat(rowsOf(Path.of(result.data().get("path")))).containsExactly(List.of("EU"));
+        assertThat(rowsWithoutNulls(Path.of(result.data().get("path")))).containsExactly(List.of("EU"));
+    }
+
+    @Test
+    @DisplayName("a statement ending in a line comment runs: the comment cannot reach the server's COPY target")
+    void trailingLineCommentRuns() throws Exception {
+        materializedProduct(TENANT, "Sales report",
+                "SELECT * FROM (VALUES ('EU', 10), ('US', 4)) AS t(region, total)");
+        lakeServesSnapshots();
+
+        OperatorResult result = run("SELECT region FROM Sales_report WHERE total > 5 -- note");
+
+        assertThat(result.success()).as("%s", result.errorMessage()).isTrue();
+        assertThat(rowsWithoutNulls(Path.of(result.data().get("path")))).containsExactly(List.of("EU"));
     }
 
     @Test
@@ -181,7 +210,7 @@ class ProductSqlPassthroughTest {
             OperatorResult result = run("SELECT region FROM " + from);
 
             assertThat(result.success()).as("FROM %s: %s", from, result.errorMessage()).isTrue();
-            assertThat(rowsOf(Path.of(result.data().get("path")))).containsExactly(List.of("EU"));
+            assertThat(rowsWithoutNulls(Path.of(result.data().get("path")))).containsExactly(List.of("EU"));
         }
     }
 
@@ -200,7 +229,7 @@ class ProductSqlPassthroughTest {
 
         assertThat(result.success()).as("%s", result.errorMessage()).isTrue();
         assertThat(result.data().get("products").split(",")).containsExactlyInAnyOrder("sales", "regions");
-        assertThat(rowsOf(Path.of(result.data().get("path"))))
+        assertThat(rowsWithoutNulls(Path.of(result.data().get("path"))))
                 .containsExactly(List.of("Europe", 10), List.of("America", 4));
     }
 
@@ -224,15 +253,15 @@ class ProductSqlPassthroughTest {
     void registryTableIsQueryable() throws Exception {
         materializedProduct(TENANT, "sales", "SELECT 1 AS n");
         registry.add(DataProduct.draft(UUID.randomUUID(), UUID.fromString(TENANT),
-                UUID.randomUUID(), "never run", null, "SELECT Paper.title FROM Paper",
+                TestProjects.DEFAULT, "never run", null, "SELECT Paper.title FROM Paper",
                 UUID.randomUUID(), null, T0.plusSeconds(1)));
 
         OperatorResult result = run(
                 "SELECT product, status, last_refreshed, row_count FROM _products ORDER BY product");
 
         assertThat(result.success()).as("%s", result.errorMessage()).isTrue();
-        assertThat(rowsOf(Path.of(result.data().get("path")))).containsExactly(
-                List.of("never_run", "DRAFT"),          // nulls are dropped by rowsOf
+        assertThat(rowsWithoutNulls(Path.of(result.data().get("path")))).containsExactly(
+                List.of("never_run", "DRAFT"),          // nulls are dropped by rowsWithoutNulls
                 List.of("sales", "READY",
                         java.sql.Timestamp.valueOf("2026-01-01 10:00:00"), 2L));
     }
@@ -249,9 +278,9 @@ class ProductSqlPassthroughTest {
                         + " ORDER BY product");
 
         assertThat(result.success()).as("%s", result.errorMessage()).isTrue();
-        assertThat(rowsOf(Path.of(result.data().get("path")))).containsExactly(
+        assertThat(rowsWithoutNulls(Path.of(result.data().get("path")))).containsExactly(
                 // A virtual product never materializes: last_refreshed/row_count stay NULL
-                // (dropped by rowsOf), never a stale or fabricated value.
+                // (dropped by rowsWithoutNulls), never a stale or fabricated value.
                 List.of("papers", "READY", "VIRTUAL"),
                 List.of("sales", "READY", "MATERIALIZED",
                         java.sql.Timestamp.valueOf("2026-01-01 10:00:00"), 2L));
@@ -278,6 +307,21 @@ class ProductSqlPassthroughTest {
 
         assertThat(result.success()).isFalse();
         assertThat(result.errorCode()).isEqualTo("INVALID_SQL");
+    }
+
+    @Test
+    @DisplayName("another project's product is not a table here, though the tenant is the same")
+    void productsAreProjectScoped() throws Exception {
+        materializedProduct(TENANT, "ours", "SELECT 1 AS n");
+        lakeServesSnapshots();
+        UUID otherProject = UUID.randomUUID();
+
+        OperatorResult result = operator().execute(TestProjects.request(TENANT, null,
+                "materialize-product-sql", Map.of("sql", "SELECT n FROM ours", "projectId", otherProject.toString())));
+
+        assertThat(result.success()).isFalse();
+        assertThat(result.errorCode()).isEqualTo("INVALID_SQL");
+        assertThat(run("SELECT n FROM ours").success()).as("its own project reads it").isTrue();
     }
 
     @Test
@@ -317,40 +361,5 @@ class ProductSqlPassthroughTest {
 
         assertThat(result.success()).isFalse();
         assertThat(result.errorMessage()).contains("has been materialized yet");
-    }
-
-    // ── helpers ──────────────────────────────────────────────────────────────
-
-    private static Path writeParquet(String query) throws Exception {
-        Path target = Files.createTempFile("aran-product-fixture-", ".parquet");
-        Files.deleteIfExists(target);
-        Class.forName("org.duckdb.DuckDBDriver");
-        try (Connection c = DriverManager.getConnection("jdbc:duckdb:");
-             Statement s = c.createStatement()) {
-            s.execute("COPY (" + query + ") TO '" + target.toAbsolutePath() + "' (FORMAT PARQUET)");
-        }
-        return target;
-    }
-
-    /** The rows of a parquet file, nulls dropped, so a row reads as what it actually carries. */
-    private static List<List<Object>> rowsOf(Path parquet) throws Exception {
-        Class.forName("org.duckdb.DuckDBDriver");
-        List<List<Object>> rows = new ArrayList<>();
-        try (Connection c = DriverManager.getConnection("jdbc:duckdb:");
-             Statement s = c.createStatement();
-             ResultSet rs = s.executeQuery(
-                     "SELECT * FROM read_parquet('" + parquet.toAbsolutePath() + "')")) {
-            while (rs.next()) {
-                List<Object> row = new ArrayList<>();
-                for (int i = 1; i <= rs.getMetaData().getColumnCount(); i++) {
-                    Object value = rs.getObject(i);
-                    if (value != null) {
-                        row.add(value);
-                    }
-                }
-                rows.add(row);
-            }
-        }
-        return rows;
     }
 }

@@ -1,6 +1,7 @@
 package edu.upc.dtak.aran.operators.queryengine;
 
 import org.jspecify.annotations.NullMarked;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -9,6 +10,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.Comparator;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Stream;
 
 /**
@@ -30,14 +33,32 @@ final class QueryWorkspace implements AutoCloseable {
 
     private static final Logger log = LoggerFactory.getLogger(QueryWorkspace.class);
 
+    /**
+     * Every open workspace's leases, by directory: the snapshot resolver and the products tier are
+     * handed the query's directory, not its workspace, and find the query's leases by it.
+     */
+    private static final Map<Path, CacheLeases> OPEN = new ConcurrentHashMap<>();
+
     private final Path dir;
+    private final CacheLeases leases = new CacheLeases();
 
     private QueryWorkspace(Path dir) {
         this.dir = dir;
     }
 
     static QueryWorkspace create() throws IOException {
-        return new QueryWorkspace(Files.createTempDirectory(QueryTempDir.get(), "q-"));
+        QueryWorkspace workspace =
+                new QueryWorkspace(Files.createTempDirectory(QueryTempDir.get(), "q-"));
+        OPEN.put(workspace.dir, workspace.leases);
+        return workspace;
+    }
+
+    /**
+     * The cache leases of the query working in {@code dir}, or null when {@code dir} is no open
+     * workspace's (a test's own directory), in which case a cached file is read unleased.
+     */
+    static @Nullable CacheLeases leasesFor(Path dir) {
+        return OPEN.get(dir);
     }
 
     Path dir() {
@@ -47,6 +68,16 @@ final class QueryWorkspace implements AutoCloseable {
     /** As {@code Files.createTempFile(prefix, suffix)}, inside this query's directory. */
     Path createFile(String prefix, String suffix) throws IOException {
         return Files.createTempFile(dir, prefix, suffix);
+    }
+
+    /**
+     * A fresh name inside this query's directory for a statement to {@code COPY … TO}. The file
+     * itself is deleted again, because COPY TO creates the file itself.
+     */
+    Path stage(String prefix, String suffix) throws IOException {
+        Path staged = createFile(prefix, suffix);
+        Files.deleteIfExists(staged);
+        return staged;
     }
 
     /**
@@ -60,9 +91,14 @@ final class QueryWorkspace implements AutoCloseable {
         return out;
     }
 
-    /** Deletes the directory and everything still in it. Best effort: a leftover costs disk only. */
+    /**
+     * Releases the query's cache leases, then deletes the directory and everything still in it.
+     * Best effort: a leftover costs disk only.
+     */
     @Override
     public void close() {
+        OPEN.remove(dir);
+        leases.close();
         try (Stream<Path> paths = Files.walk(dir)) {
             paths.sorted(Comparator.reverseOrder()).forEach(p -> {
                 try {

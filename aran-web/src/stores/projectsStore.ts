@@ -1,7 +1,14 @@
+import { useEffect } from 'react'
 import { create } from 'zustand'
 import { api } from '@/services/api'
-import { errorDetail } from '@/lib/errors'
+import { queries } from '@/services/queries'
+import { queryClient } from '@/services/queryClient'
+import { queryKeys } from '@/services/queryKeys'
+import { errorDetail, errorKind, mayStillBeRunning } from '@/lib/errors'
 import type { Project } from '@/services/types'
+import { readStored, removeStored, writeStored } from '@/lib/browserStorage'
+import { onServerChange } from '@/services/serverChanges'
+import { isDemoUser } from '@/services/demo/demoInterceptor'
 
 interface ProjectsState {
   projects: Project[]
@@ -37,42 +44,42 @@ interface ProjectsState {
 
 const ACTIVE_PROJECT_KEY = 'aran.ui.activeProjectId'
 
-function storedActiveProject(): string | null {
-  try {
-    return localStorage.getItem(ACTIVE_PROJECT_KEY)
-  } catch {
-    return null
-  }
-}
-
 export const useProjectsStore = create<ProjectsState>((set, get) => ({
   projects: [],
   loading: false,
   status: 'idle',
   loadError: null,
   error: null,
-  activeProjectId: storedActiveProject(),
+  activeProjectId: readStored(ACTIVE_PROJECT_KEY),
 
   setActiveProject: (id) => {
-    try {
-      if (id) localStorage.setItem(ACTIVE_PROJECT_KEY, id)
-      else localStorage.removeItem(ACTIVE_PROJECT_KEY)
-    } catch {
-      // Storage can be unavailable (private mode); the in-memory value still works.
-    }
+    // Storage can be unavailable (private mode); the in-memory value still works.
+    if (id) writeStored(ACTIVE_PROJECT_KEY, id)
+    else removeStored(ACTIVE_PROJECT_KEY)
     set({ activeProjectId: id })
   },
 
   load: async () => {
-    set({ loading: true, status: 'loading', error: null, loadError: null })
+    // A re-read of a list already on screen keeps it there — only the first read is 'loading'
+    // (stale-while-revalidate, UI Tier C7, J8-F18): every page asks on mount, and each used to
+    // blank its project list or gate its Register button for a round trip it had already paid.
+    // Concurrent asks (the top bar and the page at once) share one request through the cache.
+    set((s) => ({ loading: true, status: s.status === 'ready' ? 'ready' : 'loading', error: null, loadError: null }))
     try {
-      const projects = await api.listProjects()
+      const projects = await queryClient.fetchQuery({ ...queries.projects(), staleTime: 0 })
       set({ projects, loading: false, status: 'ready' })
       // A persisted selection pointing at a deleted (or other-tenant) project would
       // silently gate every project-scoped page on nothing — drop it instead.
       const active = get().activeProjectId
       if (active && !projects.some((p) => p.id === active)) {
         get().setActiveProject(null)
+      }
+      // Each project has a schema of its own, so the schema pages and the workbench read the
+      // active project's. Someone in exactly one project has nothing to choose: it is theirs.
+      // The demo tour narrates its first project; the second is there to show a project the
+      // visitor only reads, and should not make them choose before the tour can start.
+      if (!get().activeProjectId && projects.length > 0 && (projects.length === 1 || isDemoUser())) {
+        get().setActiveProject(projects[0].id)
       }
       return { ok: true }
     } catch (e: unknown) {
@@ -86,14 +93,31 @@ export const useProjectsStore = create<ProjectsState>((set, get) => ({
     try {
       const project = await api.createProject(name, description, color, privacy)
       set({ projects: [...get().projects, project] })
+      queryClient.setQueryData(queryKeys.projects, get().projects)
       get().setActiveProject(project.id)
       return project
     } catch (e: unknown) {
       set({ error: errorDetail(e, 'Failed to create project') })
+      // No definite answer (the connection dropped, the page stopped waiting, a server fault):
+      // the project may exist all the same. The server refuses no name, so a second try would
+      // make a second project that cannot be deleted. Read the list again, quietly, so the form
+      // can say the name is already there; a failed re-read leaves the list as it was.
+      if (mayStillBeRunning(e) || ['network', 'timeout', 'server'].includes(errorKind(e) ?? '')) {
+        void queryClient.fetchQuery({ ...queries.projects(), staleTime: 0 })
+          .then((projects) => set({ projects }))
+          .catch(() => undefined)
+      }
       throw e
     }
   },
 }))
+
+// A change refused for want of a role means the role this list carries is stale (another tab, an
+// admin changed it): read the list again so every page disables what the server now refuses.
+// A list never read has nothing stale to replace.
+onServerChange((change) => {
+  if (change === 'role' && useProjectsStore.getState().status !== 'idle') void useProjectsStore.getState().load()
+})
 
 /**
  * The project a chooser should preselect: the active one when it is still in the list, else the
@@ -106,17 +130,48 @@ export function preferredProjectId(projects: Project[], activeProjectId: string 
 }
 
 /**
- * The project list as the aggregate loads consume it (`lib/listLoads`): loaded unless it already
- * is — so a tenant with no projects is not re-fetched as if it had never loaded, the old
- * `projects.length === 0` test — and read live after, since a view's closure holds the
- * pre-load snapshot.
+ * The active project, for a page that reads one project's schema (versions, classes). With none
+ * chosen yet, the list is read once: loading it chooses the only project of someone in one.
  */
-export function projectSource(load: ProjectsState['load']) {
-  return {
-    ensureProjects: () =>
-      useProjectsStore.getState().status === 'ready' ? Promise.resolve({ ok: true }) : load(),
-    projects: () => useProjectsStore.getState().projects,
-  }
+export function useActiveProjectId(): string | null {
+  const activeProjectId = useProjectsStore((s) => s.activeProjectId)
+  const status = useProjectsStore((s) => s.status)
+  const load = useProjectsStore((s) => s.load)
+  useEffect(() => {
+    if (!activeProjectId && status === 'idle') void load()
+  }, [activeProjectId, status, load])
+  return activeProjectId
 }
+
+/**
+ * Where a page that reads one project's schema stands. `none` and `unchosen` are answers, not
+ * waits: a page that showed "loading" for them never stopped loading, because no catalog is read
+ * until a project is chosen and a person with no project, or with several, has none chosen.
+ */
+export type SchemaProject =
+  | { state: 'chosen'; projectId: string }
+  | { state: 'loading' }
+  | { state: 'error' }
+  /** The person can read no project: there is no schema to read until one is created. */
+  | { state: 'none' }
+  /** The person reads several projects and has chosen none. */
+  | { state: 'unchosen' }
+
+export function useSchemaProject(): SchemaProject {
+  const projectId = useActiveProjectId()
+  const status = useProjectsStore((s) => s.status)
+  const count = useProjectsStore((s) => s.projects.length)
+  if (projectId) return { state: 'chosen', projectId }
+  if (status === 'error') return { state: 'error' }
+  if (status !== 'ready') return { state: 'loading' }
+  return count === 0 ? { state: 'none' } : { state: 'unchosen' }
+}
+
+/** What a page that reads one project's schema says, and a Run is refused with, when none is chosen. */
+export const CHOOSE_PROJECT_SENTENCE = 'Choose a project: each project has a schema of its own.'
+
+/** What a Run answers for a person who can read no project: no server can be asked which schema. */
+export const NO_PROJECT_SENTENCE =
+  'You have no project yet. Create one on Projects first: each project has a schema of its own, and a query runs over one project’s schema.'
 
 export default useProjectsStore

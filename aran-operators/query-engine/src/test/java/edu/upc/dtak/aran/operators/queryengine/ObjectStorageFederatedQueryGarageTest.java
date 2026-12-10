@@ -1,5 +1,9 @@
 package edu.upc.dtak.aran.operators.queryengine;
 
+import edu.upc.dtak.aran.core.testing.TestProjects;
+
+import static edu.upc.dtak.aran.operators.queryengine.QueryEngineFixtures.TENANT;
+import static edu.upc.dtak.aran.operators.queryengine.QueryEngineFixtures.pinSnapshot;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -9,32 +13,26 @@ import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import edu.upc.dtak.aran.core.domain.DataProductRepository;
 import edu.upc.dtak.aran.core.domain.DataRepository;
 import edu.upc.dtak.aran.core.domain.DataRepositoryRepository;
 import edu.upc.dtak.aran.core.domain.Dataset;
 import edu.upc.dtak.aran.core.domain.DatasetRepository;
 import edu.upc.dtak.aran.core.domain.GraphStore;
-import edu.upc.dtak.aran.core.domain.IntegrationModelRepository;
 import edu.upc.dtak.aran.core.domain.LakeClient;
 import edu.upc.dtak.aran.core.domain.ObjectStorageRepository;
 import edu.upc.dtak.aran.core.operator.OperatorRequest;
 import edu.upc.dtak.aran.core.operator.OperatorResult;
 import edu.upc.dtak.aran.core.source.GarageContainer;
+import edu.upc.dtak.aran.core.testing.ParquetFiles;
 import io.minio.MinioClient;
 import io.minio.UploadObjectArgs;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.sql.Connection;
-import java.sql.DriverManager;
-import java.sql.Statement;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
-import org.apache.jena.rdf.model.Model;
 import org.apache.jena.rdf.model.ModelFactory;
-import org.apache.jena.rdf.model.Resource;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
@@ -67,7 +65,6 @@ class ObjectStorageFederatedQueryGarageTest {
     private static final GarageContainer GARAGE = new GarageContainer().withBucket(BUCKET);
     private static final String SECRET_KEY = GARAGE.secretKey();   // the value that must never surface
 
-    private static final String TENANT = "11111111-1111-1111-1111-111111111111";
     private static final String NS = "http://www.essi.upc.edu/DTIM/NextiaDI/";
     private static final String PEOPLE = NS + "integration/People";
     private static final String P_ID = NS + "integration/id";
@@ -85,12 +82,8 @@ class ObjectStorageFederatedQueryGarageTest {
                 .region(GARAGE.region())
                 .build();
 
-        Path parquet = Files.createTempFile("aran-people-", ".parquet");
-        try (Connection c = DriverManager.getConnection("jdbc:duckdb:");
-             Statement s = c.createStatement()) {
-            s.execute("COPY (SELECT * FROM (VALUES (1, 'alice'), (2, 'bob')) AS t(id, name)) TO '"
-                    + parquet.toAbsolutePath() + "' (FORMAT parquet)");
-        }
+        Path parquet = ParquetFiles.write("aran-people-",
+                "SELECT * FROM (VALUES (1, 'alice'), (2, 'bob')) AS t(id, name)");
         client.uploadObject(UploadObjectArgs.builder()
                 .bucket(BUCKET).object(OBJECT_KEY)
                 .filename(parquet.toAbsolutePath().toString()).build());
@@ -118,16 +111,12 @@ class ObjectStorageFederatedQueryGarageTest {
         MappingCatalog cat = new MappingCatalog(
                 Map.of(PEOPLE, new MappingCatalog.IntegratedClass(PEOPLE, List.of(sv))),
                 List.of(), List.of(), "v1");
-        when(catalogOperator.getCatalog(any())).thenReturn(cat);
+        when(catalogOperator.getCatalog(any(), any())).thenReturn(cat);
 
-        // The active schema graph the resolver reads: object key + format, no snapshot, no creds.
-        Model g = ModelFactory.createDefaultModel();
-        Resource c = g.createResource("urn:src:People");
-        g.add(c, g.createProperty(NS + "datasetId"), DS.toString());
-        g.add(c, g.createProperty(NS + "snapshotId"), "");        // no lake copy — federated
-        g.add(c, g.createProperty(NS + "format"), "PARQUET");
-        g.add(c, g.createProperty(NS + "iterator"), OBJECT_KEY);  // the object key within the bucket
-        when(graphStore.query(any(), anyString())).thenReturn(g);
+        // The active schema graph the resolver reads: object key + format, no creds, and a blank
+        // snapshot id — no lake copy, so the read is federated.
+        when(graphStore.query(any(), anyString())).thenReturn(pinSnapshot(ModelFactory.createDefaultModel(),
+                DS.toString(), "", "PARQUET", OBJECT_KEY));
 
         when(datasetRepository.findById(any(), eq(DS)))
                 .thenReturn(Optional.of(new Dataset(DS, REPO, "People", "")));
@@ -136,10 +125,8 @@ class ObjectStorageFederatedQueryGarageTest {
                 GARAGE.accessKey(), GARAGE.secretKey(), GARAGE.region());
         when(dataRepositoryRepository.findById(any(), eq(REPO))).thenReturn(Optional.of(repo));
 
-        return new QueryEngineOperator(
-                graphStore, catalogOperator, lake, mapper,
-                mock(IntegrationModelRepository.class), datasetRepository, dataRepositoryRepository,
-                new SnapshotCache(lake, "", 0L), mock(DataProductRepository.class));
+        return QueryEngineFixtures.operator().graphStore(graphStore).catalogOperator(catalogOperator).lake(lake)
+                .mapper(mapper).datasets(datasetRepository).repositories(dataRepositoryRepository).build();
     }
 
     // ── the tests ──────────────────────────────────────────────────────────────
@@ -147,7 +134,7 @@ class ObjectStorageFederatedQueryGarageTest {
     @Test
     @DisplayName("run-oql reads the object's rows over httpfs")
     void runOqlReadsRowsFromGarage() throws Exception {
-        OperatorResult result = operator().execute(new OperatorRequest(TENANT, null, "run-oql",
+        OperatorResult result = operator().execute(TestProjects.request(TENANT, null, "run-oql",
                 Map.of("oql", "SELECT People.name FROM People")));
 
         assertThat(result.success()).as(String.valueOf(result.errorMessage())).isTrue();
@@ -161,7 +148,7 @@ class ObjectStorageFederatedQueryGarageTest {
     @Test
     @DisplayName("run-oql leaks no credential in sql / plan strings / plan shape / result payload")
     void runOqlDoesNotLeakSecret() throws Exception {
-        OperatorResult result = operator().execute(new OperatorRequest(TENANT, null, "run-oql",
+        OperatorResult result = operator().execute(TestProjects.request(TENANT, null, "run-oql",
                 Map.of("oql", "SELECT People.name FROM People")));
 
         assertThat(result.success()).as(String.valueOf(result.errorMessage())).isTrue();
@@ -184,7 +171,7 @@ class ObjectStorageFederatedQueryGarageTest {
     @Test
     @DisplayName("run (raw SQL over the int_ view) also reads Garage and leaks no credential")
     void rawRunReadsAndDoesNotLeak() throws Exception {
-        OperatorResult result = operator().execute(new OperatorRequest(TENANT, null, "run",
+        OperatorResult result = operator().execute(TestProjects.request(TENANT, null, "run",
                 Map.of("sql", "SELECT * FROM int_People")));
 
         assertThat(result.success()).as(String.valueOf(result.errorMessage())).isTrue();

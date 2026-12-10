@@ -47,10 +47,10 @@ import pyarrow.parquet as pq
 import structlog
 
 from aran_lake.catalog import repositories as repo
-from aran_lake.catalog.models import Job
+from aran_lake.catalog.models import Job, Snapshot
 from aran_lake.catalog.session import session_scope
 from aran_lake.config import Settings
-from aran_lake.jobs.redaction import REDACTED
+from aran_lake.jobs.redaction import redacted
 from aran_lake.storage.garage import (
     ObjectStore,
     sha256_of_file,
@@ -92,10 +92,12 @@ log = structlog.get_logger(__name__)
 # Security note — credentials at rest: the connection string arrives in the
 # request body and is stored verbatim in the job's ``payload`` row (see
 # ``repo.create_job`` in api/imports.py). Encrypting job payloads at rest is
-# out of v1 scope, so we minimize exposure instead: once the job finishes
-# (success OR failure) the handler's ``finally`` overwrites the stored
-# payload's ``connection_string`` with ``"<redacted>"`` in its own session,
-# so the secret only lives in the row while the import is actually running.
+# out of v1 scope, so we minimize exposure instead: the runner lifts it out of
+# the row when it claims the job (``jobs.runner._lift_secrets``, IMPORTS-9)
+# and hands it to this handler in memory only, so the secret rests in the row
+# only between the request and the claim. The handler's ``finally`` scrubs the
+# row again in its own session — the belt for any caller that runs the handler
+# without ``jobs.runner``'s claim-time lift.
 
 _IMPORT_BATCH_ROWS = 10_000
 
@@ -178,6 +180,21 @@ def _column_converter(arrow_type: pa.DataType):
     return lambda v: v
 
 
+def _write_rows(
+    writer: pq.ParquetWriter, rows: list[Any], schema: pa.Schema, converters: list[Any],
+) -> None:
+    """
+    Convert one fetched batch to Arrow and write it. Runs in a worker thread:
+    the per-cell conversion is pure Python over up to a whole batch, and on
+    the event loop it would stall every other lake request for its duration.
+    """
+    arrays = [
+        pa.array([converters[i](r[i]) for r in rows], type=schema.field(i).type)
+        for i in range(len(schema))
+    ]
+    writer.write_batch(pa.RecordBatch.from_arrays(arrays, schema=schema))
+
+
 async def handle_import_from_postgres(job: Job, settings: Settings) -> dict[str, Any]:
     payload = job.payload
     dataset_id = UUID(str(payload["dataset_id"]))
@@ -212,15 +229,9 @@ async def handle_import_from_postgres(job: Job, settings: Settings) -> dict[str,
                         rows = await cursor.fetch(_IMPORT_BATCH_ROWS)
                         if not rows:
                             break
-                        arrays = [
-                            pa.array(
-                                [converters[i](r[i]) for r in rows],
-                                type=fields[i].type,
-                            )
-                            for i in range(len(fields))
-                        ]
-                        batch = pa.RecordBatch.from_arrays(arrays, schema=schema)
-                        await asyncio.to_thread(writer.write_batch, batch)
+                        await asyncio.to_thread(
+                            _write_rows, writer, rows, schema, converters,
+                        )
                         row_count += len(rows)
                 finally:
                     writer.close()
@@ -252,13 +263,7 @@ async def handle_import_from_postgres(job: Job, settings: Settings) -> dict[str,
                     "import: dedup hit, reusing existing snapshot",
                     snapshot_id=str(existing.id),
                 )
-                return {
-                    "snapshot_id": str(existing.id),
-                    "content_hash": existing.content_hash,
-                    "size_bytes": existing.size_bytes,
-                    "row_count": existing.row_count,
-                    "deduped": True,
-                }
+                return _import_result(existing, deduped=True)
 
             final_key = snapshot_object_key(job.tenant_id, dataset_id, content_hash)
             store = ObjectStore(settings)
@@ -291,16 +296,11 @@ async def handle_import_from_postgres(job: Job, settings: Settings) -> dict[str,
                 # field: lineage was never format_options's job to carry.
                 format_options={},
                 derived_via_job_id=job.id,
+                created_by=job.created_by,
                 created_by_caller=job.created_by_caller,
             )
 
-            return {
-                "snapshot_id": str(snapshot.id),
-                "content_hash": snapshot.content_hash,
-                "size_bytes": snapshot.size_bytes,
-                "row_count": snapshot.row_count,
-                "deduped": False,
-            }
+            return _import_result(snapshot, deduped=False)
     finally:
         try:
             if os.path.exists(local_path):
@@ -313,14 +313,26 @@ async def handle_import_from_postgres(job: Job, settings: Settings) -> dict[str,
         await _redact_import_connection_string(job.tenant_id, job.id)
 
 
+def _import_result(snapshot: Snapshot, *, deduped: bool) -> dict[str, Any]:
+    """The job's ``result``: one shape whether the import made a snapshot or reused one."""
+    return {
+        "snapshot_id": str(snapshot.id),
+        "content_hash": snapshot.content_hash,
+        "size_bytes": snapshot.size_bytes,
+        "row_count": snapshot.row_count,
+        "deduped": deduped,
+    }
+
+
 async def _redact_import_connection_string(tenant_id: UUID, job_id: UUID) -> None:
     """
-    Overwrite ``payload.source.connection_string`` with ``"<redacted>"``.
+    Scrub the stored payload with ``jobs.redaction.redacted``, the same key list the
+    runner and ``GET /api/jobs/{id}`` use.
 
     The belt to the runner's braces since IMPORTS-9: the claim already scrubbed this row
-    before the handler started, so this normally rewrites a value that is already
-    redacted. It stays because it is the only redaction that runs for a job claimed by
-    an older worker, or by any future path that does not go through ``jobs.runner``.
+    before the handler started, so this normally finds nothing left to write. It stays
+    because it is the only redaction that runs when something calls the handler without
+    ``jobs.runner``'s claim-time lift.
     """
     try:
         async with session_scope() as session:
@@ -328,11 +340,9 @@ async def _redact_import_connection_string(tenant_id: UUID, job_id: UUID) -> Non
             if row is None:
                 return
             payload = dict(row.payload or {})
-            source = dict(payload.get("source") or {})
-            if "connection_string" in source:
-                source["connection_string"] = REDACTED
-                payload["source"] = source
-                row.payload = payload  # reassign: JSON columns need a new object
+            scrubbed = redacted(payload)
+            if scrubbed != payload:
+                row.payload = scrubbed  # reassign: JSON columns need a new object
                 await session.flush()
     except Exception:
         log.exception("could not redact import connection string", job_id=str(job_id))

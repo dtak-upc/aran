@@ -7,6 +7,7 @@ import edu.upc.dtak.aran.core.domain.NamedObjectRepository.NamedObject;
 import edu.upc.dtak.aran.core.identity.AuthenticatedUser;
 import edu.upc.dtak.aran.core.identity.ProjectAccess;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
+import edu.upc.dtak.aran.core.util.Ids;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -66,7 +67,7 @@ class JobSubjects {
             }
         }
 
-        TenantContext tenant = new TenantContext(caller.tenantId().toString());
+        TenantContext tenant = caller.tenant();
         Map<UUID, NamedObject> datasets = names.datasets(tenant, datasetIds);
         Map<UUID, NamedObject> products = names.products(tenant, productIds);
         Map<UUID, NamedObject> projects = names.projects(tenant, projectIds);
@@ -90,7 +91,7 @@ class JobSubjects {
             }
             if (!Objects.equals(named.projectId(), job.projectId())) {
                 if (visible == null) {
-                    visible = projectAccess.visibleProjectIds(caller);
+                    visible = projectAccess.readableProjectIds(caller);
                 }
                 if (!visible.contains(named.projectId())) {
                     continue;
@@ -105,27 +106,15 @@ class JobSubjects {
     }
 
     private static @Nullable Ref refOf(Job job) {
-        UUID datasetId = uuid(job.parameters().get("datasetId"));
+        UUID datasetId = Ids.parseOrNull(job.parameters().get("datasetId"));
         if (datasetId != null) {
             return new Ref("dataset", datasetId);
         }
-        UUID productId = uuid(job.parameters().get("productId"));
+        UUID productId = Ids.parseOrNull(job.parameters().get("productId"));
         if (productId != null) {
             return new Ref("product", productId);
         }
         UUID projectId = job.projectId();
         return projectId == null ? null : new Ref("project", projectId);
-    }
-
-    /** A parameter that should hold an id; anything else names nothing. */
-    private static @Nullable UUID uuid(@Nullable String value) {
-        if (value == null || value.isBlank()) {
-            return null;
-        }
-        try {
-            return UUID.fromString(value);
-        } catch (IllegalArgumentException notAnId) {
-            return null;
-        }
     }
 }

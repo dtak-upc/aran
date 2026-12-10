@@ -22,6 +22,7 @@ from aran_lake.catalog.models import Snapshot
 from aran_lake.query.duckdb_runner import (
     UnsupportedFormat,
     _read_call_for_snapshot,
+    bind_snapshot_view,
     needs_excel_extension,
 )
 
@@ -78,7 +79,26 @@ def test_csv_with_header_and_delim() -> None:
 def test_csv_no_options() -> None:
     s = _make_snapshot("text/csv")
     call = _read_call_for_snapshot(s, "s3://b/k")
-    assert call == "read_csv_auto('s3://b/k')"
+    assert call == "read_csv_auto('s3://b/k', header = TRUE, sample_size = -1)"
+
+
+def test_csv_explicit_option_wins_over_the_default() -> None:
+    """The defaults are what Aran's bootstrap records against; a snapshot's own explicit
+    option of the same name still wins, and is rendered once."""
+    s = _make_snapshot("text/csv", {"header": False, "SAMPLE_SIZE": 100})
+    call = _read_call_for_snapshot(s, "s3://b/k")
+    assert call == "read_csv_auto('s3://b/k', header = FALSE, sample_size = 100)"
+
+
+def test_json_defaults_and_explicit_override() -> None:
+    s = _make_snapshot("application/json")
+    assert _read_call_for_snapshot(s, "s3://b/k") == (
+        "read_json('s3://b/k', sample_size = -1, map_inference_threshold = -1)"
+    )
+    s = _make_snapshot("application/json", {"sample_size": 10, "map_inference_threshold": 200})
+    assert _read_call_for_snapshot(s, "s3://b/k") == (
+        "read_json('s3://b/k', sample_size = 10, map_inference_threshold = 200)"
+    )
 
 
 def test_tsv_treated_as_csv() -> None:
@@ -141,6 +161,31 @@ def test_needs_excel_extension() -> None:
     assert not needs_excel_extension(s_parquet)
 
 
+class _RecordingConnection:
+    def __init__(self) -> None:
+        self.statements: list[str] = []
+
+    def execute(self, sql: str) -> None:
+        self.statements.append(sql)
+
+
+def test_excel_bind_loads_the_extension_even_on_a_connection_id_seen_before() -> None:
+    """One object bound twice has one id(), exactly like a fresh connection at a closed one's
+    recycled address: a remembered "already loaded" would skip the second LOAD."""
+    s = _make_snapshot(
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+    con = _RecordingConnection()
+    bind_snapshot_view(con, s, bucket="b")  # type: ignore[arg-type]
+    bind_snapshot_view(con, s, bucket="b")  # type: ignore[arg-type]
+    assert [st.split(" AS ")[0] for st in con.statements] == [
+        "INSTALL excel; LOAD excel;",
+        "CREATE OR REPLACE VIEW snapshot",
+        "INSTALL excel; LOAD excel;",
+        "CREATE OR REPLACE VIEW snapshot",
+    ]
+
+
 # --- unsupported ---
 
 def test_unsupported_content_type_raises() -> None:
@@ -194,14 +239,14 @@ def test_unknown_key_dropped_for_parquet() -> None:
 def test_unknown_key_dropped_for_csv() -> None:
     s = _make_snapshot("text/csv", {"lineage": "imported from postgres"})
     call = _read_call_for_snapshot(s, "s3://b/k")
-    assert call == "read_csv_auto('s3://b/k')"
+    assert call == "read_csv_auto('s3://b/k', header = TRUE, sample_size = -1)"
     assert "lineage" not in call
 
 
 def test_unknown_key_dropped_for_json() -> None:
     s = _make_snapshot("application/x-ndjson", {"lineage": "imported from postgres"})
     call = _read_call_for_snapshot(s, "s3://b/k")
-    assert call == "read_json('s3://b/k')"
+    assert call == "read_json('s3://b/k', sample_size = -1, map_inference_threshold = -1)"
     assert "lineage" not in call
 
 

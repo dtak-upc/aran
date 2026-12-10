@@ -1,5 +1,7 @@
 package edu.upc.dtak.aran.app.web;
 
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.tags.Tag;
 import edu.upc.dtak.aran.app.identity.CurrentUserResolver;
 import edu.upc.dtak.aran.core.service.AccessDeniedException;
 import java.util.ArrayList;
@@ -33,6 +35,7 @@ import org.springframework.web.bind.annotation.RestController;
  * commit and four component states is a report someone can act on; without them it is a
  * conversation.
  */
+@Tag(name = "Organization")
 @RestController
 @RequestMapping("/api/tenant/admin/system")
 @NullMarked
@@ -55,10 +58,11 @@ public class SystemStatusController {
         this.build = build;
     }
 
+    @Operation(operationId = "getSystemStatus")
     @GetMapping
     public SystemStatus status() {
         if (!currentUser.require().canAdministerTenant()) {
-            throw new AccessDeniedException("only a tenant owner can view system status");
+            throw new AccessDeniedException("only an organization owner can view system status");
         }
 
         HealthDescriptor root = health.health();

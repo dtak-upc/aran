@@ -39,8 +39,8 @@ class VerifyWrapperSourceBindingTest {
     void scannerIsLoadedBeforeTheViewBinds() throws Exception {
         Statement stmt = mock(Statement.class);
 
-        QueryEngineOperator.bindSourceView(stmt, "src_ds",
-                "postgres_scan('host=db port=5432', 'public', 'orders')", new ConnectionSetup());
+        WrapperVerifier.bindSourceView(stmt, "src_ds",
+                "postgres_scan('host=db port=5432', 'public', 'orders')", new ConnectionSetup(), List.of());
 
         assertThat(executed(stmt)).containsExactly(
                 "INSTALL postgres;", "LOAD postgres;",
@@ -55,9 +55,9 @@ class VerifyWrapperSourceBindingTest {
         ConnectionSetup setup = new ConnectionSetup();
         setup.addHttpBearerSecret("aran_pat_do_not_log", "aran_ice_http_x", null);
 
-        QueryEngineOperator.bindSourceView(stmt, "src_ds",
+        WrapperVerifier.bindSourceView(stmt, "src_ds",
                 "iceberg_scan('https://aran.example/api/iceberg/files/p/s/metadata/v1.metadata.json')",
-                setup);
+                setup, List.of());
 
         List<String> sql = executed(stmt);
         assertThat(sql).containsSubsequence("INSTALL httpfs;", "LOAD httpfs;",
@@ -82,7 +82,7 @@ class VerifyWrapperSourceBindingTest {
         setup.addAttachedCatalog(scan);
         Statement stmt = mock(Statement.class);
 
-        QueryEngineOperator.bindSourceView(stmt, "src_ds", scan.expression(), setup);
+        WrapperVerifier.bindSourceView(stmt, "src_ds", scan.expression(), setup, List.of());
 
         List<String> expected = new java.util.ArrayList<>(scan.setupSql());
         expected.add("CREATE OR REPLACE VIEW src_ds AS SELECT * FROM " + scan.expression());
@@ -95,12 +95,30 @@ class VerifyWrapperSourceBindingTest {
     }
 
     @Test
+    @DisplayName("the lockdown holds before the view binds: an Iceberg view reads its manifests while it binds")
+    void lockedDownBeforeTheViewBinds() throws Exception {
+        Statement stmt = mock(Statement.class);
+        ConnectionSetup setup = new ConnectionSetup();
+        setup.addReadPrefixes(List.of("https://files.example/t/"));
+
+        WrapperVerifier.bindSourceView(stmt, "src_ds",
+                "iceberg_scan('https://files.example/t/metadata/v1.metadata.json')", setup,
+                List.of(java.nio.file.Path.of("/tmp/aran-own")));
+
+        List<String> sql = executed(stmt);
+        int locked = sql.indexOf("SET lock_configuration=true");
+        assertThat(locked).as("locked down").isNotNegative();
+        assertThat(sql.indexOf("LOAD iceberg;")).isLessThan(locked);
+        assertThat(locked).isLessThan(indexOfPrefix(sql, "CREATE OR REPLACE VIEW src_ds"));
+    }
+
+    @Test
     @DisplayName("a local snapshot read installs nothing: the view is the only statement")
     void localReadNeedsNoExtension() throws Exception {
         Statement stmt = mock(Statement.class);
 
-        QueryEngineOperator.bindSourceView(stmt, "src_ds",
-                "read_parquet('/tmp/snap.parquet')", new ConnectionSetup());
+        WrapperVerifier.bindSourceView(stmt, "src_ds",
+                "read_parquet('/tmp/snap.parquet')", new ConnectionSetup(), List.of());
 
         assertThat(executed(stmt)).containsExactly(
                 "CREATE OR REPLACE VIEW src_ds AS SELECT * FROM read_parquet('/tmp/snap.parquet')");
@@ -126,9 +144,9 @@ class VerifyWrapperSourceBindingTest {
 
         try (Connection conn = DuckDbSession.open(); Statement st = conn.createStatement()) {
             st.execute("SET autoload_known_extensions = false");
-            assertThatThrownBy(() -> QueryEngineOperator.bindSourceView(st, "src_ds",
+            assertThatThrownBy(() -> WrapperVerifier.bindSourceView(st, "src_ds",
                             "iceberg_scan('/nonexistent/aran/metadata/v1.metadata.json')",
-                            new ConnectionSetup()))
+                            new ConnectionSetup(), List.of()))
                     .hasMessageNotContaining("is not in the catalog")
                     .hasMessageContaining("Cannot open file")
                     .hasMessageContaining("/nonexistent/aran/metadata/v1.metadata.json");

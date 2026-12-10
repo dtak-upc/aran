@@ -55,10 +55,6 @@ final class TieredReferentialConstraint implements RelReferentialConstraint {
         return ri instanceof TieredReferentialConstraint t ? t.tier : Tier.HYPOTHESIS;
     }
 
-    Tier tier() {
-        return tier;
-    }
-
     @Override
     public List<String> getSourceQualifiedName() {
         return delegate.getSourceQualifiedName();

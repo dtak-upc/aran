@@ -1,5 +1,6 @@
 package edu.upc.dtak.aran.operators.queryengine.oql;
 
+import edu.upc.dtak.aran.core.testing.RepoRoot;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -11,6 +12,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -35,7 +37,21 @@ class E2eOqlCorpusTest {
      */
     private static final Map<String, String> EXPECTED_REFUSALS = Map.of(
             // v34-constraint-discovery: OQL has no column-to-column comparison.
-            "WHERE Int_curated.journal_code <> Int_curated.impact_band", "Expected literal");
+            "WHERE Int_curated.journal_code <> Int_curated.impact_band", "Expected literal",
+            // q2-errors: a FROM with no class after it, on a second line — the error card's line 2.
+            "SELECT Int_acm.title\nFROM", "got the end of the query",
+            // q2-errors: a SQL habit, refused with its hint.
+            "WHERE Int_acm.title LIKE '%a%'", "got 'LIKE'");
+
+    /**
+     * Statements a spec sends as plain SQL, which the OQL parser never sees: the workbench's SQL
+     * tier over the sources (q4-sql-tier), and a JDBC statement over a data product
+     * (p1-mcp-live-client). Listed by their placeholder form, so a new SQL statement is a
+     * deliberate addition here, not a silent skip.
+     */
+    private static final Set<String> SQL_TIER_STATEMENTS = Set.of(
+            "SELECT title FROM P0 ORDER BY title",
+            "SELECT * FROM products.P0");
 
     @Test
     @DisplayName("every OQL statement in aran-web/e2e parses, and the deliberately bad one is refused as the spec expects")
@@ -48,6 +64,7 @@ class E2eOqlCorpusTest {
         List<String> failures = new ArrayList<>();
         for (Map.Entry<String, Path> entry : corpus.entrySet()) {
             String oql = entry.getKey();
+            if (SQL_TIER_STATEMENTS.contains(oql)) continue;
             String refusal = EXPECTED_REFUSALS.entrySet().stream()
                     .filter(e -> oql.contains(e.getKey())).map(Map.Entry::getValue)
                     .findFirst().orElse(null);
@@ -70,12 +87,17 @@ class E2eOqlCorpusTest {
     }
 
     private static Map<String, Path> corpus() throws IOException {
-        Path e2e = repoRoot().resolve("aran-web").resolve("e2e");
+        Path e2e = RepoRoot.find().resolve("aran-web").resolve("e2e");
         assertThat(e2e).as("the browser suite's directory").isDirectory();
+        // e2e/demo is the demo-mode browser checks, not the suite: nothing there reaches the engine
+        // (the demo world or the spec's own page.route answers every request), and its editor
+        // checks type half-written statements on purpose — `SELECT IPaper.` to open a completion
+        // list — which this corpus would read as statements that stopped parsing.
+        Path demoChecks = e2e.resolve("demo");
         Map<String, Path> statements = new LinkedHashMap<>();
         List<Path> sources;
         try (Stream<Path> tree = Files.walk(e2e)) {
-            sources = tree.filter(p -> p.toString().endsWith(".ts")).sorted().toList();
+            sources = tree.filter(p -> p.toString().endsWith(".ts") && !p.startsWith(demoChecks)).sorted().toList();
         }
         for (Path source : sources) {
             // ISO-8859-1 so a stray non-UTF-8 byte (one spec carries NULs, S19-11) cannot abort the read.
@@ -171,14 +193,5 @@ class E2eOqlCorpusTest {
         int i = from;
         while (i < s.length() && Character.isWhitespace(s.charAt(i))) i++;
         return i;
-    }
-
-    private static Path repoRoot() {
-        Path dir = Path.of(System.getProperty("user.dir")).toAbsolutePath();
-        while (dir != null && !Files.exists(dir.resolve("settings.gradle"))) {
-            dir = dir.getParent();
-        }
-        assertThat(dir).as("repository root above " + System.getProperty("user.dir")).isNotNull();
-        return dir;
     }
 }

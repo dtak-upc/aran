@@ -3,6 +3,8 @@ package edu.upc.dtak.aran.app.web.dto;
 import edu.upc.dtak.aran.app.web.dto.DatasetDtos.DatasetProfilesResponse;
 import edu.upc.dtak.aran.app.web.dto.DatasetDtos.ProfileGroup;
 import edu.upc.dtak.aran.core.domain.ColumnProfile;
+import edu.upc.dtak.aran.core.domain.ProfileRun;
+import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.DisplayName;
@@ -56,6 +58,48 @@ class DatasetProfilesResponseTest {
         assertThat(response.groups().get(0).columns())
                 .extracting(DatasetDtos.StoredColumnProfile::columnName)
                 .containsExactly("id", "title");
+    }
+
+    private static ProfileRun run(String subject, String classIri, long rows) {
+        return new ProfileRun(DATASET, subject, classIri, rows, 1250,
+                Instant.parse("2026-10-01T10:00:00Z"),
+                List.of(new ProfileRun.ColumnNote("fax", "every value is NULL")),
+                List.of(new ProfileRun.ColumnNote("notes", "out of memory")));
+    }
+
+    @Test
+    @DisplayName("each generation carries its run: rows read, time taken, excluded and failed columns (J3-F10)")
+    void attachesTheRunOfEachGeneration() {
+        DatasetProfilesResponse response = DatasetProfilesResponse.from(DATASET, List.of(
+                profile("id", 0, ColumnProfile.SUBJECT_SNAPSHOT, null),
+                profile("http://ex/p#title", 1, "WRAPPER_OUTPUT", "http://ex/Paper")),
+                List.of(run(ColumnProfile.SUBJECT_SNAPSHOT, null, 40)));
+
+        ProfileGroup snapshot = response.groups().get(0);
+        assertThat(snapshot.run()).isNotNull();
+        assertThat(snapshot.run().rowCount()).isEqualTo(40);
+        assertThat(snapshot.run().elapsedMs()).isEqualTo(1250);
+        assertThat(snapshot.run().profiledAt()).isEqualTo(Instant.parse("2026-10-01T10:00:00Z"));
+        assertThat(snapshot.run().excluded())
+                .extracting(DatasetDtos.ColumnNoteDto::column, DatasetDtos.ColumnNoteDto::reason)
+                .containsExactly(tuple("fax", "every value is NULL"));
+        assertThat(snapshot.run().errors())
+                .extracting(DatasetDtos.ColumnNoteDto::column).containsExactly("notes");
+        // A generation profiled before runs were recorded has none, and the tab says nothing of it.
+        assertThat(response.groups().get(1).run()).isNull();
+    }
+
+    @Test
+    @DisplayName("a run that stored no columns still shows as a generation, so an empty snapshot reads as zero rows, not as unprofiled")
+    void aRunWithNoColumnsIsStillAGroup() {
+        DatasetProfilesResponse response = DatasetProfilesResponse.from(DATASET, List.of(),
+                List.of(run(ColumnProfile.SUBJECT_SNAPSHOT, null, 0),
+                        run(ColumnProfile.SUBJECT_FEDERATED_LIVE, "http://ex/Paper", 0)));
+
+        assertThat(response.groups())
+                .extracting(ProfileGroup::subject, ProfileGroup::keyEvidence, g -> g.columns().size(),
+                        g -> g.run().rowCount())
+                .containsExactly(tuple("SNAPSHOT", true, 0, 0L), tuple("FEDERATED_LIVE", false, 0, 0L));
     }
 
     @Test

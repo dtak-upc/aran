@@ -1,8 +1,12 @@
 package edu.upc.dtak.aran.app.web;
 
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
+import io.swagger.v3.oas.annotations.tags.Tag;
 import edu.upc.dtak.aran.app.identity.CurrentUserResolver;
 import edu.upc.dtak.aran.app.web.dto.DataRepositoryDtos.DataRepositoryRequest;
 import edu.upc.dtak.aran.app.web.dto.DataRepositoryDtos.DataRepositoryResponse;
+import edu.upc.dtak.aran.core.domain.ConnectionCause;
 import edu.upc.dtak.aran.core.domain.ConnectionCheck;
 import edu.upc.dtak.aran.core.domain.DataRepository;
 import edu.upc.dtak.aran.core.identity.AuthenticatedUser;
@@ -17,6 +21,7 @@ import org.jspecify.annotations.Nullable;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
+@Tag(name = "Repositories")
 @RestController
 @RequestMapping("/api/projects/{projectId}/repositories")
 public class DataRepositoryController {
@@ -35,6 +40,7 @@ public class DataRepositoryController {
     }
 
     /** Every repository of the project, each with its last connection check — none is dialed. */
+    @Operation(operationId = "listRepositories")
     @GetMapping
     public List<DataRepositoryResponse> listRepositories(
             @PathVariable UUID projectId) {
@@ -44,6 +50,8 @@ public class DataRepositoryController {
                 .toList();
     }
 
+    @Operation(operationId = "createRepository")
+    @ApiResponse(responseCode = "201", description = "Created.")
     @PostMapping
     public ResponseEntity<DataRepositoryResponse> createRepository(
             @PathVariable UUID projectId,
@@ -58,6 +66,7 @@ public class DataRepositoryController {
                 .body(DataRepositoryResponse.from(created, taps));
     }
 
+    @Operation(operationId = "updateRepository")
     @PutMapping("/{repositoryId}")
     public ResponseEntity<DataRepositoryResponse> updateRepository(
             @PathVariable UUID projectId,
@@ -69,6 +78,7 @@ public class DataRepositoryController {
         return ResponseEntity.ok(DataRepositoryResponse.from(updated, taps));
     }
 
+    @Operation(operationId = "deleteRepository")
     @DeleteMapping("/{repositoryId}")
     public ResponseEntity<Void> deleteRepository(
             @PathVariable UUID projectId,
@@ -82,6 +92,7 @@ public class DataRepositoryController {
      * Test settings that are not stored yet — the register dialog's test. A masked credential is
      * refused rather than dialed; a stored repository is tested through the route below.
      */
+    @Operation(operationId = "testRepositoryConnection")
     @PostMapping("/test-connection")
     public ConnectionTestResponse testConnection(
             @PathVariable UUID projectId,
@@ -90,7 +101,8 @@ public class DataRepositoryController {
         // Since it's a test connection, we use a random UUID for the domain mapping
         DataRepository repository = request.toDomain(UUID.randomUUID(), projectId, caller.tenantId());
         DataRepositoryService.ConnectionTestResult result = repositoryService.testConnection(caller, projectId, repository);
-        return new ConnectionTestResponse(result.success(), result.message(), result.details(), Instant.now());
+        return new ConnectionTestResponse(result.success(), result.message(), result.details(), Instant.now(),
+                result.cause(), result.fields());
     }
 
     /**
@@ -101,6 +113,7 @@ public class DataRepositoryController {
      * taken from the stored repository under the same redirect rule an update applies (a kept
      * credential may not travel to a new host); not recorded, since nothing was saved.
      */
+    @Operation(operationId = "testStoredRepositoryConnection")
     @PostMapping("/{repositoryId}/test-connection")
     public ConnectionTestResponse testStoredConnection(
             @PathVariable UUID projectId,
@@ -109,11 +122,20 @@ public class DataRepositoryController {
         AuthenticatedUser caller = currentUser.require();
         DataRepository edited = edits == null ? null : edits.toDomain(repositoryId, projectId, caller.tenantId());
         ConnectionCheck check = repositoryService.testStoredConnection(caller, projectId, repositoryId, edited);
-        return new ConnectionTestResponse(check.success(), check.message(), check.details(), check.testedAt());
+        return new ConnectionTestResponse(check.success(), check.message(), check.details(), check.testedAt(),
+                check.cause(), check.fields());
     }
 
-    /** @param testedAt when the probe ran */
+    /**
+     * A failed test still answers 200: the test ran, and its answer is that the source is not
+     * reachable as configured.
+     *
+     * @param testedAt when the probe ran
+     * @param cause    why it failed, so a form can point at the field; null on success
+     * @param fields   the request fields the cause concerns, first one first; empty when none
+     */
     public record ConnectionTestResponse(boolean success, String message, @Nullable String details,
-                                         Instant testedAt) {
+                                         Instant testedAt, @Nullable ConnectionCause cause,
+                                         List<String> fields) {
     }
 }

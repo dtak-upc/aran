@@ -41,13 +41,7 @@ class RelationalEngineControllerTest {
     @DisplayName("a declared mechanism and a built one stay separate facts, even now both are true")
     void declared_is_not_implemented() {
         // Merging these is how MATERIALIZE_TO_LAKE came to be declared while nothing implemented
-        // it, and the user found out at query time. Every shipped mechanism is now built, so the
-        // distinction cannot be caught by an engine that answers differently to the two questions
-        // — HBase is the one that still can, declaring NONE and therefore never ready.
-        RelationalEngineResponse hbase = published().get("HBASE");
-        assertThat(hbase.bulkExtract()).isEqualTo("NONE");
-        assertThat(hbase.bulkExtractReady()).isFalse();
-
+        // it, and the user found out at query time.
         // ...and readiness is asked of the mechanism, not hardcoded per engine: MySQL and Oracle
         // declare the same JDBC_GENERIC and must therefore agree about it, whatever else differs.
         RelationalEngineResponse mysql = published().get("MYSQL");
@@ -70,16 +64,6 @@ class RelationalEngineControllerTest {
     }
 
     @Test
-    @DisplayName("HBase claims nothing at all")
-    void hbase_claims_nothing() {
-        RelationalEngineResponse hbase = published().get("HBASE");
-
-        assertThat(hbase.supportsFederation()).isFalse();
-        assertThat(hbase.bulkExtract()).isEqualTo("NONE");
-        assertThat(hbase.canIngest()).isFalse();
-    }
-
-    @Test
     @DisplayName("no connection detail or scan expression reaches the wire")
     void publishes_capability_not_mechanics() {
         // A form needs what an engine can do and which port to prefill — not how Aran talks to it.
@@ -90,7 +74,7 @@ class RelationalEngineControllerTest {
     }
 
     @Test
-    @DisplayName("every engine the registry ships is published, whatever the registry ships")
+    @DisplayName("every offered engine the registry ships is published, whatever the registry ships")
     void all_engines_published() {
         // Structural rather than a hardcoded list. The first version named the five engines that
         // existed when it was written, so adding SQL Server failed it — a test fighting the
@@ -98,7 +82,7 @@ class RelationalEngineControllerTest {
         // engine needs no test edit, while an engine that silently vanishes still fails.
         Map<String, RelationalEngineResponse> all = published();
 
-        assertThat(all).containsOnlyKeys(RelationalEngines.defaults().all().stream()
+        assertThat(all).containsOnlyKeys(RelationalEngines.defaults().offered().stream()
                 .map(edu.upc.dtak.aran.core.source.RelationalEngine::id)
                 .toArray(String[]::new));
         assertThat(all.values()).allSatisfy(e -> {
@@ -120,5 +104,12 @@ class RelationalEngineControllerTest {
         // And it inherits a working extract from the mechanism it named — the point of declaring
         // one centrally rather than per engine.
         assertThat(sqlServer.canIngest()).isTrue();
+    }
+
+    @Test
+    @DisplayName("HBase is not published until it has run against a real cluster")
+    void hbase_is_not_published() {
+        assertThat(published()).doesNotContainKey("HBASE");
+        assertThat(published()).containsKeys("POSTGRESQL", "MYSQL", "MARIADB", "ORACLE", "SQLSERVER");
     }
 }

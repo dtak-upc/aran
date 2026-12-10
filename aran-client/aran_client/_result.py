@@ -10,6 +10,9 @@ other. ``query()`` still returns a DataFrame — this type is what it converts.
 
 from __future__ import annotations
 
+import contextlib
+import os
+import weakref
 from typing import TYPE_CHECKING, Any
 
 from .errors import AranError
@@ -20,30 +23,59 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 __all__ = ["QueryResult"]
 
 _MISSING_PANDAS = (
-    "pandas is not installed. Install it with `pip install aran-client[pandas]`, "
+    "pandas is not installed. Install it from the root of the Aran checkout with "
+    '`pip install -e "aran-client[pandas]"`, '
     "or ask for polars with query(..., into='polars')."
 )
 _MISSING_POLARS = (
-    "polars is not installed. Install it with `pip install aran-client[polars]`, "
+    "polars is not installed. Install it from the root of the Aran checkout with "
+    '`pip install -e "aran-client[polars]"`, '
     "or ask for pandas with query(..., into='pandas')."
 )
 
 
 class QueryResult:
-    """Raw bytes of one query result, plus the metadata the server sent with them."""
+    """Raw bytes of one query result, plus the metadata the server sent with them.
 
-    __slots__ = ("_data", "_format", "_reported_rows", "_table")
+    A result from :meth:`Connection.execute` keeps its bytes in a temporary file
+    rather than in memory, and decodes from there.
+    """
+
+    __slots__ = ("__weakref__", "_data", "_format", "_path", "_reported_rows", "_table")
 
     def __init__(self, data: bytes, fmt: str, reported_rows: int | None = None):
-        self._data = data
+        self._data: bytes | None = data
+        self._path: str | None = None
         self._format = fmt.upper()
         self._reported_rows = reported_rows
         self._table: pa.Table | None = None
 
+    @classmethod
+    def _from_file(cls, path: str, fmt: str, reported_rows: int | None) -> QueryResult:
+        """A result whose body stays in the temporary file ``path``, which it owns.
+
+        The file is deleted when the result is garbage-collected, or at interpreter exit.
+        """
+        result = cls(b"", fmt, reported_rows)
+        result._data = None
+        result._path = path
+        weakref.finalize(result, remove_quietly, path)
+        return result
+
     @property
     def raw(self) -> bytes:
         """The undecoded response body — parquet or CSV, as requested."""
-        return self._data
+        if self._data is not None:
+            return self._data
+        with open(self._path or "", "rb") as body:
+            return body.read()
+
+    def _source(self) -> Any:
+        if self._path is not None:
+            return self._path
+        import pyarrow as pa
+
+        return pa.BufferReader(self._data)
 
     @property
     def format(self) -> str:
@@ -67,17 +99,14 @@ class QueryResult:
         return self._table
 
     def _decode(self) -> pa.Table:
-        import pyarrow as pa
-
-        buffer = pa.BufferReader(self._data)
         if self._format == "PARQUET":
             import pyarrow.parquet as pq
 
-            table = pq.read_table(buffer)
+            table = pq.read_table(self._source())
         elif self._format == "CSV":
             import pyarrow.csv as pacsv
 
-            table = pacsv.read_csv(buffer)
+            table = pacsv.read_csv(self._source())
         else:
             raise AranError(f"cannot decode format {self._format!r}")
 
@@ -116,4 +145,10 @@ class QueryResult:
         raise ValueError(f"into must be 'pandas', 'polars' or 'arrow', got {frame!r}")
 
     def __repr__(self) -> str:
-        return f"<QueryResult {self._format} rows={self._reported_rows} bytes={len(self._data)}>"
+        size = len(self._data) if self._data is not None else os.path.getsize(self._path or "")
+        return f"<QueryResult {self._format} rows={self._reported_rows} bytes={size}>"
+
+
+def remove_quietly(path: str) -> None:
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(path)

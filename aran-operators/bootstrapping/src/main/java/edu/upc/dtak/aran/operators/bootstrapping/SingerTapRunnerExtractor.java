@@ -1,5 +1,6 @@
 package edu.upc.dtak.aran.operators.bootstrapping;
 
+import edu.upc.dtak.aran.core.domain.ParquetExtract;
 import edu.upc.dtak.aran.core.domain.SingerTapExtractor;
 import edu.upc.dtak.aran.core.domain.SingerTapRepository;
 import edu.upc.dtak.aran.core.source.SingerTapCatalog;
@@ -11,7 +12,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.sql.Connection;
-import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.Duration;
 import java.util.List;
@@ -66,7 +66,7 @@ public final class SingerTapRunnerExtractor implements SingerTapExtractor {
     }
 
     @Override
-    public Extracted extract(SingerTapRepository repository, String stream, long maxBytes) {
+    public ParquetExtract extract(SingerTapRepository repository, String stream, long maxBytes) {
         return withConfigFile(repository, EXTRACT_TIMEOUT, (command, timeout) -> {
             Path parquet = runner.run(command, stream, timeout);
             try {
@@ -77,7 +77,7 @@ public final class SingerTapRunnerExtractor implements SingerTapExtractor {
                     throw new IOException("the tap produced " + size + " bytes for stream '"
                             + stream + "', over this server's " + maxBytes + "-byte import limit");
                 }
-                return new Extracted(Files.readAllBytes(parquet), countRows(parquet));
+                return new ParquetExtract(Files.readAllBytes(parquet), countRows(parquet));
             } finally {
                 Files.deleteIfExists(parquet);
             }
@@ -151,10 +151,8 @@ public final class SingerTapRunnerExtractor implements SingerTapExtractor {
         String path = edu.upc.dtak.aran.core.util.Names.sqlLiteral(
                 parquet.toAbsolutePath().toString());
         try (Connection conn = DuckDbSession.open();
-             Statement stmt = conn.createStatement();
-             ResultSet rs = stmt.executeQuery(
-                     "SELECT count(*) FROM read_parquet('" + path + "')")) {
-            return rs.next() ? rs.getLong(1) : 0;
+             Statement stmt = conn.createStatement()) {
+            return ParquetCopy.countRows(stmt, path);
         }
     }
 }

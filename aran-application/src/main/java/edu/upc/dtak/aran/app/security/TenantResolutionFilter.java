@@ -7,14 +7,19 @@ import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.core.annotation.Order;
 import edu.upc.dtak.aran.app.identity.CurrentUserResolver;
+import edu.upc.dtak.aran.core.identity.AuthenticatedUser;
 import edu.upc.dtak.aran.core.service.AccessDeniedException;
+import edu.upc.dtak.aran.core.util.RequestTrace;
 import org.jspecify.annotations.Nullable;
+import org.slf4j.MDC;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken;
 import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
+import org.springframework.web.servlet.HandlerExceptionResolver;
 
 /**
  * Resolves the tenant for each request and binds it as the active
@@ -41,9 +46,12 @@ import org.springframework.web.filter.OncePerRequestFilter;
 public class TenantResolutionFilter extends OncePerRequestFilter {
 
     private final CurrentUserResolver currentUser;
+    private final HandlerExceptionResolver exceptionResolver;
 
-    public TenantResolutionFilter(CurrentUserResolver currentUser) {
+    public TenantResolutionFilter(CurrentUserResolver currentUser,
+                                  @Qualifier("handlerExceptionResolver") HandlerExceptionResolver exceptionResolver) {
         this.currentUser = currentUser;
+        this.exceptionResolver = exceptionResolver;
     }
 
     @Override
@@ -52,15 +60,27 @@ public class TenantResolutionFilter extends OncePerRequestFilter {
             HttpServletResponse response,
             FilterChain filterChain) throws ServletException, IOException {
 
-        TenantContext tenant = resolveTenant();
-        if (tenant == null) {
+        AuthenticatedUser caller;
+        try {
+            caller = resolveCaller();
+        } catch (RuntimeException e) {
+            // The membership read needs the database; a lost one is the 503, not the container's 500.
+            if (FilterOutages.answered(exceptionResolver, request, response, e)) {
+                return;
+            }
+            throw e;
+        }
+        if (caller == null) {
             // No authenticated tenant on this request (e.g. public endpoint).
             filterChain.doFilter(request, response);
             return;
         }
 
+        // The acting user rides the MDC beside CorrelationIdFilter's id, so log lines name them
+        // and HttpLakeClient can send X-Actor-Id; a job submitted from here inherits both.
+        MDC.put(RequestTrace.ACTOR_ID_KEY, caller.userId().toString());
         try {
-            TenantContextHolder.runWith(tenant, () -> {
+            TenantContextHolder.runWith(caller.tenant(), () -> {
                 try {
                     filterChain.doFilter(request, response);
                 } catch (IOException | ServletException e) {
@@ -77,34 +97,35 @@ public class TenantResolutionFilter extends OncePerRequestFilter {
                 throw se;
             }
             throw new ServletException(cause);
+        } finally {
+            MDC.remove(RequestTrace.ACTOR_ID_KEY);
         }
     }
 
     /**
-     * The tenant this request acts within, or {@code null} if it has no authenticated caller.
+     * The caller this request acts as, and so the tenant it acts within, or {@code null} if it has
+     * no authenticated caller.
      *
      * <p><b>Both authentication paths bind.</b> This used to read the JWT's {@code tenant_id}
      * claim and return {@code null} for anything else — which meant every API-token request ran
-     * with the {@code ScopedValue} unbound, and {@code TenantFilterAspect} only enables
-     * Hibernate's tenant filter when it <em>is</em> bound. Endpoints that rely on the aspect
-     * rather than passing a tenant explicitly were therefore unfiltered for token callers. That
-     * was survivable while tokens were a rarity; the Python SDK and the JDBC endpoint made them a
-     * first-class path.
+     * with the {@code ScopedValue} unbound, and code that read the ambient tenant rather than
+     * taking one explicitly saw none for token callers. That was survivable while tokens were a
+     * rarity; the Python SDK and the JDBC endpoint made them a first-class path.
      *
      * <p>Resolution is delegated so there is exactly one answer to "which tenant is this": for a
      * token, the row the filter already resolved; for a JWT, the caller's membership.
      */
-    private @Nullable TenantContext resolveTenant() {
+    private @Nullable AuthenticatedUser resolveCaller() {
         var authentication = SecurityContextHolder.getContext().getAuthentication();
 
         if (authentication instanceof ApiTokenAuthentication apiToken) {
-            return new TenantContext(apiToken.user().tenantId().toString());
+            return apiToken.user();
         }
         if (!(authentication instanceof JwtAuthenticationToken)) {
             return null;
         }
         try {
-            return new TenantContext(currentUser.require().tenantId().toString());
+            return currentUser.require();
         } catch (AccessDeniedException | IllegalStateException e) {
             // A validated token whose owner has no membership. Binding nothing lets the request
             // continue to the endpoint, which answers 403 through the normal path — this filter

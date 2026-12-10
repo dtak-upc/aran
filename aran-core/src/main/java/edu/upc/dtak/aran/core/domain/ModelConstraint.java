@@ -37,9 +37,14 @@ public record ModelConstraint(
         Instant createdAt,
         String origin
 ) {
+    /** A person typed the expression in the constraints editor. */
+    public static final String MANUAL = "MANUAL";
+    /** Constraint discovery persisted it as an unenforced candidate; it can never be enforced. */
+    public static final String DISCOVERED = "DISCOVERED";
+
     public ModelConstraint {
         if (origin == null) {
-            origin = "MANUAL";
+            origin = MANUAL;
         }
     }
 }

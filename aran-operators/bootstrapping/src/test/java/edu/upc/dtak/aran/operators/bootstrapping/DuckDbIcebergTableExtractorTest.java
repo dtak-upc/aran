@@ -6,6 +6,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.sun.net.httpserver.HttpServer;
 import edu.upc.dtak.aran.core.domain.IcebergCatalogClient;
 import edu.upc.dtak.aran.core.domain.IcebergRestRepository;
+import edu.upc.dtak.aran.core.net.OutboundAddressGuard;
+import edu.upc.dtak.aran.core.testing.IcebergFixtureServer;
 import edu.upc.dtak.aran.core.util.DuckDbSession;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -30,8 +32,8 @@ import org.junit.jupiter.api.Test;
  * extractor bound only an S3 secret.
  *
  * <p>The server here is a stand-in that records the {@code Authorization} header of whatever the
- * real DuckDB {@code iceberg_scan} requests and refuses without the token; the copy then fails on
- * the stand-in's content either way, which is not what is under test.
+ * real DuckDB requests and refuses without the token; the check of the table's manifests before
+ * the copy then fails on the stand-in's content either way, which is not what is under test.
  */
 @DisplayName("DuckDbIcebergTableExtractor sends the catalog's bearer token for http(s) files")
 class DuckDbIcebergTableExtractorTest {
@@ -77,10 +79,10 @@ class DuckDbIcebergTableExtractorTest {
             }
 
             @Override public IcebergTable loadTable(IcebergRestRepository repository, String table) {
-                return new IcebergTable(metadataLocation, List.of());
+                return new IcebergTable(metadataLocation, List.of(), List.of(), List.of());
             }
         };
-        return new DuckDbIcebergTableExtractor(Optional.of(catalog));
+        return new DuckDbIcebergTableExtractor(Optional.of(catalog), new OutboundAddressGuard(false));
     }
 
     private static IcebergRestRepository repository(String token) {
@@ -96,11 +98,45 @@ class DuckDbIcebergTableExtractorTest {
 
         assertThatThrownBy(() -> extractorServing(location)
                 .extract(repository(TOKEN), "products.people", 64L << 20))
-                .hasMessageContaining("failed to copy Iceberg table 'products.people'")
+                .hasMessageContaining("Iceberg table 'products.people' cannot be read")
                 .hasMessageNotContaining(TOKEN);
 
         assertThat(authorizations).as("what DuckDB sent the file server").isNotEmpty()
                 .allMatch(("Bearer " + TOKEN)::equals);
+    }
+
+    @Test
+    @DisplayName("a stored catalog that now resolves to a link-local address is refused before the catalog is called")
+    void storedTargetScreenedAgain() {
+        IcebergRestRepository metadataEndpoint = new IcebergRestRepository(UUID.randomUUID(),
+                UUID.randomUUID(), UUID.randomUUID(), "other-aran", "",
+                "http://169.254.169.254/api/iceberg", "", TOKEN, "S3", "", "", "", "");
+        IcebergCatalogClient mustNotBeCalled = new IcebergCatalogClient() {
+            @Override public Map<String, String> config(IcebergRestRepository repository) {
+                throw new AssertionError("the catalog was called");
+            }
+            @Override public List<String> listTables(IcebergRestRepository repository) {
+                throw new AssertionError("the catalog was called");
+            }
+            @Override public IcebergTable loadTable(IcebergRestRepository repository, String table) {
+                throw new AssertionError("the catalog was called");
+            }
+        };
+
+        assertThatThrownBy(() -> new DuckDbIcebergTableExtractor(Optional.of(mustNotBeCalled),
+                new OutboundAddressGuard(false)).extract(metadataEndpoint, "products.people", 64L << 20))
+                .isInstanceOf(OutboundAddressGuard.BlockedHostException.class)
+                .hasMessageContaining("link-local");
+        assertThat(authorizations).isEmpty();
+    }
+
+    @Test
+    @DisplayName("a metadata location the catalog names at a link-local address is refused before DuckDB reads it")
+    void catalogNamedLocationScreened() {
+        assertThatThrownBy(() -> extractorServing("http://169.254.169.254/latest/v1.metadata.json")
+                .extract(repository(TOKEN), "products.people", 64L << 20))
+                .isInstanceOf(OutboundAddressGuard.BlockedHostException.class)
+                .hasMessageContaining("link-local");
     }
 
     @Test
@@ -111,8 +147,95 @@ class DuckDbIcebergTableExtractorTest {
 
         assertThatThrownBy(() -> extractorServing(location)
                 .extract(repository(""), "products.people", 64L << 20))
-                .hasMessageContaining("failed to copy Iceberg table 'products.people'");
+                .hasMessageContaining("Iceberg table 'products.people' cannot be read");
 
         assertThat(authorizations).isNotEmpty().allMatch("<none>"::equals);
+    }
+
+    @Test
+    @DisplayName("a metadata location on the local disk is refused before DuckDB reads it")
+    void localMetadataLocationRefused() throws Exception {
+        java.nio.file.Path local = java.nio.file.Files.createTempFile("aran-local-", ".metadata.json");
+        try {
+            assertThatThrownBy(() -> extractorServing(local.toUri().toString())
+                    .extract(repository(TOKEN), "products.people", 64L << 20))
+                    .isInstanceOf(OutboundAddressGuard.BlockedHostException.class)
+                    .hasMessageContaining("'products.people'")
+                    .hasMessageNotContaining(local.toString());
+        } finally {
+            java.nio.file.Files.deleteIfExists(local);
+        }
+    }
+
+    @Test
+    @DisplayName("a table whose metadata names a local manifest list is refused before DuckDB reads anything")
+    void localManifestListRefused() {
+        String location = "http://127.0.0.1:" + files.getAddress().getPort()
+                + "/api/iceberg/files/people/s1/metadata/v1.metadata.json";
+        IcebergCatalogClient catalog = new IcebergCatalogClient() {
+            @Override public Map<String, String> config(IcebergRestRepository repository) {
+                return Map.of();
+            }
+            @Override public List<String> listTables(IcebergRestRepository repository) {
+                return List.of("products.people");
+            }
+            @Override public IcebergTable loadTable(IcebergRestRepository repository, String table) {
+                return new IcebergTable(location, List.of(), List.of(),
+                        List.of("file:///etc/aran/snap-1.avro"));
+            }
+        };
+
+        assertThatThrownBy(() -> new DuckDbIcebergTableExtractor(Optional.of(catalog),
+                new OutboundAddressGuard(false)).extract(repository(TOKEN), "products.people", 64L << 20))
+                .isInstanceOf(OutboundAddressGuard.BlockedHostException.class)
+                .hasMessageContaining("'file'");
+        assertThat(authorizations).as("DuckDB read nothing").isEmpty();
+    }
+
+    @Test
+    @DisplayName("a table copies from under its own location; a data file its manifest places on another host is refused by DuckDB, in words that say why")
+    void copyConfinedToTheTablesLocation() throws Exception {
+        java.nio.file.Path tableDir = java.nio.file.Files.createTempDirectory("aran-extract-table-");
+        java.nio.file.Path otherDir = java.nio.file.Files.createTempDirectory("aran-extract-other-");
+        HttpServer table = IcebergFixtureServer.serve(tableDir);
+        HttpServer other = IcebergFixtureServer.serve(otherDir);
+        try {
+            Assumptions.assumeTrue(IcebergFixtureServer.hasFixtureLength(table)
+                    && IcebergFixtureServer.hasFixtureLength(other), "a five-digit port");
+            String base = IcebergFixtureServer.base(table);
+            String metadata = base + "/metadata/v1.metadata.json";
+            // The catalog's answer names the table's directory, as a real one's location does.
+            java.util.function.Function<String, DuckDbIcebergTableExtractor> serving = location ->
+                    new DuckDbIcebergTableExtractor(Optional.of(catalogAnswering(location, base)),
+                            new OutboundAddressGuard(false));
+
+            IcebergFixtureServer.publish(tableDir, base, base);
+            assertThat(serving.apply(metadata).extract(repository(""), "products.people", 64L << 20)
+                    .rowCount()).isEqualTo(3);
+
+            IcebergFixtureServer.publish(tableDir, base, IcebergFixtureServer.base(other));
+            IcebergFixtureServer.publishData(otherDir);
+            assertThatThrownBy(() -> serving.apply(metadata)
+                    .extract(repository(""), "products.people", 64L << 20))
+                    .hasMessageContaining(IcebergFixtureServer.base(other))
+                    .hasMessageContaining("only under the table's own location");
+        } finally {
+            table.stop(0);
+            other.stop(0);
+        }
+    }
+
+    private static IcebergCatalogClient catalogAnswering(String metadataLocation, String tableDirectory) {
+        return new IcebergCatalogClient() {
+            @Override public Map<String, String> config(IcebergRestRepository repository) {
+                return Map.of();
+            }
+            @Override public List<String> listTables(IcebergRestRepository repository) {
+                return List.of("products.people");
+            }
+            @Override public IcebergTable loadTable(IcebergRestRepository repository, String table) {
+                return new IcebergTable(metadataLocation, List.of(), List.of(tableDirectory), List.of());
+            }
+        };
     }
 }

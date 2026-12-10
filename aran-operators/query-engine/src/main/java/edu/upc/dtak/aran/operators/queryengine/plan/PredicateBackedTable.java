@@ -16,9 +16,9 @@ import java.util.List;
  * which is what {@link org.apache.calcite.plan.RelOptPredicateList} means.
  *
  * <p>{@link org.apache.calcite.rex.RexInputRef} ordinals index the table's own
- * {@code getRowType()} order, exactly as {@link ProfileBackedTable}'s do. {@link OqlPlanner}
- * guarantees this by planning the constraint over the same {@link AranSchema} the query will
- * plan over.
+ * {@code getRowType()} order, exactly as {@link ProfileBackedTable}'s do.
+ * {@link EnforcedConstraints#parse} guarantees this by planning the constraint over an
+ * {@link AranSchema} built from the same catalog the query will plan over.
  */
 interface PredicateBackedTable {
 

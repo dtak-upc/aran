@@ -80,7 +80,7 @@ public final class ConstraintRewriter {
                 String ident = expression.substring(start, i);
                 String iri = localNameToIri.get(ident);
                 if (iri != null) {
-                    out.append('"').append(iri.replace("\"", "\"\"")).append('"');
+                    out.append(Names.sqlIdentifier(iri));
                 } else {
                     out.append(ident);              // keyword / function / unknown — untouched
                 }

@@ -1,5 +1,7 @@
 package edu.upc.dtak.aran.app.web;
 
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.tags.Tag;
 import edu.upc.dtak.aran.app.identity.CurrentUserResolver;
 import edu.upc.dtak.aran.core.domain.AuditEvent;
 import edu.upc.dtak.aran.core.service.ApiTokenService;
@@ -31,6 +33,7 @@ import java.util.UUID;
  *
  * <p>No route takes a tenant id, because an owner only ever administers their own.
  */
+@Tag(name = "Organization")
 @RestController
 @RequestMapping("/api/tenant/admin")
 @NullMarked
@@ -55,6 +58,7 @@ public class TenantAdminController {
      * @param days the window every rate is measured over. Clamped to a year: a longer window
      *             is a reporting question, not a dashboard one, and would scan the whole table.
      */
+    @Operation(operationId = "getTenantOverview")
     @GetMapping("/overview")
     public TenantAdminOverviewService.Overview overview(
             @RequestParam(name = "days", defaultValue = "30") int days) {
@@ -62,6 +66,7 @@ public class TenantAdminController {
         return overview.overview(currentUser.require(), Duration.ofDays(clamped));
     }
 
+    @Operation(operationId = "listTenantTokens")
     @GetMapping("/tokens")
     public List<TenantAdminOverviewService.TokenSummary> tokens() {
         return overview.tokens(currentUser.require());
@@ -72,6 +77,7 @@ public class TenantAdminController {
      * away (audit J7-F8). Owner-gated and audited in {@link ApiTokenService#revokeAsOwner};
      * idempotent, so a second click answers 204 like the first.
      */
+    @Operation(operationId = "revokeTenantToken")
     @DeleteMapping("/tokens/{tokenId}")
     public ResponseEntity<Void> revokeToken(@PathVariable UUID tokenId) {
         tokens.revokeAsOwner(currentUser.require(), tokenId);
@@ -85,11 +91,13 @@ public class TenantAdminController {
      * are about to fill the disk, and yesterday's number is the wrong answer — especially right
      * after the upload that made them look.
      */
+    @Operation(operationId = "getTenantStorage")
     @GetMapping("/storage")
     public StorageService.StorageReport storage() {
         return storage.read(currentUser.require());
     }
 
+    @Operation(operationId = "listTenantActivity")
     @GetMapping("/activity")
     public List<AuditEvent> activity(@RequestParam(name = "limit", defaultValue = "50") int limit) {
         return overview.activity(currentUser.require(), limit);

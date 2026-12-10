@@ -12,6 +12,13 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 import java.util.Map;
 
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.ARTWORKS;
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.IARTIST;
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.P_DS1_AID;
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.P_DS2_ID;
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.P_NAME;
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.P_TITLE;
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.catalog;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -19,30 +26,6 @@ import static org.assertj.core.api.Assertions.assertThat;
  * the DuckDB views the executor materialises.
  */
 class AranSchemaTest {
-
-    private static final String NS  = "http://www.essi.upc.edu/DTIM/NextiaDI/";
-    private static final String SRC = NS + "source/";
-
-    private static final String ARTWORKS  = NS + "integration/Artworks";
-    private static final String IARTIST   = NS + "integration/IArtist";
-    private static final String P_TITLE   = NS + "integration/title";
-    private static final String P_NAME    = NS + "integration/name";
-    private static final String P_AID     = SRC + "ds1/CMOA/artist_id";
-    private static final String P_ID      = SRC + "ds2/Artist/id";
-    private static final String HAS_ARTIST = NS + "integration/hasArtist";
-
-    private MappingCatalog catalog() {
-        var artworks = new MappingCatalog.IntegratedClass(ARTWORKS, List.of(
-                new MappingCatalog.SourceView("ds1", "SELECT 1",
-                        Map.of(P_TITLE, "title", P_AID, "artist_id"))));
-        var iartist = new MappingCatalog.IntegratedClass(IARTIST, List.of(
-                new MappingCatalog.SourceView("ds2", "SELECT 1",
-                        Map.of(P_ID, "id", P_NAME, "name"))));
-        var join = new MappingCatalog.JoinProperty(HAS_ARTIST, ARTWORKS, IARTIST, P_AID, P_ID);
-        return new MappingCatalog(
-                Map.of(ARTWORKS, artworks, IARTIST, iartist),
-                List.of(join), List.of(), "v1");
-    }
 
     @Test
     void schemaContainsBothIntegratedClassTables() {
@@ -60,7 +43,7 @@ class AranSchemaTest {
         RelDataType rowType = table.getRowType(typeFactory);
 
         List<String> names = rowType.getFieldNames();
-        assertThat(names).contains(P_TITLE, P_AID);
+        assertThat(names).contains(P_TITLE, P_DS1_AID);
         rowType.getFieldList().forEach(f ->
                 assertThat(f.getType().getSqlTypeName())
                         .as("column %s should be VARCHAR", f.getName())
@@ -76,7 +59,7 @@ class AranSchemaTest {
         var typeFactory = new JavaTypeFactoryImpl();
         RelDataType rowType = table.getRowType(typeFactory);
 
-        assertThat(rowType.getFieldNames()).contains(P_ID, P_NAME);
+        assertThat(rowType.getFieldNames()).contains(P_DS2_ID, P_NAME);
     }
 
     @Test
@@ -88,6 +71,7 @@ class AranSchemaTest {
 
     // ── XSD-typed row types (Phase 2 Task 3) ──────────────────────────────────
 
+    private static final String NS     = "http://www.essi.upc.edu/DTIM/NextiaDI/";
     private static final String XSD    = "http://www.w3.org/2001/XMLSchema#";
     private static final String TYPED  = NS + "integration/Measurement";
     private static final String P_YEAR = NS + "integration/year";

@@ -1,19 +1,16 @@
 package edu.upc.dtak.aran.core.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import edu.upc.dtak.aran.core.domain.AuditedActor;
 import edu.upc.dtak.aran.core.domain.DatasetRepository;
-import edu.upc.dtak.aran.core.domain.GraphVersion;
 import edu.upc.dtak.aran.core.domain.IntegrationModel;
 import edu.upc.dtak.aran.core.domain.IntegrationRunStatus;
 import edu.upc.dtak.aran.core.domain.MappingKinds;
 import edu.upc.dtak.aran.core.domain.ModelMapping;
 import edu.upc.dtak.aran.core.domain.ModelSource;
 import edu.upc.dtak.aran.core.fake.InMemoryIntegrationModelRepository;
+import edu.upc.dtak.aran.core.fake.StubOperator;
 import edu.upc.dtak.aran.core.operator.Operator;
 import edu.upc.dtak.aran.core.operator.OperatorOrchestrator;
-import edu.upc.dtak.aran.core.operator.OperatorRequest;
-import edu.upc.dtak.aran.core.operator.OperatorResult;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
 import java.time.Instant;
 import java.util.List;
@@ -26,6 +23,7 @@ import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -59,21 +57,13 @@ class IntegrationModelServiceDetachDatasetTest {
 
     /** Minimal schema-integration stub: writes a draft and echoes empty applied-mapping ids. */
     private Operator stubOperator() {
-        return new Operator() {
-            @Override public String getOperatorId() { return "schema-integration"; }
-            @Override public String getDisplayName() { return "stub"; }
-            @Override public OperatorResult execute(OperatorRequest req) {
-                Model graph = ModelFactory.createDefaultModel();
-                graph.add(graph.createResource("urn:aran:schema"),
-                        graph.createProperty("http://www.essi.upc.edu/DTIM/NextiaDI/integrationModel"),
-                        req.parameters().get("modelId"));
-                GraphVersion draft = store.replaceDraft(tenant, graph, new AuditedActor(req.userId()));
-                return OperatorResult.success(Map.of(
-                        "draftVersionId", draft.id().toString(),
-                        "appliedMappingIds", "",
-                        "deferredMappingIds", ""));
-            }
-        };
+        return StubOperator.of("schema-integration", req -> {
+            Model graph = ModelFactory.createDefaultModel();
+            graph.add(graph.createResource("urn:aran:schema"),
+                    graph.createProperty("http://www.essi.upc.edu/DTIM/NextiaDI/integrationModel"),
+                    req.parameters().get("modelId"));
+            return StubOperator.draftWritten(store, tenant, req, graph);
+        });
     }
 
     private ModelMapping mapping(UUID modelId, String kind, String src, String tgt, String label) {
@@ -172,7 +162,7 @@ class IntegrationModelServiceDetachDatasetTest {
 
         service.promoteRun(tenant, projectId, runId, actor);
 
-        verify(dataProducts).markStaleForVersionChange(any(TenantContext.class));
+        verify(dataProducts).markStaleForVersionChange(any(TenantContext.class), eq(projectId));
     }
 
     @Test

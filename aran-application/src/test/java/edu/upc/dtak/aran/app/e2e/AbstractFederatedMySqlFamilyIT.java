@@ -1,7 +1,10 @@
 package edu.upc.dtak.aran.app.e2e;
 
 import edu.upc.dtak.aran.app.BaseIntegrationTest;
+import edu.upc.dtak.aran.app.testsupport.OperatorResults;
+import edu.upc.dtak.aran.app.testsupport.SourceGraphs;
 import edu.upc.dtak.aran.core.domain.AuditedActor;
+import edu.upc.dtak.aran.core.domain.ConnectionCause;
 import edu.upc.dtak.aran.core.domain.DataRepositoryRepository;
 import edu.upc.dtak.aran.core.domain.Dataset;
 import edu.upc.dtak.aran.core.domain.DatasetPreview;
@@ -9,10 +12,12 @@ import edu.upc.dtak.aran.core.domain.DatasetRepository;
 import edu.upc.dtak.aran.core.domain.DatasetStatus;
 import edu.upc.dtak.aran.core.domain.DriverDownloader;
 import edu.upc.dtak.aran.core.domain.GraphStore;
+import edu.upc.dtak.aran.core.domain.ParquetExtract;
 import edu.upc.dtak.aran.core.domain.ProductAccessMode;
 import edu.upc.dtak.aran.core.domain.ProductCatalog;
 import edu.upc.dtak.aran.core.domain.Project;
 import edu.upc.dtak.aran.core.domain.ProjectMember;
+import edu.upc.dtak.aran.core.domain.ProjectRole;
 import edu.upc.dtak.aran.core.domain.ProjectRepository;
 import edu.upc.dtak.aran.core.domain.RelationalDatabaseRepository;
 import edu.upc.dtak.aran.core.domain.TableExtractor;
@@ -38,7 +43,6 @@ import edu.upc.dtak.aran.operators.queryengine.MappingCatalog;
 import edu.upc.dtak.aran.operators.queryengine.MappingCatalogOperator;
 import edu.upc.dtak.aran.operators.queryengine.QueryEngineOperator;
 import edu.upc.dtak.aran.operators.schemaintegration.SchemaIntegrationOperator;
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -54,7 +58,6 @@ import java.util.Map;
 import java.util.UUID;
 import org.apache.jena.rdf.model.Model;
 import org.apache.jena.rdf.model.RDFNode;
-import org.apache.jena.rdf.model.Resource;
 import org.apache.jena.vocabulary.RDF;
 import org.apache.jena.vocabulary.RDFS;
 import org.apache.jena.vocabulary.XSD;
@@ -70,6 +73,12 @@ import org.testcontainers.containers.Container.ExecResult;
 import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
 
+import static edu.upc.dtak.aran.app.testsupport.OperatorResults.planShapeOf;
+import static edu.upc.dtak.aran.app.testsupport.OperatorResults.rowsOf;
+import static edu.upc.dtak.aran.app.testsupport.SourceGraphs.propertyIriOf;
+import static edu.upc.dtak.aran.app.testsupport.SourceGraphs.propertyNamed;
+import static edu.upc.dtak.aran.app.testsupport.SourceGraphs.sourceClassIriOf;
+import static edu.upc.dtak.aran.app.testsupport.SourceGraphs.wrapperSqlOf;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.assumeFalse;
@@ -209,7 +218,7 @@ abstract class AbstractFederatedMySqlFamilyIT extends BaseIntegrationTest {
         project = projects.save(ctx, new Project(
                 UUID.randomUUID(), tenantId, engine() + "-" + suffix, "", userId, Instant.now()));
         projects.addMember(ctx, new ProjectMember(
-                UUID.randomUUID(), project.id(), userId, Instant.now()));
+                UUID.randomUUID(), project.id(), userId, Instant.now(), ProjectRole.ADMIN));
         // "public" is what RegisterRepositoryDialog pre-fills for every engine, so it is what a
         // MySQL repository registered through the UI carries unless someone clears it.
         repository = (RelationalDatabaseRepository) repositories.save(ctx,
@@ -236,13 +245,55 @@ abstract class AbstractFederatedMySqlFamilyIT extends BaseIntegrationTest {
     }
 
     @Test
+    @DisplayName("a failed connection test names its cause and field against the real server")
+    void connectionTestNamesTheCause() throws Exception {
+        record Case(String user, String password, int port, String database, ConnectionCause cause,
+                    java.util.List<String> fields) { }
+        int closed;
+        try (var socket = new java.net.ServerSocket(0)) {
+            closed = socket.getLocalPort();
+        }
+        int port = source.getMappedPort(3306);
+        for (Case c : java.util.List.of(
+                new Case(USER, "wrong-pw-7", port, DATABASE, ConnectionCause.AUTHENTICATION,
+                        java.util.List.of("username", "password")),
+                // To a user who may not see every database, a missing one reads as access denied.
+                new Case(USER, PASSWORD, port, "nodb", ConnectionCause.PERMISSION_DENIED,
+                        java.util.List.of("database", "username")),
+                new Case("root", ROOT_PASSWORD, port, "nodb", ConnectionCause.DATABASE_NOT_FOUND,
+                        java.util.List.of("database")),
+                new Case(USER, PASSWORD, closed, DATABASE, ConnectionCause.CONNECTION_REFUSED,
+                        java.util.List.of("port", "host")))) {
+            var result = repositoryService.testConnection(caller, project.id(), new RelationalDatabaseRepository(
+                    UUID.randomUUID(), project.id(), repository.tenantId(), "variant", "", engine(),
+                    source.getHost(), c.port(), c.database(), c.user(), c.password(), "public", false));
+
+            assertThat(result.cause()).as(c.toString()).isEqualTo(c.cause());
+            assertThat(result.fields()).as(c.toString()).isEqualTo(c.fields());
+            assertThat(result.message() + " " + result.details()).as(c.toString())
+                    .doesNotContain(c.password()).doesNotContain("jdbc:");
+        }
+    }
+
+    @Test
+    @DisplayName("the Schema field is not a check here: the database is the schema, so a passing test counts its tables")
+    void connectionTestIgnoresTheSchemaField() {
+        var result = repositoryService.testConnection(caller, project.id(), new RelationalDatabaseRepository(
+                UUID.randomUUID(), project.id(), repository.tenantId(), "variant", "", engine(),
+                source.getHost(), source.getMappedPort(3306), DATABASE, USER, PASSWORD, "nosuch", false));
+
+        assertThat(result.success()).isTrue();
+        assertThat(result.message()).contains("Aran can list").endsWith(" here.");
+    }
+
+    @Test
     @DisplayName("a repository whose Schema field holds the pre-filled \"public\" previews its tables: the database is the schema")
     void previewIgnoresTheSchemaField() {
         // Both drivers ignore getTables' schemaPattern, so the scan lists the table whatever the
         // field says. A preview that then qualified with the field read `public`.`venue`, a
         // database that does not exist, and failed.
         assertThat(repository.schema()).isEqualTo("public");
-        assertThat(repositoryService.listAvailableDatasets(caller, project.id(), repository.id()))
+        assertThat(repositoryService.listAvailableDatasets(caller, project.id(), repository.id(), edu.upc.dtak.aran.core.identity.ProjectAccess.Need.READ))
                 .contains("venue");
 
         DatasetPreview preview =
@@ -259,7 +310,7 @@ abstract class AbstractFederatedMySqlFamilyIT extends BaseIntegrationTest {
     void jdbcExtractIgnoresTheSchemaField() {
         assertThat(repository.schema()).isEqualTo("public");
 
-        TableExtractor.Extracted extracted = tableExtractor.extract(repository, "venue", 10_000_000);
+        ParquetExtract extracted = tableExtractor.extract(repository, "venue", 10_000_000);
 
         assertThat(extracted.rowCount()).isEqualTo(2);
     }
@@ -359,7 +410,7 @@ abstract class AbstractFederatedMySqlFamilyIT extends BaseIntegrationTest {
         Promoted live = compileAndPromote();
         Model venueGraph = sourceGraphOf(live.venue());
 
-        OperatorResult verdict = queryEngine.execute(new OperatorRequest(
+        OperatorResult verdict = queryEngine.execute(projectRequest(
                 ctx.value(), userId, "verify-wrapper", Map.of(
                         "datasetId", live.venue().id().toString(),
                         "classIri", sourceClassIriOf(venueGraph),
@@ -398,7 +449,7 @@ abstract class AbstractFederatedMySqlFamilyIT extends BaseIntegrationTest {
                         + " FROM " + live.venueCls(),
                 userId, ProductAccessMode.VIRTUAL);
 
-        OperatorResult read = queryEngine.execute(new OperatorRequest(
+        OperatorResult read = queryEngine.execute(projectRequest(
                 ctx.value(), userId, "materialize-product-sql", Map.of(
                         "sql", "SELECT * FROM " + ProductCatalog.baseTableName(name))));
 
@@ -478,8 +529,7 @@ abstract class AbstractFederatedMySqlFamilyIT extends BaseIntegrationTest {
     }
 
     private Model sourceGraphOf(Dataset dataset) {
-        return graphStore.query(ctx, "CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <urn:aran:source:"
-                + dataset.id() + "> { ?s ?p ?o } }");
+        return SourceGraphs.sourceGraphOf(graphStore, ctx, dataset.id());
     }
 
     /** Column label → XSD range for every source property the bootstrap wrote. */
@@ -491,33 +541,6 @@ abstract class AbstractFederatedMySqlFamilyIT extends BaseIntegrationTest {
             out.add(Map.entry(label, range.asResource().getURI()));
         });
         return out;
-    }
-
-    private static String wrapperSqlOf(Model source) {
-        return source.listObjectsOfProperty(source.createProperty(
-                        "http://www.essi.upc.edu/DTIM/NextiaDI/wrapperSql"))
-                .toList().stream()
-                .map(node -> node.asLiteral().getString())
-                .findFirst()
-                .orElseThrow(() -> new AssertionError("no nx:wrapperSql on the source graph"));
-    }
-
-    private static String propertyIriOf(Model source, String column) {
-        return source.listResourcesWithProperty(RDFS.label, column)
-                .filterKeep(r -> source.contains(r, RDF.type, RDF.Property))
-                .toList().stream()
-                .map(Resource::getURI)
-                .findFirst()
-                .orElseThrow(() -> new AssertionError("no source property for column " + column));
-    }
-
-    private static String propertyNamed(MappingCatalog.IntegratedClass cls, String column) {
-        return cls.sources().stream()
-                .flatMap(sv -> sv.columnMap().entrySet().stream())
-                .filter(e -> Names.localName(e.getValue()).equalsIgnoreCase(column))
-                .map(e -> Names.localName(e.getKey()))
-                .findFirst()
-                .orElseThrow(() -> new AssertionError("no integrated property for column " + column));
     }
 
     /** The integrated names OQL has to spell for the venue ⇄ concert model. */
@@ -535,7 +558,7 @@ abstract class AbstractFederatedMySqlFamilyIT extends BaseIntegrationTest {
         assertThat(bootstrap(venue).success()).isTrue();
         assertThat(bootstrap(concert).success()).isTrue();
 
-        OperatorResult compiled = integration.execute(new OperatorRequest(
+        OperatorResult compiled = integration.execute(projectRequest(
                 ctx.value(), userId, "compile", Map.of(
                         "sourceDatasetIds",
                         om.writeValueAsString(List.of(venue.id().toString(), concert.id().toString())),
@@ -548,10 +571,10 @@ abstract class AbstractFederatedMySqlFamilyIT extends BaseIntegrationTest {
         assertThat(compiled.success())
                 .as("compile: %s / %s", compiled.errorCode(), compiled.errorMessage())
                 .isTrue();
-        graphStore.promote(ctx, UUID.fromString(compiled.data().get("draftVersionId")),
+        graphStore.promote(ctx, project.id(), UUID.fromString(compiled.data().get("draftVersionId")),
                 new AuditedActor(userId));
 
-        MappingCatalog catalog = catalogOperator.getCatalog(ctx);
+        MappingCatalog catalog = catalogOperator.getCatalog(ctx, project.id());
         MappingCatalog.JoinProperty edge = catalog.joinProperties().stream()
                 .filter(j -> Names.localName(j.iri()).equals("atVenue")).findFirst()
                 .orElseThrow(() -> new AssertionError("no atVenue edge"));
@@ -564,42 +587,19 @@ abstract class AbstractFederatedMySqlFamilyIT extends BaseIntegrationTest {
     }
 
     private OperatorResult runOql(String oql) {
-        OperatorResult result = queryEngine.execute(
-                new OperatorRequest(ctx.value(), userId, "run-oql", Map.of("oql", oql)));
-        assertThat(result.success())
-                .as("run-oql (%s): %s / %s", oql, result.errorCode(), result.errorMessage())
-                .isTrue();
-        return result;
-    }
-
-    private String planShapeOf(OperatorResult result) throws Exception {
-        return om.readTree(result.data().get("result")).get("planShapeText").asText();
-    }
-
-    private List<List<String>> rowsOf(OperatorResult result) throws Exception {
-        List<List<String>> rows = new ArrayList<>();
-        for (JsonNode row : om.readTree(result.data().get("result")).get("rows")) {
-            List<String> cells = new ArrayList<>();
-            for (JsonNode cell : row) {
-                cells.add(cell.asText());
-            }
-            rows.add(cells);
-        }
-        return rows;
-    }
-
-    /** The source class — what verify-wrapper's callers pass — is the wrapper's subject. */
-    private static String sourceClassIriOf(Model source) {
-        return source.listSubjectsWithProperty(source.createProperty(
-                        "http://www.essi.upc.edu/DTIM/NextiaDI/wrapperSql"))
-                .toList().stream()
-                .map(Resource::getURI)
-                .findFirst()
-                .orElseThrow(() -> new AssertionError("no nx:wrapperSql on the source graph"));
+        return OperatorResults.runOql(queryEngine, ctx, userId, project.id(), oql);
     }
 
     /** A MySQL string-literal body: backslash is an escape character there by default. */
     private static String mysqlLiteral(String value) {
         return value.replace("\\", "\\\\").replace("'", "''");
+    }
+
+    /** A request in this test's project: every engine and compile call names the project it reads. */
+    private OperatorRequest projectRequest(String tenantId, @org.jspecify.annotations.Nullable UUID userId,
+                                           String operation, Map<String, String> parameters) {
+        Map<String, String> withProject = new java.util.HashMap<>(parameters);
+        withProject.put("projectId", project.id().toString());
+        return new OperatorRequest(tenantId, userId, operation, withProject);
     }
 }

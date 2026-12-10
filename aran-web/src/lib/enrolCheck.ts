@@ -18,7 +18,7 @@ export function describeEnrolCheck(enrolledNow: number | undefined): EnrolCheck 
   if (enrolledNow === undefined) {
     return {
       kind: 'unknown',
-      message: 'The page stopped waiting for this enrolment, and the model could not be read to check '
+      message: 'The page stopped waiting for this enrollment, and the model could not be read to check '
         + 'whether it landed. Check again rather than enrolling again — while the first is still '
         + 'seeding, a second can collide with it; once it has landed, enrolling again changes nothing.',
     }

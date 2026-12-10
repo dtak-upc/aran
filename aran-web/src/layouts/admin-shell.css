@@ -31,6 +31,10 @@
   inset: 0;
   display: flex;
   flex-direction: column;
+  /* The declared minimum width (D1, lib/layout.ts): below it the shell scrolls sideways instead of
+     crushing the page. */
+  min-width: var(--app-min-width);
+  overflow-x: auto;
   /* Flat, and painted over the app's tinted gradient: the workspace has a violet
      wash that would undercut the whole point of the colour change. */
   background: var(--background);
@@ -168,18 +172,23 @@
   min-height: 0;
 }
 
-/* Labelled, not an icon rail: an admin surface is used occasionally, and a glyph
-   you see twice a month is a guessing game. */
-.admin-nav {
+/* The sidebar: the navigation above, the note at the foot. Labelled, not an icon rail: an admin
+   surface is used occasionally, and a glyph you see twice a month is a guessing game. */
+.admin-sidebar {
   width: 240px;
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
-  gap: 2px;
   padding: 18px 12px;
   border-right: 1px solid var(--border);
   background: color-mix(in srgb, var(--card) 45%, transparent);
   overflow-y: auto;
+}
+
+.admin-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
 .admin-nav-heading {
@@ -189,7 +198,7 @@
   font-weight: 700;
   letter-spacing: 0.18em;
   text-transform: uppercase;
-  color: color-mix(in srgb, var(--muted-foreground) 75%, transparent);
+  color: var(--muted-foreground);
 }
 
 .admin-nav-link {
@@ -234,4 +243,56 @@
   min-width: 0;
   overflow-y: auto;
   padding: 26px 30px 56px;
+}
+
+
+/* ── below 768 px (D1, J7-F22) ───────────────────────────────────────
+   An owner offboarding a compromised account from a phone: the 240 px sidebar left 150 px of
+   content and the top bar's three tracks overprinted one another. Here the top bar wraps onto a
+   second row, the navigation is a row of tabs that scrolls inside itself, the content takes the
+   width, and a table keeps scrolling inside its own box. The breakpoint is `BREAKPOINTS.drawer`
+   in lib/layout.ts. */
+@media (max-width: 767px) {
+  .admin-topbar {
+    display: flex;
+    flex-wrap: wrap;
+    height: auto;
+    min-height: 52px;
+    padding: 8px 12px;
+    gap: 8px 12px;
+  }
+  .admin-exit { order: 1; }
+  .admin-brand { order: 2; margin-left: auto; }
+  .admin-topbar-right {
+    order: 3;
+    width: 100%;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px 12px;
+  }
+  .admin-whoami { padding-left: 0; border-left: 0; }
+
+  .admin-main { flex-direction: column; }
+
+  .admin-sidebar {
+    width: auto;
+    padding: 8px 12px 10px;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+    overflow-y: visible;
+  }
+  .admin-nav {
+    flex-direction: row;
+    gap: 6px;
+    overflow-x: auto;
+    padding-bottom: 2px;
+  }
+  .admin-nav-heading { display: none; }
+  .admin-nav-link { flex: 0 0 auto; }
+  .admin-nav-note {
+    margin: 8px 0 0;
+    padding: 8px 2px 0;
+  }
+
+  .admin-content { padding: 16px 14px 40px; }
 }

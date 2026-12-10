@@ -2,7 +2,6 @@ package edu.upc.dtak.aran.operators.queryengine.plan;
 
 import edu.upc.dtak.aran.operators.queryengine.DuckDbExecutor;
 import edu.upc.dtak.aran.operators.queryengine.MappingCatalog;
-import edu.upc.dtak.aran.operators.queryengine.oql.OqlParser;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -12,6 +11,7 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 
+import static edu.upc.dtak.aran.operators.queryengine.plan.PlannerTestSupport.sql;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -24,11 +24,6 @@ class OqlPlannerNamesTest {
 
     private static final String INT = "http://ex.org/integration/";
     private static final String SRC = "http://ex.org/source/ord/";
-
-    private static String sql(MappingCatalog catalog, String oql) {
-        return PlanExecutor.toSqlFromOptimized(
-                PlanExecutor.optimize(new OqlPlanner(catalog).lower(OqlParser.parse(oql))));
-    }
 
     /**
      * A class bootstrapped from an e-commerce table: the class is {@code Order}, two columns are

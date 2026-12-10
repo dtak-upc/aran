@@ -42,6 +42,26 @@ import org.jspecify.annotations.Nullable;
  *                      against. It survives STALE and a failed refresh (the last good build is what
  *                      is still served), and is {@code null} for a product never built, a VIRTUAL
  *                      product (no build exists), and one last built before V47 recorded it
+ * @param buildProvenance what the last successful build actually read (UI Tier D6, V52): a JSON
+ *                      document {@code {planning, leaves[]}} — each dataset the plan read, live or
+ *                      from which lake copy and how old, and the planner's own account of whether it
+ *                      ran out of budget. Recorded by the build itself, because placement is decided
+ *                      per query and the copies move on, so it cannot be reconstructed later. Like
+ *                      {@code builtAgainstVersionId} it is the last <em>good</em> build's, survives
+ *                      STALE and a failed refresh, and is {@code null} for a product never built, a
+ *                      VIRTUAL product (every read recomputes; there is no build) and one last built
+ *                      before V52. A build that ran but could not record what it read stores
+ *                      {@link BuildProvenance#unavailableDocument} ({@code {"unavailable":true,
+ *                      "reason":…}}) instead — it replaces the previous build's account, which
+ *                      describes rows no longer served, and a page words it as "could not be
+ *                      recorded" where {@code null} reads "built before builds recorded this"
+ * @param originWorksheetId the saved worksheet the product was created from (W-B10, V48) — lineage,
+ *                      written once at creation and never updated (no update path, D12). The
+ *                      database sets it to null when that worksheet is deleted
+ *                      ({@code ON DELETE SET NULL}), so a product never points at nothing
+ * @param originTabId   the tab of that worksheet the query came from, written beside it. It
+ *                      outlives a deleted worksheet on purpose: a tab id with no worksheet reads
+ *                      "from a worksheet since deleted", which is still true provenance
  */
 @NullMarked
 public record DataProduct(
@@ -61,8 +81,38 @@ public record DataProduct(
         @Nullable String lastError,
         @Nullable UUID createdBy,
         Instant createdAt,
-        @Nullable UUID builtAgainstVersionId
+        @Nullable UUID builtAgainstVersionId,
+        @Nullable UUID originWorksheetId,
+        @Nullable String originTabId,
+        @Nullable String buildProvenance
 ) {
+
+    /** The shape before D6: a product with no recorded build provenance. */
+    public DataProduct(UUID id, UUID tenantId, UUID projectId, String name,
+                       @Nullable String description, String oql, UUID schemaVersionId,
+                       ProductAccessMode accessMode, DataProductStatus status,
+                       @Nullable String snapshotId, @Nullable Long rowCount,
+                       @Nullable String outputSchema, @Nullable Instant materializedAt,
+                       @Nullable String lastError, @Nullable UUID createdBy, Instant createdAt,
+                       @Nullable UUID builtAgainstVersionId, @Nullable UUID originWorksheetId,
+                       @Nullable String originTabId) {
+        this(id, tenantId, projectId, name, description, oql, schemaVersionId, accessMode, status,
+                snapshotId, rowCount, outputSchema, materializedAt, lastError, createdBy, createdAt,
+                builtAgainstVersionId, originWorksheetId, originTabId, null);
+    }
+
+    /** The shape before W-B10: a product with no recorded origin. */
+    public DataProduct(UUID id, UUID tenantId, UUID projectId, String name,
+                       @Nullable String description, String oql, UUID schemaVersionId,
+                       ProductAccessMode accessMode, DataProductStatus status,
+                       @Nullable String snapshotId, @Nullable Long rowCount,
+                       @Nullable String outputSchema, @Nullable Instant materializedAt,
+                       @Nullable String lastError, @Nullable UUID createdBy, Instant createdAt,
+                       @Nullable UUID builtAgainstVersionId) {
+        this(id, tenantId, projectId, name, description, oql, schemaVersionId, accessMode, status,
+                snapshotId, rowCount, outputSchema, materializedAt, lastError, createdBy, createdAt,
+                builtAgainstVersionId, null, null);
+    }
 
     /** The shape before UI-OD12: a product with no recorded build version. */
     public DataProduct(UUID id, UUID tenantId, UUID projectId, String name,
@@ -122,11 +172,23 @@ public record DataProduct(
                 createdBy, createdAt);
     }
 
+    /**
+     * This freshly drafted product, recording the worksheet tab it was created from (W-B10). Called
+     * once, at creation, before the first save: the columns are insert-only in the adapter, so a
+     * later call could not move a stored product's lineage even by mistake.
+     */
+    public DataProduct withOrigin(UUID worksheetId, @Nullable String tabId) {
+        return new DataProduct(id, tenantId, projectId, name, description, oql, schemaVersionId,
+                accessMode, status, snapshotId, rowCount, outputSchema, materializedAt, lastError,
+                createdBy, createdAt, builtAgainstVersionId, worksheetId, tabId, buildProvenance);
+    }
+
     /** This product with a new status, everything else untouched. */
     public DataProduct withStatus(DataProductStatus newStatus) {
         return new DataProduct(id, tenantId, projectId, name, description, oql, schemaVersionId,
                 accessMode, newStatus, snapshotId, rowCount, outputSchema, materializedAt,
-                lastError, createdBy, createdAt, builtAgainstVersionId);
+                lastError, createdBy, createdAt, builtAgainstVersionId, originWorksheetId, originTabId,
+                buildProvenance);
     }
 
     /**
@@ -139,9 +201,20 @@ public record DataProduct(
     public DataProduct materialized(String newSnapshotId, long newRowCount,
                                     @Nullable String newOutputSchema, Instant at,
                                     @Nullable UUID builtAgainst) {
+        return materialized(newSnapshotId, newRowCount, newOutputSchema, at, builtAgainst, null);
+    }
+
+    /**
+     * As above, recording what the build read ({@code provenance}, see the class's
+     * {@code buildProvenance}). It replaces the previous build's: a product is described by the
+     * build whose rows it serves.
+     */
+    public DataProduct materialized(String newSnapshotId, long newRowCount,
+                                    @Nullable String newOutputSchema, Instant at,
+                                    @Nullable UUID builtAgainst, @Nullable String provenance) {
         return new DataProduct(id, tenantId, projectId, name, description, oql, schemaVersionId,
                 accessMode, DataProductStatus.READY, newSnapshotId, newRowCount, newOutputSchema,
-                at, null, createdBy, createdAt, builtAgainst);
+                at, null, createdBy, createdAt, builtAgainst, originWorksheetId, originTabId, provenance);
     }
 
     /** As above, for a caller that cannot say which version it built against (fixtures): none is recorded. */
@@ -171,13 +244,14 @@ public record DataProduct(
         }
         return new DataProduct(id, tenantId, projectId, name, description, oql, schemaVersionId,
                 accessMode, DataProductStatus.READY, null, null, outputSchema, null, null,
-                createdBy, createdAt);
+                createdBy, createdAt, null, originWorksheetId, originTabId, null);
     }
 
     /** This product failed to materialize: FAILED carrying the error. */
     public DataProduct failed(String error) {
         return new DataProduct(id, tenantId, projectId, name, description, oql, schemaVersionId,
                 accessMode, DataProductStatus.FAILED, snapshotId, rowCount, outputSchema,
-                materializedAt, error, createdBy, createdAt, builtAgainstVersionId);
+                materializedAt, error, createdBy, createdAt, builtAgainstVersionId,
+                originWorksheetId, originTabId, buildProvenance);
     }
 }

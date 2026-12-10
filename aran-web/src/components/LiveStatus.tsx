@@ -24,5 +24,3 @@ export const LiveStatus: React.FC<{
     </p>
   );
 };
-
-export default LiveStatus;

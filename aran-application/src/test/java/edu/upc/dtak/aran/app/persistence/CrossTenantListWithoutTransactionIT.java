@@ -28,14 +28,11 @@ import static org.assertj.core.api.Assertions.assertThat;
  * The two tenant-scoped <em>list</em> queries, exercised the way the dashboard calls them:
  * with no transaction open (audit AUTH_IDENTITY-3).
  *
- * <p><b>Deliberately not {@code @Transactional}, and that is the entire point.</b>
- * {@code TenantFilterAspect} enables the Hibernate {@code tenantFilter} by unwrapping the shared
- * {@code EntityManager} to a {@code Session}; with {@code spring.jpa.open-in-view: false} and no
- * ambient transaction, that unwrap resolves against a throwaway {@code EntityManager} which is not
- * the one the following query runs on. {@code TenantIsolationIT} and {@code CrossTenantByIdIT} are
- * both {@code @Transactional}, so they can only ever demonstrate the case that works — a test
- * shaped like those would pass with the predicate missing.
- * {@code DashboardController.summary} is the production caller with no transaction.
+ * <p><b>Deliberately not {@code @Transactional}.</b> {@code DashboardController.summary} is the
+ * production caller with no transaction, and the session-level tenant filter the adapter once had
+ * besides its predicates could not be enabled on that path at all. {@code TenantIsolationIT} and
+ * {@code CrossTenantByIdIT} are both {@code @Transactional}; this one covers the path a request
+ * without a transaction takes.
  *
  * <p>The fixture makes two tenants share one parent id. Nothing in the schema forbids it:
  * {@code dataset.repository_id} references {@code data_repository(id)} and

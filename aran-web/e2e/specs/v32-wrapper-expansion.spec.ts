@@ -16,7 +16,7 @@ test.describe.configure({ mode: 'serial', timeout: 10 * 60 * 1000 });
  * V41: `verify-wrapper` once looked its class up with `cat.classes().get(classIri)`, but
  * `MappingCatalog.classes()` is keyed by the INTEGRATED class IRI while the endpoint (and the
  * Wrapper tab behind it) passes the SOURCE class IRI, so the lookup could never succeed.
- * `QueryEngineOperator.sourceViewFor` now resolves the integrated class that owns the
+ * `WrapperVerifier.sourceViewFor` now resolves the integrated class that owns the
  * `(datasetId, source class)` membership. The guard that remains is
  * `not.toContain('verify unavailable')` on a real reason: if the lookup failed again, the reason
  * would say exactly that while the badge still looked plausibly OPAQUE.
@@ -79,7 +79,7 @@ const unplannableOf = (projection: string) =>
  * the wrapper's rows", not "is this wrapper a projection of the snapshot" — and an aggregate is a
  * faithful expansion of itself, so it round-trips. What refuses it is
  * the STRUCTURAL gate, `WrapperExpansion.unrebuildablePart`, which verify now applies as well as
- * the planner: one shared definition, so the badge and `OqlPlanner.pushExpandedMember` cannot
+ * the planner: one shared definition, so the badge and `WrapperExpansion.pushExpandedMember` cannot
  * disagree. An earlier revision of this spec asserted the aggregate earned EXPANDED, which was
  * true before that gate reached verify.
  */
@@ -157,7 +157,6 @@ test('a wrapper save earns a real verdict: the projection is Optimizable, the un
 
   expect(unplannable.text).not.toBe(OPTIMIZABLE);
   expect(unplannable.text).toContain('Opaque — ');
-  expect(unplannable.text).not.toBe('Opaque — not yet verified');
   const reason = unplannable.title;
   expect(reason, 'an OPAQUE verdict must carry a reason a person can act on').not.toBeNull();
   // The badge now discriminates: this reason is about the WRAPPER, and the two saves no longer
@@ -216,7 +215,7 @@ test('a wrapper save earns a real verdict: the projection is Optimizable, the un
 });
 
 // Test 1 recompiles and promotes after the wrapper saves, so the graph carries the EXPANDED stamp,
-// and the compile tail re-verifies before stamping (IntegrationModelService.refreshWrapperVerdicts).
+// and the compile tail re-verifies before stamping (WrapperVerdicts.refreshWrapperVerdicts).
 // `src_` is therefore what this catalog must plan, not the opaque `u_` view.
 test('the promoted class plans through its wrapper\'s own src_ relation, and the rows survive it', async ({
   workbench,

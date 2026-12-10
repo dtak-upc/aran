@@ -56,7 +56,8 @@ class IcebergConnectorContractTest extends SourceConnectorContract {
                             new IcebergField("tenured", "boolean", false),
                             new IcebergField("hired_on", "date", false),
                             new IcebergField("seen_at", "timestamptz", false),
-                            new IcebergField("tags", "list", false)));
+                            new IcebergField("tags", "list", false)),
+                    List.of(), List.of());
         }
     }
 

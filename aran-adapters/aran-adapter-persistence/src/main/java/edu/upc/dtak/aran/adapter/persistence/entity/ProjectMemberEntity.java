@@ -1,7 +1,10 @@
 package edu.upc.dtak.aran.adapter.persistence.entity;
 
+import edu.upc.dtak.aran.core.domain.ProjectRole;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
+import jakarta.persistence.EnumType;
+import jakarta.persistence.Enumerated;
 import jakarta.persistence.Id;
 import jakarta.persistence.Table;
 import jakarta.persistence.UniqueConstraint;
@@ -14,17 +17,14 @@ import lombok.NoArgsConstructor;
 import lombok.Setter;
 
 /**
- * JPA entity for a project-member visibility row — counterpart of
- * {@code edu.upc.dtak.aran.core.domain.ProjectMember}.
+ * JPA entity for a project member and their role — counterpart of
+ * {@code edu.upc.dtak.aran.core.domain.ProjectMember}. {@code (project_id, user_id)} is unique.
  *
- * <p>This is the "Option A" explicit-visibility join: a user sees a project
- * only if a row here links them. {@code (project_id, user_id)} is unique.
- *
- * <p>Note this entity is <em>not</em> directly tenant-filtered — it has no
- * {@code tenant_id} column of its own. Tenant isolation reaches it
- * transitively: it is only ever queried by joining through {@link ProjectEntity},
- * which <em>is</em> filtered. Keeping the discriminator off the join table
- * avoids a denormalised column that could drift out of sync with its project.
+ * <p>Note this entity is <em>not</em> directly tenant-scoped — it has no
+ * {@code tenant_id} column of its own. Tenant isolation reaches it through its
+ * project: every query on it scopes it by {@link ProjectEntity}'s {@code tenant_id}.
+ * Keeping the discriminator off the join table avoids a denormalised column that
+ * could drift out of sync with its project.
  */
 @Entity
 @Table(
@@ -52,4 +52,9 @@ public class ProjectMemberEntity {
 
     @Column(name = "added_at", nullable = false, updatable = false)
     private Instant addedAt;
+
+    /** V55's CHECK limits it to the three names; validate does not compare CHECK constraints. */
+    @Enumerated(EnumType.STRING)
+    @Column(name = "role", nullable = false, length = 16)
+    private ProjectRole role;
 }

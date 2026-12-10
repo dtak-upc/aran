@@ -1,0 +1,504 @@
+[
+  {
+    "source": "start example (plain): Rows of IPaper",
+    "oql": "SELECT IPaper.* FROM IPaper",
+    "classes": [
+      "IPaper"
+    ]
+  },
+  {
+    "source": "start example (plain): Rows of IPaper → Format",
+    "oql": "SELECT IPaper.*\nFROM IPaper",
+    "classes": [
+      "IPaper"
+    ]
+  },
+  {
+    "source": "start example (plain): IPaper with Int_researchers, over hasAuthor",
+    "oql": "SELECT IPaper.title, Int_researchers.full_name\nFROM IPaper -[hasAuthor]-> Int_researchers",
+    "classes": [
+      "IPaper",
+      "Int_researchers"
+    ]
+  },
+  {
+    "source": "start example (plain): Most common title in IPaper",
+    "oql": "SELECT IPaper.title, COUNT(*) AS n\nFROM IPaper\nGROUP BY IPaper.title\nORDER BY n DESC\nLIMIT 10",
+    "classes": [
+      "IPaper"
+    ]
+  },
+  {
+    "source": "completion (plain): IPaper.title",
+    "oql": "SELECT IPaper.title FROM IPaper",
+    "classes": [
+      "IPaper"
+    ]
+  },
+  {
+    "source": "completion (plain): IPaper.title → Format",
+    "oql": "SELECT IPaper.title\nFROM IPaper",
+    "classes": [
+      "IPaper"
+    ]
+  },
+  {
+    "source": "completion (plain): IPaper.year",
+    "oql": "SELECT IPaper.year FROM IPaper",
+    "classes": [
+      "IPaper"
+    ]
+  },
+  {
+    "source": "completion (plain): IPaper.year → Format",
+    "oql": "SELECT IPaper.year\nFROM IPaper",
+    "classes": [
+      "IPaper"
+    ]
+  },
+  {
+    "source": "completion (plain): IPaper.venue",
+    "oql": "SELECT IPaper.venue FROM IPaper",
+    "classes": [
+      "IPaper"
+    ]
+  },
+  {
+    "source": "completion (plain): IPaper.venue → Format",
+    "oql": "SELECT IPaper.venue\nFROM IPaper",
+    "classes": [
+      "IPaper"
+    ]
+  },
+  {
+    "source": "completion (plain): Int_researchers.full_name",
+    "oql": "SELECT Int_researchers.full_name FROM Int_researchers",
+    "classes": [
+      "Int_researchers"
+    ]
+  },
+  {
+    "source": "completion (plain): Int_researchers.full_name → Format",
+    "oql": "SELECT Int_researchers.full_name\nFROM Int_researchers",
+    "classes": [
+      "Int_researchers"
+    ]
+  },
+  {
+    "source": "completion (plain): Int_researchers.affiliation",
+    "oql": "SELECT Int_researchers.affiliation FROM Int_researchers",
+    "classes": [
+      "Int_researchers"
+    ]
+  },
+  {
+    "source": "completion (plain): Int_researchers.affiliation → Format",
+    "oql": "SELECT Int_researchers.affiliation\nFROM Int_researchers",
+    "classes": [
+      "Int_researchers"
+    ]
+  },
+  {
+    "source": "completion (plain): -[hasAuthor]->",
+    "oql": "SELECT IPaper.* FROM IPaper -[hasAuthor]-> Int_researchers",
+    "classes": [
+      "IPaper",
+      "Int_researchers"
+    ]
+  },
+  {
+    "source": "completion (plain): -[hasAuthor]-> → Format",
+    "oql": "SELECT IPaper.*\nFROM IPaper -[hasAuthor]-> Int_researchers",
+    "classes": [
+      "IPaper",
+      "Int_researchers"
+    ]
+  },
+  {
+    "source": "start example (awkward): Rows of Order",
+    "oql": "SELECT \"Order\".* FROM \"Order\"",
+    "classes": [
+      "Order"
+    ]
+  },
+  {
+    "source": "start example (awkward): Rows of Order → Format",
+    "oql": "SELECT \"Order\".*\nFROM \"Order\"",
+    "classes": [
+      "Order"
+    ]
+  },
+  {
+    "source": "start example (awkward): Order with my class, over placed by",
+    "oql": "SELECT \"Order\".\"select\", \"my class\".\"from\"\nFROM \"Order\" -[\"placed by\"]-> \"my class\"",
+    "classes": [
+      "Order",
+      "my class"
+    ]
+  },
+  {
+    "source": "start example (awkward): Most common select in Order",
+    "oql": "SELECT \"Order\".\"select\", COUNT(*) AS n\nFROM \"Order\"\nGROUP BY \"Order\".\"select\"\nORDER BY n DESC\nLIMIT 10",
+    "classes": [
+      "Order"
+    ]
+  },
+  {
+    "source": "completion (awkward): Order.select",
+    "oql": "SELECT \"Order\".\"select\" FROM \"Order\"",
+    "classes": [
+      "Order"
+    ]
+  },
+  {
+    "source": "completion (awkward): Order.select → Format",
+    "oql": "SELECT \"Order\".\"select\"\nFROM \"Order\"",
+    "classes": [
+      "Order"
+    ]
+  },
+  {
+    "source": "completion (awkward): Order.first-name",
+    "oql": "SELECT \"Order\".\"first-name\" FROM \"Order\"",
+    "classes": [
+      "Order"
+    ]
+  },
+  {
+    "source": "completion (awkward): Order.first-name → Format",
+    "oql": "SELECT \"Order\".\"first-name\"\nFROM \"Order\"",
+    "classes": [
+      "Order"
+    ]
+  },
+  {
+    "source": "completion (awkward): Order.total",
+    "oql": "SELECT \"Order\".total FROM \"Order\"",
+    "classes": [
+      "Order"
+    ]
+  },
+  {
+    "source": "completion (awkward): Order.total → Format",
+    "oql": "SELECT \"Order\".total\nFROM \"Order\"",
+    "classes": [
+      "Order"
+    ]
+  },
+  {
+    "source": "completion (awkward): my class.from",
+    "oql": "SELECT \"my class\".\"from\" FROM \"my class\"",
+    "classes": [
+      "my class"
+    ]
+  },
+  {
+    "source": "completion (awkward): my class.from → Format",
+    "oql": "SELECT \"my class\".\"from\"\nFROM \"my class\"",
+    "classes": [
+      "my class"
+    ]
+  },
+  {
+    "source": "completion (awkward): my class.a\"quote",
+    "oql": "SELECT \"my class\".\"a\"\"quote\" FROM \"my class\"",
+    "classes": [
+      "my class"
+    ]
+  },
+  {
+    "source": "completion (awkward): my class.a\"quote → Format",
+    "oql": "SELECT \"my class\".\"a\"\"quote\"\nFROM \"my class\"",
+    "classes": [
+      "my class"
+    ]
+  },
+  {
+    "source": "completion (awkward): -[placed by]->",
+    "oql": "SELECT \"Order\".* FROM \"Order\" -[\"placed by\"]-> \"my class\"",
+    "classes": [
+      "Order",
+      "my class"
+    ]
+  },
+  {
+    "source": "completion (awkward): -[placed by]-> → Format",
+    "oql": "SELECT \"Order\".*\nFROM \"Order\" -[\"placed by\"]-> \"my class\"",
+    "classes": [
+      "Order",
+      "my class"
+    ]
+  },
+  {
+    "source": "start example (chain): Rows of Int_acm",
+    "oql": "SELECT Int_acm.* FROM Int_acm",
+    "classes": [
+      "Int_acm"
+    ]
+  },
+  {
+    "source": "start example (chain): Rows of Int_acm → Format",
+    "oql": "SELECT Int_acm.*\nFROM Int_acm",
+    "classes": [
+      "Int_acm"
+    ]
+  },
+  {
+    "source": "start example (chain): Int_acm with Int_researchers, over hasAuthor",
+    "oql": "SELECT Int_acm.title, Int_researchers.full_name\nFROM Int_acm -[hasAuthor]-> Int_researchers",
+    "classes": [
+      "Int_acm",
+      "Int_researchers"
+    ]
+  },
+  {
+    "source": "start example (chain): Most common title in Int_acm",
+    "oql": "SELECT Int_acm.title, COUNT(*) AS n\nFROM Int_acm\nGROUP BY Int_acm.title\nORDER BY n DESC\nLIMIT 10",
+    "classes": [
+      "Int_acm"
+    ]
+  },
+  {
+    "source": "completion (chain): Int_acm.title",
+    "oql": "SELECT Int_acm.title FROM Int_acm",
+    "classes": [
+      "Int_acm"
+    ]
+  },
+  {
+    "source": "completion (chain): Int_acm.title → Format",
+    "oql": "SELECT Int_acm.title\nFROM Int_acm",
+    "classes": [
+      "Int_acm"
+    ]
+  },
+  {
+    "source": "completion (chain): Int_researchers.full_name",
+    "oql": "SELECT Int_researchers.full_name FROM Int_researchers",
+    "classes": [
+      "Int_researchers"
+    ]
+  },
+  {
+    "source": "completion (chain): Int_researchers.full_name → Format",
+    "oql": "SELECT Int_researchers.full_name\nFROM Int_researchers",
+    "classes": [
+      "Int_researchers"
+    ]
+  },
+  {
+    "source": "completion (chain): Int_researchers.affiliation_ref",
+    "oql": "SELECT Int_researchers.affiliation_ref FROM Int_researchers",
+    "classes": [
+      "Int_researchers"
+    ]
+  },
+  {
+    "source": "completion (chain): Int_researchers.affiliation_ref → Format",
+    "oql": "SELECT Int_researchers.affiliation_ref\nFROM Int_researchers",
+    "classes": [
+      "Int_researchers"
+    ]
+  },
+  {
+    "source": "completion (chain): Int_affiliations.country",
+    "oql": "SELECT Int_affiliations.country FROM Int_affiliations",
+    "classes": [
+      "Int_affiliations"
+    ]
+  },
+  {
+    "source": "completion (chain): Int_affiliations.country → Format",
+    "oql": "SELECT Int_affiliations.country\nFROM Int_affiliations",
+    "classes": [
+      "Int_affiliations"
+    ]
+  },
+  {
+    "source": "completion (chain): -[hasAuthor]->",
+    "oql": "SELECT Int_acm.* FROM Int_acm -[hasAuthor]-> Int_researchers",
+    "classes": [
+      "Int_acm",
+      "Int_researchers"
+    ]
+  },
+  {
+    "source": "completion (chain): -[hasAuthor]-> → Format",
+    "oql": "SELECT Int_acm.*\nFROM Int_acm -[hasAuthor]-> Int_researchers",
+    "classes": [
+      "Int_acm",
+      "Int_researchers"
+    ]
+  },
+  {
+    "source": "completion (chain): -[hasAffiliation]->",
+    "oql": "SELECT Int_researchers.* FROM Int_researchers -[hasAffiliation]-> Int_affiliations",
+    "classes": [
+      "Int_researchers",
+      "Int_affiliations"
+    ]
+  },
+  {
+    "source": "completion (chain): -[hasAffiliation]-> → Format",
+    "oql": "SELECT Int_researchers.*\nFROM Int_researchers -[hasAffiliation]-> Int_affiliations",
+    "classes": [
+      "Int_researchers",
+      "Int_affiliations"
+    ]
+  },
+  {
+    "source": "path tool (plain): IPaper → Int_researchers",
+    "oql": "SELECT IPaper.*\nFROM IPaper -[hasAuthor]-> Int_researchers",
+    "classes": [
+      "IPaper",
+      "Int_researchers"
+    ]
+  },
+  {
+    "source": "path tool (plain): Int_researchers → IPaper",
+    "oql": "SELECT Int_researchers.*\nFROM Int_researchers -[hasAuthor]-> IPaper",
+    "classes": [
+      "Int_researchers",
+      "IPaper"
+    ]
+  },
+  {
+    "source": "path tool (awkward): Order → my class",
+    "oql": "SELECT \"Order\".*\nFROM \"Order\" -[\"placed by\"]-> \"my class\"",
+    "classes": [
+      "Order",
+      "my class"
+    ]
+  },
+  {
+    "source": "path tool (awkward): my class → Order",
+    "oql": "SELECT \"my class\".*\nFROM \"my class\" -[\"placed by\"]-> \"Order\"",
+    "classes": [
+      "my class",
+      "Order"
+    ]
+  },
+  {
+    "source": "path tool (chain): Int_acm → Int_researchers",
+    "oql": "SELECT Int_acm.*\nFROM Int_acm -[hasAuthor]-> Int_researchers",
+    "classes": [
+      "Int_acm",
+      "Int_researchers"
+    ]
+  },
+  {
+    "source": "path tool (chain): Int_acm → Int_affiliations",
+    "oql": "SELECT Int_acm.*\nFROM Int_acm -[hasAuthor]-> Int_researchers -[hasAffiliation]-> Int_affiliations",
+    "classes": [
+      "Int_acm",
+      "Int_researchers",
+      "Int_affiliations"
+    ]
+  },
+  {
+    "source": "path tool (chain): Int_acm → Int_affiliations → Format",
+    "oql": "SELECT Int_acm.*\nFROM Int_acm\n  -[hasAuthor]-> Int_researchers\n  -[hasAffiliation]-> Int_affiliations",
+    "classes": [
+      "Int_acm",
+      "Int_researchers",
+      "Int_affiliations"
+    ]
+  },
+  {
+    "source": "path tool (chain): Int_researchers → Int_acm",
+    "oql": "SELECT Int_researchers.*\nFROM Int_researchers -[hasAuthor]-> Int_acm",
+    "classes": [
+      "Int_researchers",
+      "Int_acm"
+    ]
+  },
+  {
+    "source": "path tool (chain): Int_researchers → Int_affiliations",
+    "oql": "SELECT Int_researchers.*\nFROM Int_researchers -[hasAffiliation]-> Int_affiliations",
+    "classes": [
+      "Int_researchers",
+      "Int_affiliations"
+    ]
+  },
+  {
+    "source": "path tool (chain): Int_affiliations → Int_acm",
+    "oql": "SELECT Int_affiliations.*\nFROM Int_affiliations -[hasAffiliation]-> Int_researchers -[hasAuthor]-> Int_acm",
+    "classes": [
+      "Int_affiliations",
+      "Int_researchers",
+      "Int_acm"
+    ]
+  },
+  {
+    "source": "path tool (chain): Int_affiliations → Int_acm → Format",
+    "oql": "SELECT Int_affiliations.*\nFROM Int_affiliations\n  -[hasAffiliation]-> Int_researchers\n  -[hasAuthor]-> Int_acm",
+    "classes": [
+      "Int_affiliations",
+      "Int_researchers",
+      "Int_acm"
+    ]
+  },
+  {
+    "source": "path tool (chain): Int_affiliations → Int_researchers",
+    "oql": "SELECT Int_affiliations.*\nFROM Int_affiliations -[hasAffiliation]-> Int_researchers",
+    "classes": [
+      "Int_affiliations",
+      "Int_researchers"
+    ]
+  },
+  {
+    "source": "builder: one class, every property",
+    "oql": "SELECT IPaper.*\nFROM IPaper",
+    "classes": [
+      "IPaper"
+    ]
+  },
+  {
+    "source": "builder: a join, picked fields, OR-groups with an escaped quote, DISTINCT, ORDER BY",
+    "oql": "SELECT DISTINCT IPaper.title, Int_researchers.full_name\nFROM IPaper -[hasAuthor]-> Int_researchers\nWHERE Int_researchers.affiliation = 'O''Brien Lab'\n  AND IPaper.year >= 2023\n  OR IPaper.venue IS NULL\nORDER BY IPaper.title ASC",
+    "classes": [
+      "IPaper",
+      "Int_researchers"
+    ]
+  },
+  {
+    "source": "builder: an aggregate per group, COUNT(*) AS n, HAVING and ORDER BY an alias",
+    "oql": "SELECT IPaper.venue, MAX(IPaper.year) AS max_year, COUNT(*) AS n\nFROM IPaper\nGROUP BY IPaper.venue\nHAVING COUNT(*) > 5\nORDER BY n DESC",
+    "classes": [
+      "IPaper"
+    ]
+  },
+  {
+    "source": "builder: typed literals: a date, a date-time from a picker, a boolean, a decimal",
+    "oql": "SELECT IPaper.title\nFROM IPaper\nWHERE IPaper.published >= '2024-03-01'\n  AND IPaper.indexed_at < '2024-03-01 09:30:00'\n  OR IPaper.open_access = TRUE\n  AND IPaper.score > 9.5",
+    "classes": [
+      "IPaper"
+    ]
+  },
+  {
+    "source": "builder: a star path from its anchor, one hop against its property's direction (W-B8)",
+    "oql": "SELECT Int_affiliations.country, COUNT(*) AS n\nFROM Int_researchers -[hasAuthor]-> Int_acm -[hasAffiliation]-> Int_affiliations\nGROUP BY Int_affiliations.country\nORDER BY n DESC",
+    "classes": [
+      "Int_researchers",
+      "Int_acm",
+      "Int_affiliations"
+    ]
+  },
+  {
+    "source": "builder: a star path from its anchor, one hop against its property's direction (W-B8) → Format",
+    "oql": "SELECT Int_affiliations.country, COUNT(*) AS n\nFROM Int_researchers\n  -[hasAuthor]-> Int_acm\n  -[hasAffiliation]-> Int_affiliations\nGROUP BY Int_affiliations.country\nORDER BY n DESC",
+    "classes": [
+      "Int_researchers",
+      "Int_acm",
+      "Int_affiliations"
+    ]
+  },
+  {
+    "source": "builder: awkward names: keyword-spelled, dashed, spaced and quoted",
+    "oql": "SELECT Order.\"first-name\", Order.select, \"my class\".\"a\"\"quote\"\nFROM Order -[\"placed by\"]-> \"my class\"\nWHERE Order.total < 10",
+    "classes": [
+      "Order",
+      "my class"
+    ]
+  }
+]

@@ -20,9 +20,6 @@ import org.jspecify.annotations.NullMarked;
 @NullMarked
 public interface IcebergTableExtractor {
 
-    /** Parquet bytes and how many rows are in them. */
-    record Extracted(byte[] parquet, long rowCount) {}
-
     /**
      * Copy {@code tableIdentifier}'s current snapshot out of {@code repository}'s catalog into
      * parquet.
@@ -33,5 +30,5 @@ public interface IcebergTableExtractor {
      * @param maxBytes        ceiling on the parquet produced; over it, the copy is abandoned rather
      *                        than held whole in the backend heap
      */
-    Extracted extract(IcebergRestRepository repository, String tableIdentifier, long maxBytes);
+    ParquetExtract extract(IcebergRestRepository repository, String tableIdentifier, long maxBytes);
 }

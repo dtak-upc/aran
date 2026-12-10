@@ -2,17 +2,14 @@ package edu.upc.dtak.aran.operators.bootstrapping;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.sql.Connection;
-import java.sql.DriverManager;
-import java.sql.ResultSet;
-import java.sql.Statement;
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 
+import static edu.upc.dtak.aran.core.testing.ParquetFiles.columnNames;
+import static edu.upc.dtak.aran.core.testing.ParquetFiles.rowCount;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -56,42 +53,13 @@ class RealSingerTapTest {
         Path parquet = runner.run(command, stream, Duration.ofMinutes(2));
         try {
             assertThat(parquet).exists();
-            List<String> columns = columnsIn(parquet);
+            List<String> columns = columnNames(parquet);
             assertThat(columns)
                     .describedAs("a parquet with no columns would bootstrap into an unqueryable class")
                     .isNotEmpty();
-            assertThat(rowsIn(parquet)).isPositive();
+            assertThat(rowCount(parquet)).isPositive();
         } finally {
             Files.deleteIfExists(parquet);
         }
-    }
-
-    private static long rowsIn(Path parquet) throws Exception {
-        try (ResultSet rs = query("SELECT count(*) FROM read_parquet('" + esc(parquet) + "')")) {
-            rs.next();
-            return rs.getLong(1);
-        }
-    }
-
-    private static List<String> columnsIn(Path parquet) throws Exception {
-        List<String> names = new ArrayList<>();
-        try (ResultSet rs = query("DESCRIBE SELECT * FROM read_parquet('" + esc(parquet) + "')")) {
-            while (rs.next()) {
-                names.add(rs.getString("column_name"));
-            }
-        }
-        return names;
-    }
-
-    private static ResultSet query(String sql) throws Exception {
-        Class.forName("org.duckdb.DuckDBDriver");
-        Connection conn = DriverManager.getConnection("jdbc:duckdb:");
-        Statement stmt = conn.createStatement();
-        stmt.closeOnCompletion();
-        return stmt.executeQuery(sql);
-    }
-
-    private static String esc(Path path) {
-        return path.toAbsolutePath().toString().replace("'", "''");
     }
 }

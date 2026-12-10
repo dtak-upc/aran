@@ -8,6 +8,7 @@ import edu.upc.dtak.aran.core.domain.LicenseStatus;
 import edu.upc.dtak.aran.core.domain.Membership;
 import edu.upc.dtak.aran.core.domain.Project;
 import edu.upc.dtak.aran.core.domain.ProjectMember;
+import edu.upc.dtak.aran.core.domain.ProjectRole;
 import edu.upc.dtak.aran.core.domain.TenantRole;
 import edu.upc.dtak.aran.core.domain.User;
 import edu.upc.dtak.aran.core.fake.InMemoryApiTokenRepository;
@@ -376,7 +377,7 @@ class TenantMemberServiceTest {
             projects.save(tenant(), new Project(projectId, TENANT, "papers", "", owner.userId(),
                     Instant.EPOCH, "#000", "PRIVATE", "ACTIVE", 0));
             projects.addMember(tenant(), new ProjectMember(UUID.randomUUID(), projectId, userId,
-                    Instant.EPOCH));
+                    Instant.EPOCH, ProjectRole.ADMIN));
 
             service.removeMember(owner, userId);
             service.createMember(owner, "x@upc.edu", "X", TenantRole.MEMBER);
@@ -436,7 +437,8 @@ class TenantMemberServiceTest {
 
             assertThatThrownBy(() -> service.createMember(owner, "marta@x.com", "Marta",
                     TenantRole.MEMBER))
-                    .isInstanceOf(MemberConflictException.class)
+                    .isInstanceOfSatisfying(ConflictException.class, e -> assertThat(e.errorCode())
+                            .isEqualTo(ConflictException.NOT_REMOVED_FROM_THIS_ORGANIZATION))
                     .hasMessageContaining("was not removed from this organization");
             assertThat(tenants.findMembership(marta.id(), TENANT)).isEmpty();
             assertThat(idp.enabled).isEmpty();
@@ -453,7 +455,8 @@ class TenantMemberServiceTest {
 
             assertThatThrownBy(() -> service.createMember(owner, "w@upc.edu", "W",
                     TenantRole.MEMBER))
-                    .isInstanceOf(MemberConflictException.class);
+                    .isInstanceOfSatisfying(ConflictException.class, e -> assertThat(e.errorCode())
+                            .isEqualTo(ConflictException.NOT_REMOVED_FROM_THIS_ORGANIZATION));
             assertThat(tenants.findMembership(walkIn.id(), TENANT)).isEmpty();
             assertThat(idp.enabled).isEmpty();
         }
@@ -477,12 +480,12 @@ class TenantMemberServiceTest {
         void alreadyAMember() {
             service.createMember(owner, "x@upc.edu", "X", TenantRole.MEMBER);
 
-            // A3's requireNotAlreadyMember answers first, as ConflictException ALREADY_A_MEMBER —
-            // the errorCode the SPA's memberCreateOutcome reads; A8's MemberConflictException
-            // covers the cross-tenant and removed-elsewhere cases (V86).
+            // A3's requireNotAlreadyMember answers first, as ALREADY_A_MEMBER; the cross-tenant
+            // and removed-elsewhere cases are refused later, each with its own code (J6-25).
             assertThatThrownBy(() -> service.createMember(owner, "x@upc.edu", "X",
                     TenantRole.MEMBER))
-                    .isInstanceOf(ConflictException.class)
+                    .isInstanceOfSatisfying(ConflictException.class, e -> assertThat(e.errorCode())
+                            .isEqualTo(ConflictException.ALREADY_A_MEMBER))
                     .hasMessageContaining("already a member");
             assertThat(idp.created).hasSize(1);
         }
@@ -498,9 +501,29 @@ class TenantMemberServiceTest {
 
             assertThatThrownBy(() -> service.createMember(owner, "s@x.com", "S",
                     TenantRole.MEMBER))
-                    .isInstanceOf(MemberConflictException.class)
+                    .isInstanceOfSatisfying(ConflictException.class, e -> assertThat(e.errorCode())
+                            .isEqualTo(ConflictException.MEMBER_OF_ANOTHER_ORGANIZATION))
                     .hasMessageContaining("another organization");
             assertThat(tenants.findMembership(stranger.id(), TENANT)).isEmpty();
+            assertThat(idp.enabled).isEmpty();
+        }
+
+        @Test
+        @DisplayName("a member Aran knows under another email is ALREADY_A_MEMBER once the provider names them (J6-25)")
+        void memberKnownUnderAnotherEmail() {
+            // Aran's row says "old@upc.edu", so the email pre-check passes; the provider's account
+            // for "new@upc.edu" is the same person, already a member here.
+            User known = users.save(new User(UUID.randomUUID(), "k-sub", "old@upc.edu", "K",
+                    Instant.EPOCH));
+            idp.created.put("new@upc.edu", "k-sub");
+            tenants.saveMembership(new Membership(UUID.randomUUID(), known.id(), TENANT,
+                    TenantRole.MEMBER, Instant.EPOCH));
+
+            assertThatThrownBy(() -> service.createMember(owner, "new@upc.edu", "K",
+                    TenantRole.MEMBER))
+                    .isInstanceOfSatisfying(ConflictException.class, e -> assertThat(e.errorCode())
+                            .isEqualTo(ConflictException.ALREADY_A_MEMBER))
+                    .hasMessage("new@upc.edu is already a member of this organization.");
             assertThat(idp.enabled).isEmpty();
         }
 
@@ -512,7 +535,8 @@ class TenantMemberServiceTest {
 
             assertThatThrownBy(() -> service.createMember(owner, "seeded@upc.edu", "Seeded",
                     TenantRole.MEMBER))
-                    .isInstanceOf(MemberConflictException.class)
+                    .isInstanceOfSatisfying(ConflictException.class, e -> assertThat(e.errorCode())
+                            .isEqualTo(ConflictException.ACCOUNT_NEVER_SIGNED_IN))
                     .hasMessageContaining("never signed in");
             assertThat(idp.enabled).isEmpty();
         }
@@ -553,7 +577,7 @@ class TenantMemberServiceTest {
                     "#000", "PRIVATE", "ACTIVE", 0));
             for (UUID m : memberIds) {
                 projects.addMember(tenant(), new ProjectMember(UUID.randomUUID(), id, m,
-                        Instant.EPOCH));
+                        Instant.EPOCH, ProjectRole.ADMIN));
             }
             return id;
         }
@@ -595,6 +619,43 @@ class TenantMemberServiceTest {
             assertThat(departure.projectsHandedOver()).isEmpty();
             assertThat(projects.findMembers(tenant(), shared))
                     .extracting(ProjectMember::userId).containsExactly(ana);
+        }
+
+        @Test
+        @DisplayName("a project whose only admin leaves is handed to the acting owner as admin, though an editor remains")
+        void projectLeftWithoutAnAdminIsHandedOver() {
+            UUID marta = service.createMember(owner, "m@upc.edu", "Marta", TenantRole.MEMBER)
+                    .member().userId();
+            UUID ana = service.createMember(owner, "a@upc.edu", "Ana", TenantRole.MEMBER)
+                    .member().userId();
+            UUID sales = project("Sales", marta);
+            projects.addMember(tenant(), new ProjectMember(UUID.randomUUID(), sales, ana,
+                    Instant.EPOCH, ProjectRole.EDITOR));
+
+            var departure = service.removeMember(owner, marta);
+
+            assertThat(departure.projectsHandedOver())
+                    .containsExactly(new MemberDepartureService.ProjectRef(sales, "Sales"));
+            assertThat(projects.findMembers(tenant(), sales))
+                    .extracting(ProjectMember::userId, ProjectMember::role)
+                    .containsExactlyInAnyOrder(
+                            org.assertj.core.groups.Tuple.tuple(ana, ProjectRole.EDITOR),
+                            org.assertj.core.groups.Tuple.tuple(owner.userId(), ProjectRole.ADMIN));
+        }
+
+        @Test
+        @DisplayName("an owner who already reads the project as a viewer is made its admin, not left a viewer")
+        void viewerCustodianIsPromoted() {
+            UUID marta = service.createMember(owner, "m@upc.edu", "Marta", TenantRole.MEMBER)
+                    .member().userId();
+            UUID sales = project("Sales", marta);
+            projects.addMember(tenant(), new ProjectMember(UUID.randomUUID(), sales, owner.userId(),
+                    Instant.EPOCH, ProjectRole.VIEWER));
+
+            service.removeMember(owner, marta);
+
+            assertThat(projects.findMember(tenant(), sales, owner.userId()))
+                    .map(ProjectMember::role).contains(ProjectRole.ADMIN);
         }
     }
 

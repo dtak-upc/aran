@@ -2,21 +2,24 @@ package edu.upc.dtak.aran.app.web;
 
 import edu.upc.dtak.aran.app.BaseIntegrationTest;
 import edu.upc.dtak.aran.app.JwtTestHelper;
+import edu.upc.dtak.aran.app.testsupport.TenantSeeder;
 import edu.upc.dtak.aran.core.domain.ColumnProfile;
 import edu.upc.dtak.aran.core.domain.DataRepository;
 import edu.upc.dtak.aran.core.domain.DataRepositoryRepository;
 import edu.upc.dtak.aran.core.domain.Dataset;
 import edu.upc.dtak.aran.core.domain.DatasetRepository;
 import edu.upc.dtak.aran.core.domain.FileSystemRepository;
-import edu.upc.dtak.aran.core.domain.Membership;
 import edu.upc.dtak.aran.core.domain.Project;
 import edu.upc.dtak.aran.core.domain.ProjectMember;
+import edu.upc.dtak.aran.core.domain.ProjectRole;
+import edu.upc.dtak.aran.core.domain.ProfileRun;
 import edu.upc.dtak.aran.core.domain.ProjectRepository;
 import edu.upc.dtak.aran.core.domain.Tenant;
 import edu.upc.dtak.aran.core.domain.TenantRepository;
 import edu.upc.dtak.aran.core.domain.TenantRole;
 import edu.upc.dtak.aran.core.domain.User;
 import edu.upc.dtak.aran.core.domain.UserRepository;
+import edu.upc.dtak.aran.core.licensing.LicenseAdminPort;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
 import java.time.Instant;
 import java.util.List;
@@ -27,6 +30,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.test.web.servlet.MockMvc;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.hasSize;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -43,6 +47,7 @@ class DatasetProfilesControllerIT extends BaseIntegrationTest {
     @Autowired MockMvc mockMvc;
     @Autowired TenantRepository tenants;
     @Autowired UserRepository users;
+    @Autowired LicenseAdminPort licenseAdmin;
     @Autowired ProjectRepository projects;
     @Autowired DataRepositoryRepository repositories;
     @Autowired DatasetRepository datasets;
@@ -57,27 +62,22 @@ class DatasetProfilesControllerIT extends BaseIntegrationTest {
 
     @BeforeEach
     void setUp() {
-        String suffix = UUID.randomUUID().toString().substring(0, 8);
-        tenantId = UUID.randomUUID();
-        tenants.save(new Tenant(tenantId, "profiles-" + suffix, "Profiles " + suffix, Instant.now()));
-        TenantContext tenant = new TenantContext(tenantId.toString());
+        TenantSeeder seeder = new TenantSeeder(tenants, users, licenseAdmin);
+        TenantSeeder.Seeded seeded = seeder.tenant("profiles", "Profiles", null);
+        String suffix = seeded.suffix();
+        tenantId = seeded.tenantId();
+        TenantContext tenant = seeded.context();
 
         ownerSubject = "owner-" + suffix;
-        User owner = users.save(new User(UUID.randomUUID(), ownerSubject, ownerSubject + "@example.com",
-                "Owner", Instant.now()));
-        tenants.saveMembership(new Membership(UUID.randomUUID(), owner.id(), tenantId, TenantRole.OWNER,
-                Instant.now()));
+        User owner = seeder.member(tenantId, ownerSubject, "Owner", TenantRole.OWNER).user();
         // Same tenant, not a member of the project: must be told it does not exist.
         outsiderSubject = "outsider-" + suffix;
-        User outsider = users.save(new User(UUID.randomUUID(), outsiderSubject,
-                outsiderSubject + "@example.com", "Outsider", Instant.now()));
-        tenants.saveMembership(new Membership(UUID.randomUUID(), outsider.id(), tenantId, TenantRole.MEMBER,
-                Instant.now()));
+        seeder.member(tenantId, outsiderSubject, "Outsider", TenantRole.MEMBER);
 
         Project project = projects.save(tenant, new Project(
                 UUID.randomUUID(), tenantId, "profiles-" + suffix, "", owner.id(), Instant.now()));
         projectId = project.id();
-        projects.addMember(tenant, new ProjectMember(UUID.randomUUID(), projectId, owner.id(), Instant.now()));
+        projects.addMember(tenant, new ProjectMember(UUID.randomUUID(), projectId, owner.id(), Instant.now(), ProjectRole.ADMIN));
 
         DataRepository repo = repositories.save(tenant, new FileSystemRepository(
                 UUID.randomUUID(), projectId, tenantId, "files-" + suffix, ""));
@@ -125,6 +125,67 @@ class DatasetProfilesControllerIT extends BaseIntegrationTest {
                 .andExpect(jsonPath("$.groups[0].columns[0].valueHashSample").doesNotExist())
                 .andExpect(jsonPath("$.groups[1].subject").value("HARVESTED"))
                 .andExpect(jsonPath("$.groups[1].keyEvidence").value(false));
+    }
+
+    @Test
+    @DisplayName("each generation carries its run; a re-run replaces it, and a run with no columns is still a group (V51, J3-F10)")
+    void answersTheRunBesideEachGeneration() throws Exception {
+        TenantContext tenant = new TenantContext(tenantId.toString());
+        ProfileRun first = new ProfileRun(datasetId, ColumnProfile.SUBJECT_SNAPSHOT, null, 40, 900,
+                Instant.parse("2026-10-01T09:00:00Z"), List.of(), List.of());
+        datasets.saveProfileRun(tenant, first);
+        // The same generation again: one row, the later answer. The snapshot's class_iri is NULL, so
+        // this is also the proof that the generation lookup matches NULL (the unique index is
+        // NULLS NOT DISTINCT and would refuse a second row).
+        datasets.saveProfileRun(tenant, new ProfileRun(datasetId, ColumnProfile.SUBJECT_SNAPSHOT, null, 50, 1250,
+                Instant.parse("2026-10-01T10:00:00Z"),
+                List.of(new ProfileRun.ColumnNote("fax", "every value is NULL, so there is nothing to measure")),
+                List.of(new ProfileRun.ColumnNote("notes", "out of memory"))));
+        // A generation whose run stored no columns at all.
+        datasets.saveProfileRun(tenant, new ProfileRun(datasetId, "WRAPPER_OUTPUT", "http://ex/Order", 0, 40,
+                Instant.parse("2026-10-01T10:05:00Z"), List.of(), List.of()));
+
+        mockMvc.perform(get("/api/projects/{p}/repositories/{r}/datasets/{d}/profiles",
+                        projectId, repositoryId, datasetId)
+                        .with(JwtTestHelper.subject(ownerSubject, tenantId)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.groups", hasSize(3)))
+                .andExpect(jsonPath("$.groups[0].subject").value("SNAPSHOT"))
+                .andExpect(jsonPath("$.groups[0].run.rowCount").value(50))
+                .andExpect(jsonPath("$.groups[0].run.elapsedMs").value(1250))
+                .andExpect(jsonPath("$.groups[0].run.excluded[0].column").value("fax"))
+                .andExpect(jsonPath("$.groups[0].run.errors[0].reason").value("out of memory"))
+                .andExpect(jsonPath("$.groups[1].subject").value("WRAPPER_OUTPUT"))
+                .andExpect(jsonPath("$.groups[1].columns", hasSize(0)))
+                .andExpect(jsonPath("$.groups[1].run.rowCount").value(0))
+                .andExpect(jsonPath("$.groups[2].subject").value("HARVESTED"))
+                .andExpect(jsonPath("$.groups[2].run").doesNotExist());
+    }
+
+    @Test
+    @DisplayName("deleting the dataset takes its run summaries with it")
+    void aDeletedDatasetTakesItsRuns() {
+        TenantContext tenant = new TenantContext(tenantId.toString());
+        datasets.saveProfileRun(tenant, new ProfileRun(datasetId, ColumnProfile.SUBJECT_SNAPSHOT, null, 5, 10,
+                Instant.now(), List.of(), List.of()));
+        assertThat(datasets.findProfileRuns(tenant, datasetId)).hasSize(1);
+
+        datasets.delete(tenant, datasetId);
+
+        assertThat(datasets.findProfileRuns(tenant, datasetId)).isEmpty();
+    }
+
+    @Test
+    @DisplayName("a run for a dataset the tenant does not have is not recorded under the tenant")
+    void aRunForAnotherTenantsDatasetIsNotRecorded() {
+        UUID otherTenant = UUID.randomUUID();
+        tenants.save(new Tenant(otherTenant, "other-" + otherTenant.toString().substring(0, 8), "Other", Instant.now()));
+
+        datasets.saveProfileRun(new TenantContext(otherTenant.toString()),
+                new ProfileRun(datasetId, ColumnProfile.SUBJECT_SNAPSHOT, null, 5, 10, Instant.now(), List.of(), List.of()));
+
+        assertThat(datasets.findProfileRuns(new TenantContext(tenantId.toString()), datasetId)).isEmpty();
+        assertThat(datasets.findProfileRuns(new TenantContext(otherTenant.toString()), datasetId)).isEmpty();
     }
 
     @Test

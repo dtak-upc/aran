@@ -49,19 +49,19 @@ public record ApiToken(
     }
 
     /**
-     * Why the token cannot be used, for a log line or an error body. {@code null} when it can.
-     *
-     * <p>Deliberately not returned to the caller of a failed request: telling an unauthenticated
-     * client "that token expired" rather than "unauthorized" confirms the token was real.
+     * {@code revoked}, {@code expired} or {@code active} — the status the token lists show, with
+     * revocation taking precedence over expiry. Only for a list the token's holder or an owner
+     * reads: telling an unauthenticated client "that token expired" rather than "unauthorized"
+     * would confirm the token was real.
      */
-    public @Nullable String unusableReason(Instant now) {
+    public String status(Instant now) {
         if (revokedAt != null) {
             return "revoked";
         }
         if (expiresAt != null && !expiresAt.isAfter(now)) {
             return "expired";
         }
-        return null;
+        return "active";
     }
 
     public ApiToken revoked(Instant at) {

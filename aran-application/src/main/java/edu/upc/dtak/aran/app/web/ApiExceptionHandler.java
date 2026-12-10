@@ -5,26 +5,34 @@ import edu.upc.dtak.aran.core.domain.IdentityProviderPort;
 import edu.upc.dtak.aran.core.licensing.LicenseExpiredException;
 import edu.upc.dtak.aran.core.licensing.LicenseLimitExceededException;
 import edu.upc.dtak.aran.core.licensing.LicenseRequiredException;
+import edu.upc.dtak.aran.core.net.OutboundAddressGuard;
 import edu.upc.dtak.aran.core.service.AccessDeniedException;
 import edu.upc.dtak.aran.core.service.ConflictException;
+import edu.upc.dtak.aran.core.service.DependencyUnavailableException;
+import edu.upc.dtak.aran.core.service.DependencyUnavailableException.Component;
 import edu.upc.dtak.aran.core.service.PreviewFailedException;
-import edu.upc.dtak.aran.core.service.PromoteConflictException;
+import edu.upc.dtak.aran.core.service.ProjectRoleRequiredException;
 import edu.upc.dtak.aran.core.service.ResourceNotFoundException;
-import edu.upc.dtak.aran.core.service.StateConflictException;
+import edu.upc.dtak.aran.core.service.UserFacingError;
 import java.sql.SQLException;
 import java.util.Arrays;
 import java.util.stream.Collectors;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
 import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.transaction.CannotCreateTransactionException;
 import org.springframework.web.ErrorResponse;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
 import tools.jackson.databind.exc.InvalidFormatException;
 
@@ -49,6 +57,8 @@ import tools.jackson.databind.exc.InvalidFormatException;
  *   <li>{@link ConflictException}, a unique-key violation and an identity account that already
  *       exists → <b>409</b>: the request was fine, the current state refuses it. Any other
  *       integrity violation stays a <b>500</b>.</li>
+ *   <li>{@link DependencyUnavailableException} and a database that hands out no connection →
+ *       <b>503</b> naming the component: retry later, nothing is wrong with the request.</li>
  * </ul>
  */
 @RestControllerAdvice
@@ -56,20 +66,40 @@ public class ApiExceptionHandler {
 
     private static final Logger log = LoggerFactory.getLogger(ApiExceptionHandler.class);
 
-    @ExceptionHandler(ResourceNotFoundException.class)
-    ProblemDetail handleNotFound(ResourceNotFoundException ex) {
-        ProblemDetail pd = ProblemDetail.forStatus(HttpStatus.NOT_FOUND);
-        pd.setTitle("Resource not found");
-        pd.setDetail(ex.getMessage());
+    private static ProblemDetail problem(HttpStatus status, String title, @Nullable String detail) {
+        ProblemDetail pd = ProblemDetail.forStatus(status);
+        pd.setTitle(title);
+        pd.setDetail(detail);
         return pd;
     }
 
-    @ExceptionHandler(AccessDeniedException.class)
-    ProblemDetail handleAccessDenied(AccessDeniedException ex) {
-        ProblemDetail pd = ProblemDetail.forStatus(HttpStatus.FORBIDDEN);
-        pd.setTitle("Access denied");
-        pd.setDetail(ex.getMessage());
+    private static ProblemDetail problem(HttpStatus status, String title, @Nullable String detail,
+                                         String errorCode) {
+        ProblemDetail pd = problem(status, title, detail);
+        pd.setProperty("errorCode", errorCode);
         return pd;
+    }
+
+    @ExceptionHandler(ResourceNotFoundException.class)
+    ProblemDetail handleNotFound(ResourceNotFoundException ex) {
+        return problem(HttpStatus.NOT_FOUND, "Resource not found", ex.getMessage());
+    }
+
+    /** The core's refusal and Spring Security's (a failed {@code @PreAuthorize}) answer alike. */
+    @ExceptionHandler({AccessDeniedException.class,
+            org.springframework.security.access.AccessDeniedException.class})
+    ProblemDetail handleAccessDenied(RuntimeException ex) {
+        return problem(HttpStatus.FORBIDDEN, "Access denied", ex.getMessage());
+    }
+
+    /**
+     * The caller reads the project and lacks the role the action needs. Its own code, so a client
+     * can tell "ask for the editor role" from every other 403; the sentence names the role.
+     */
+    @ExceptionHandler(ProjectRoleRequiredException.class)
+    ProblemDetail handleProjectRoleRequired(ProjectRoleRequiredException ex) {
+        return problem(HttpStatus.FORBIDDEN, "Access denied", ex.getMessage(),
+                ProjectRoleRequiredException.ERROR_CODE);
     }
 
     /**
@@ -80,10 +110,26 @@ public class ApiExceptionHandler {
     @ExceptionHandler(PreviewFailedException.class)
     ProblemDetail handlePreviewFailed(PreviewFailedException ex) {
         log.warn("Preview failed: {}", ex.getMessage());
-        ProblemDetail pd = ProblemDetail.forStatus(HttpStatus.BAD_GATEWAY);
-        pd.setTitle("Preview failed");
-        pd.setDetail(ex.getMessage());
-        pd.setProperty("errorCode", PreviewFailedException.ERROR_CODE);
+        return problem(HttpStatus.BAD_GATEWAY, "Preview failed", ex.getMessage(),
+                PreviewFailedException.ERROR_CODE);
+    }
+
+    /**
+     * The engine refused or failed a query a service ran for the caller (a product preview, an
+     * export): the status the operator route gives the same failure — 422, or 500 for a failure
+     * nobody anticipated — with the engine's code, sentence and structured detail under
+     * {@code data}, as the run route carries them. DEBUG: the engine and the orchestrator log their
+     * own failures.
+     */
+    @ExceptionHandler(edu.upc.dtak.aran.core.service.QueryFailedException.class)
+    ProblemDetail handleQueryFailed(edu.upc.dtak.aran.core.service.QueryFailedException ex) {
+        log.debug("Query failed {}: {}", ex.errorCode(), ex.getMessage());
+        ProblemDetail pd = UserFacingError.GENERIC_CODE.equals(ex.errorCode())
+                ? problem(HttpStatus.INTERNAL_SERVER_ERROR, "Unexpected error", ex.getMessage(), ex.errorCode())
+                : problem(HttpStatus.UNPROCESSABLE_CONTENT, "Query failed", ex.getMessage(), ex.errorCode());
+        if (!ex.data().isEmpty()) {
+            pd.setProperty("data", ex.data());
+        }
         return pd;
     }
 
@@ -94,23 +140,29 @@ public class ApiExceptionHandler {
     @ExceptionHandler(edu.upc.dtak.aran.core.service.UnsupportedImportSourceException.class)
     ProblemDetail handleUnsupportedImportSource(edu.upc.dtak.aran.core.service.UnsupportedImportSourceException ex) {
         log.warn("Unsupported import source: {}", ex.getMessage());
-        ProblemDetail pd = ProblemDetail.forStatus(HttpStatus.BAD_REQUEST);
-        pd.setTitle("Unsupported import source");
-        pd.setDetail(ex.getMessage());
-        pd.setProperty("errorCode", edu.upc.dtak.aran.core.service.UnsupportedImportSourceException.ERROR_CODE);
-        return pd;
+        return problem(HttpStatus.BAD_REQUEST, "Unsupported import source", ex.getMessage(),
+                edu.upc.dtak.aran.core.service.UnsupportedImportSourceException.ERROR_CODE);
+    }
+
+    /**
+     * A repository target the outbound guard refuses: a link-local address, one of Aran's own
+     * services, a private address where the deployment forbids them. The request named the
+     * target, so it is a 400 rather than the catch-all's 500, and the guard's sentence is safe to
+     * show: it never carries a resolved address.
+     */
+    @ExceptionHandler(OutboundAddressGuard.BlockedHostException.class)
+    ProblemDetail handleBlockedHost(OutboundAddressGuard.BlockedHostException ex) {
+        log.debug("Outbound target refused: {}", ex.getMessage());
+        return problem(HttpStatus.BAD_REQUEST, "Target refused", ex.getMessage(), "OUTBOUND_TARGET_REFUSED");
     }
 
     @ExceptionHandler(MethodArgumentNotValidException.class)
     ProblemDetail handleValidation(MethodArgumentNotValidException ex) {
-        ProblemDetail pd = ProblemDetail.forStatus(HttpStatus.BAD_REQUEST);
-        pd.setTitle("Invalid request");
         // Surface the first field error; the full set is available on ex if needed.
         var fieldError = ex.getBindingResult().getFieldError();
-        pd.setDetail(fieldError != null
+        return problem(HttpStatus.BAD_REQUEST, "Invalid request", fieldError != null
                 ? fieldError.getField() + ": " + fieldError.getDefaultMessage()
                 : "request validation failed");
-        return pd;
     }
 
     /**
@@ -130,10 +182,8 @@ public class ApiExceptionHandler {
     @ExceptionHandler(HttpMessageNotReadableException.class)
     ProblemDetail handleMessageNotReadable(HttpMessageNotReadableException ex) {
         log.warn("Malformed request body: {}", ex.getMessage());
-        ProblemDetail pd = ProblemDetail.forStatus(HttpStatus.BAD_REQUEST);
-        pd.setTitle("Malformed request body");
-        pd.setDetail(safeParseSummary(ex.getCause()));
-        return pd;
+        return problem(HttpStatus.BAD_REQUEST, "Malformed request body",
+                safeParseSummary(ex.getCause()));
     }
 
     /**
@@ -177,29 +227,6 @@ public class ApiExceptionHandler {
         }
     }
 
-    /**
-     * A well-formed request refused by the state of what it names — a promote that would remove
-     * another project's classes (UI-OD2), a superseded draft, a rename of a dataset read live
-     * (UI-OD8). 409, never the generic 500 a bare {@link IllegalStateException} used to reach:
-     * the sentence is written for the caller and says what to do instead.
-     */
-    @ExceptionHandler(StateConflictException.class)
-    ProblemDetail handleStateConflict(StateConflictException ex) {
-        ProblemDetail pd = ProblemDetail.forStatus(HttpStatus.CONFLICT);
-        pd.setTitle("Conflict");
-        pd.setDetail(ex.getMessage());
-        pd.setProperty("errorCode", ex.errorCode());
-        if (ex instanceof PromoteConflictException promote) {
-            if (!promote.classIris().isEmpty()) {
-                pd.setProperty("classes", promote.classIris());
-            }
-            if (!promote.ownerProjects().isEmpty()) {
-                pd.setProperty("projects", promote.ownerProjects());
-            }
-        }
-        return pd;
-    }
-
     // --- Conflicts: 409 (V48) ---------------------------------------------------
     //
     // A 409 tells the caller the request was fine and the STATE disagrees: look again, and it
@@ -208,13 +235,22 @@ public class ApiExceptionHandler {
     // J7-F2), which reads as "Aran is broken" when the truth is "this already exists" or "that
     // already happened" — and a user who retries a 500 makes the second case worse.
 
+    /**
+     * Every service-layer refusal by the state of what a request names — a name taken, a draft
+     * already promoted or superseded, a rename of a dataset read live (UI-OD8), a person who cannot be added as a
+     * member (J7-F2) — answers this one body: the sentence, written for the caller and saying
+     * what to do instead, and the {@code errorCode} a client branches on. DEBUG, because the
+     * caller's state is not a server fault. The other two 409s keep their own handlers below:
+     * the database's unique-key backstop ({@code CONFLICT}) and the identity provider's
+     * {@code ACCOUNT_EXISTS}.
+     */
     @ExceptionHandler(ConflictException.class)
     ProblemDetail handleConflict(ConflictException ex) {
         log.debug("Conflict {}: {}", ex.errorCode(), ex.getMessage());
-        ProblemDetail pd = ProblemDetail.forStatus(HttpStatus.CONFLICT);
-        pd.setTitle("Conflict");
-        pd.setDetail(ex.getMessage());
-        pd.setProperty("errorCode", ex.errorCode());
+        ProblemDetail pd = problem(HttpStatus.CONFLICT, "Conflict", ex.getMessage(), ex.errorCode());
+        if (ex instanceof CompileAlreadyRunningException running) {
+            pd.setProperty("jobId", running.jobId().toString());
+        }
         return pd;
     }
 
@@ -239,12 +275,10 @@ public class ApiExceptionHandler {
             return handleThrowable(ex);
         }
         log.warn("Unique-key violation answered as 409: {}", ex.getMostSpecificCause().getMessage());
-        ProblemDetail pd = ProblemDetail.forStatus(HttpStatus.CONFLICT);
-        pd.setTitle("Conflict");
-        pd.setDetail("This conflicts with something that already exists — most often a name "
-                + "already in use. Reload to see the current state before trying again.");
-        pd.setProperty("errorCode", "CONFLICT");
-        return pd;
+        return problem(HttpStatus.CONFLICT, "Conflict",
+                "This conflicts with something that already exists — most often a name "
+                + "already in use. Reload to see the current state before trying again.",
+                "CONFLICT");
     }
 
     /** PostgreSQL's SQLSTATE for {@code unique_violation}. */
@@ -284,24 +318,30 @@ public class ApiExceptionHandler {
     @ExceptionHandler(IdentityProviderPort.AccountAlreadyExistsException.class)
     ProblemDetail handleAccountAlreadyExists(IdentityProviderPort.AccountAlreadyExistsException ex) {
         log.info("Member creation refused, account exists: {}", ex.getMessage());
-        ProblemDetail pd = ProblemDetail.forStatus(HttpStatus.CONFLICT);
-        pd.setTitle("Conflict");
-        pd.setDetail("That email already has an account. If an earlier attempt to add them timed "
+        return problem(HttpStatus.CONFLICT, "Conflict",
+                "That email already has an account. If an earlier attempt to add them timed "
                 + "out, it may still be finishing — reload the list of members. Otherwise the "
                 + "account belongs to someone removed from this organization earlier, or to a "
                 + "member of another organization; restoring a removed member is not available "
-                + "yet.");
-        pd.setProperty("errorCode", "ACCOUNT_EXISTS");
-        return pd;
+                + "yet.",
+                "ACCOUNT_EXISTS");
+    }
+
+    /**
+     * A product's named origin is not this project's saved worksheet and tab (W-B10). A 400 like
+     * any bad argument, but coded: the origin is optional, so the client creates the product
+     * without it and says so, rather than strand the user in a dialog that cannot save.
+     */
+    @ExceptionHandler(edu.upc.dtak.aran.core.service.ProductOriginException.class)
+    ProblemDetail handleProductOrigin(edu.upc.dtak.aran.core.service.ProductOriginException ex) {
+        return problem(HttpStatus.BAD_REQUEST, "Invalid request", ex.getMessage(),
+                edu.upc.dtak.aran.core.service.ProductOriginException.ERROR_CODE);
     }
 
     @ExceptionHandler(IllegalArgumentException.class)
     ProblemDetail handleIllegalArgument(IllegalArgumentException ex) {
         // Domain-record invariant violations (e.g. blank name) land here.
-        ProblemDetail pd = ProblemDetail.forStatus(HttpStatus.BAD_REQUEST);
-        pd.setTitle("Invalid request");
-        pd.setDetail(ex.getMessage());
-        return pd;
+        return problem(HttpStatus.BAD_REQUEST, "Invalid request", ex.getMessage());
     }
 
     // --- Licensing — three distinct 402 cases the frontend can act on -----
@@ -312,41 +352,40 @@ public class ApiExceptionHandler {
     // frontend show different UI for each ("no license — contact admin",
     // "license expired — read-only", "upgrade your plan").
 
+    // Each also carries an errorCode (UI audit J7-F12): the titles are prose, and a client that
+    // branches on prose breaks the day someone rewords one.
+
     @ExceptionHandler(LicenseRequiredException.class)
     ProblemDetail handleLicenseRequired(LicenseRequiredException ex) {
-        ProblemDetail pd = ProblemDetail.forStatus(HttpStatus.PAYMENT_REQUIRED);
-        pd.setTitle("License required");
-        pd.setDetail(ex.getMessage());
-        return pd;
+        return problem(HttpStatus.PAYMENT_REQUIRED, "License required", ex.getMessage(),
+                "LICENSE_REQUIRED");
     }
 
     @ExceptionHandler(LicenseExpiredException.class)
     ProblemDetail handleLicenseExpired(LicenseExpiredException ex) {
-        ProblemDetail pd = ProblemDetail.forStatus(HttpStatus.PAYMENT_REQUIRED);
-        pd.setTitle("License expired");
-        pd.setDetail(ex.getMessage());
+        ProblemDetail pd = problem(HttpStatus.PAYMENT_REQUIRED, "License expired", ex.getMessage(),
+                "LICENSE_EXPIRED");
+        // Why the organization is read-only, and since when: the read-only banner and every
+        // refused write say "expired on …" or "suspended" from these, not from the detail string.
+        if (ex.standing() != null) {
+            pd.setProperty("licenseStatus", ex.standing());
+        }
+        if (ex.expiresAt() != null) {
+            pd.setProperty("expiresAt", ex.expiresAt().toString());
+        }
         return pd;
     }
 
     @ExceptionHandler(LicenseLimitExceededException.class)
     ProblemDetail handleLicenseLimit(LicenseLimitExceededException ex) {
-        ProblemDetail pd = ProblemDetail.forStatus(HttpStatus.PAYMENT_REQUIRED);
-        pd.setTitle("License limit exceeded");
-        pd.setDetail(ex.getMessage());
+        ProblemDetail pd = problem(HttpStatus.PAYMENT_REQUIRED, "License limit exceeded",
+                ex.getMessage(), "LICENSE_LIMIT_EXCEEDED");
         // Structured fields so the frontend can render "8 / 10 used" badges
         // and "you've hit your project limit" prompts without parsing the
         // detail string.
         pd.setProperty("limit", ex.limitName());
         pd.setProperty("currentUsage", ex.currentUsage());
         pd.setProperty("maxAllowed", ex.limit());
-        return pd;
-    }
-
-    @ExceptionHandler(org.springframework.security.access.AccessDeniedException.class)
-    ProblemDetail handleSpringAccessDenied(org.springframework.security.access.AccessDeniedException ex) {
-        ProblemDetail pd = ProblemDetail.forStatus(HttpStatus.FORBIDDEN);
-        pd.setTitle("Access denied");
-        pd.setDetail(ex.getMessage());
         return pd;
     }
 
@@ -361,10 +400,100 @@ public class ApiExceptionHandler {
     @ExceptionHandler(NoResourceFoundException.class)
     ProblemDetail handleNoResourceFound(NoResourceFoundException ex) {
         log.debug("No handler for {}", ex.getResourcePath());
-        ProblemDetail pd = ProblemDetail.forStatus(HttpStatus.NOT_FOUND);
-        pd.setTitle("Resource not found");
-        pd.setDetail("No endpoint " + ex.getHttpMethod() + " " + ex.getResourcePath() + ".");
+        return problem(HttpStatus.NOT_FOUND, "Resource not found",
+                "No endpoint " + ex.getHttpMethod() + " " + ex.getResourcePath() + ".");
+    }
+
+    /**
+     * A path or query value that does not convert to its declared type ({@code /products/abc} for
+     * a UUID, {@code limit=ten}). Without this it reached the catch-all as a 500 with an ERROR
+     * stack trace, for a mistyped or stale link. A path value that cannot convert names nothing
+     * that could exist, so it answers the 404 every other missing resource answers; a query value
+     * is a bad argument, a 400 that names the parameter and what it takes. The rejected value is
+     * not echoed back.
+     */
+    @ExceptionHandler(MethodArgumentTypeMismatchException.class)
+    ProblemDetail handleTypeMismatch(MethodArgumentTypeMismatchException ex) {
+        log.debug("Parameter '{}' did not convert: {}", ex.getName(), ex.getMessage());
+        if (ex.getParameter().hasParameterAnnotation(PathVariable.class)) {
+            return problem(HttpStatus.NOT_FOUND, "Resource not found",
+                    "Nothing exists at this address: '" + ex.getName() + "' is not "
+                            + expectedKind(ex.getRequiredType()) + ".");
+        }
+        return problem(HttpStatus.BAD_REQUEST, "Invalid request",
+                "Parameter '" + ex.getName() + "' must be " + expectedKind(ex.getRequiredType()) + ".");
+    }
+
+    private static String expectedKind(@Nullable Class<?> type) {
+        if (type == null) {
+            return "a valid value";
+        }
+        if (type == java.util.UUID.class) {
+            return "an id (a UUID)";
+        }
+        if (type == int.class || type == Integer.class || type == long.class || type == Long.class
+                || type == short.class || type == Short.class) {
+            return "a whole number";
+        }
+        if (type == boolean.class || type == Boolean.class) {
+            return "true or false";
+        }
+        if (type == java.time.Instant.class) {
+            return "an ISO-8601 instant, such as 2026-09-30T10:00:00Z";
+        }
+        if (type.isEnum()) {
+            return "one of: " + acceptedEnumValues(type);
+        }
+        return "a valid " + type.getSimpleName();
+    }
+
+    // --- A neighbour that is down: 503 ----------------------------------------------------
+    //
+    // A refused connection or a timeout to a service Aran depends on is not a bug, and a retry
+    // later may well succeed. A generic 500 said neither, nor which service to look at.
+
+    @ExceptionHandler(DependencyUnavailableException.class)
+    ProblemDetail handleDependencyUnavailable(DependencyUnavailableException ex) {
+        return unavailable(ex, ex);
+    }
+
+    /**
+     * The database could not hand out a connection. {@link CannotCreateTransactionException} is
+     * what a {@code @Transactional} service meets (the JPA transaction manager opens the
+     * connection when the transaction begins); {@link DataAccessResourceFailureException},
+     * {@code CannotGetJdbcConnectionException} among its subtypes, is what a repository or a
+     * {@code JdbcTemplate} call outside a transaction meets.
+     */
+    /** Whether {@code thrown} is one of the outages this advice answers with a 503. */
+    public static boolean isOutage(Throwable thrown) {
+        return thrown instanceof DependencyUnavailableException
+                || thrown instanceof CannotCreateTransactionException
+                || thrown instanceof DataAccessResourceFailureException;
+    }
+
+    @ExceptionHandler({CannotCreateTransactionException.class, DataAccessResourceFailureException.class})
+    ProblemDetail handleDatabaseUnavailable(RuntimeException ex) {
+        return unavailable(new DependencyUnavailableException(Component.DATABASE, "no connection", ex), ex);
+    }
+
+    /**
+     * One WARN line, without a stack trace: the cause names the address, which the operator needs
+     * and the caller must not see. The body names the component and nothing about where it is.
+     */
+    private static ProblemDetail unavailable(DependencyUnavailableException outage, Throwable ex) {
+        log.warn("{} unavailable: {} (cause: {})", outage.component(), ex.getMessage(), rootCause(ex));
+        ProblemDetail pd = problem(HttpStatus.SERVICE_UNAVAILABLE, "Service unavailable",
+                outage.userMessage(), DependencyUnavailableException.ERROR_CODE);
+        pd.setProperty("component", outage.component().name());
         return pd;
+    }
+
+    private static String rootCause(Throwable ex) {
+        Throwable t = ex;
+        for (int depth = 0; t.getCause() != null && t.getCause() != t && depth < 16; depth++) {
+            t = t.getCause();
+        }
+        return t.toString();
     }
 
     /**
@@ -398,9 +527,7 @@ public class ApiExceptionHandler {
             return pd;
         }
         log.error("Unhandled exception occurred", ex);
-        ProblemDetail pd = ProblemDetail.forStatus(HttpStatus.INTERNAL_SERVER_ERROR);
-        pd.setTitle("Unexpected error");
-        pd.setDetail("An internal server error occurred.");
-        return pd;
+        return problem(HttpStatus.INTERNAL_SERVER_ERROR, "Unexpected error",
+                "An internal server error occurred.");
     }
 }

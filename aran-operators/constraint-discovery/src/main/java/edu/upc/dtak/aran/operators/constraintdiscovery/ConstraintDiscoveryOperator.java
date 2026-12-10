@@ -2,6 +2,7 @@ package edu.upc.dtak.aran.operators.constraintdiscovery;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import edu.upc.data.dataset.CSVDataset;
+import edu.upc.dtak.aran.core.domain.ColumnProfile;
 import edu.upc.dtak.aran.core.domain.Dataset;
 import edu.upc.dtak.aran.core.domain.DatasetRepository;
 import edu.upc.dtak.aran.core.operator.OperationSpec;
@@ -13,6 +14,7 @@ import edu.upc.dtak.aran.core.operator.ParameterSpec;
 import edu.upc.dtak.aran.core.operator.ProgressReporter;
 import edu.upc.dtak.aran.core.domain.LakeClient;
 import edu.upc.dtak.aran.core.domain.WrapperSqlValidator;
+import edu.upc.dtak.aran.core.source.SnapshotFormats;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
 import edu.upc.dtak.aran.core.util.DuckDbSession;
 import edu.upc.dtak.aran.core.util.Names;
@@ -31,6 +33,7 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.*;
+import java.util.function.Consumer;
 
 /**
  * Operator executing LIMA's lattice-sampling denial constraint discovery.
@@ -142,8 +145,8 @@ public final class ConstraintDiscoveryOperator implements Operator {
         String wrapperSql = trimToNull(request.parameters().get("wrapperSql"));
 
         // Security screen — the fail-closed gate, run BEFORE any dataset lookup or lake access so
-        // that naming an unknown dataset cannot skip it (the discipline QueryEngineOperator
-        // .verifyWrapper states as "checked before the catalog is even read"). discover is
+        // that naming an unknown dataset cannot skip it (the discipline WrapperVerifier.verify
+        // states as "checked before the catalog is even read"). discover is
         // reachable directly over the generic /api/operators/{id}/invoke endpoint, whose
         // validateParameters only checks that REQUIRED parameters are present, never a parameter's
         // content — and wrapperSql is optional, so nothing upstream screens it. When present it is
@@ -178,22 +181,12 @@ public final class ConstraintDiscoveryOperator implements Operator {
             return discoverOverWrapperOutput(tenant, dataset, datasetId, classIri, wrapperSql, aprox, limit, progress);
         }
 
-        // 1. Download snapshot bytes from data lake
+        // 1. Download the snapshot from the data lake, streamed to the file LIMA reads: a
+        // whole-snapshot array cost the copy's full size in heap, or failed above 2 GiB.
         progress.stage("downloading snapshot");
-        LakeClient.SnapshotBytes blob;
-        try {
-            blob = lakeClient.downloadSnapshot(UUID.fromString(tenant.value()), dataset.snapshotId());
-        } catch (Exception e) {
-            log.error("Failed to download snapshot from lake for dataset {}", datasetId, e);
-            return OperatorResult.failure("LAKE_DOWNLOAD_FAILED", "Failed to download snapshot: " + e.getMessage());
-        }
-
         File tempFile;
         try {
             tempFile = File.createTempFile("aran-lima-" + datasetId + "-", ".csv");
-            try (FileOutputStream fos = new FileOutputStream(tempFile)) {
-                fos.write(blob.bytes());
-            }
         } catch (IOException e) {
             log.error("Failed to create temporary file for dataset {}", datasetId, e);
             return OperatorResult.failure("TEMP_FILE_FAILED", "Failed to cache snapshot: " + e.getMessage());
@@ -201,8 +194,17 @@ public final class ConstraintDiscoveryOperator implements Operator {
 
         List<String> discoveredConstraints = new ArrayList<>();
         try {
+            try {
+                lakeClient.downloadSnapshotTo(tenant.uuid(), dataset.snapshotId(), tempFile.toPath());
+            } catch (Exception e) {
+                log.error("Failed to download snapshot from lake for dataset {}", datasetId, e);
+                return OperatorResult.failure("LAKE_DOWNLOAD_FAILED", "Failed to download snapshot: " + e.getMessage());
+            }
+
             int totalRows = 0;
-            try (BufferedReader br = new BufferedReader(new InputStreamReader(new ByteArrayInputStream(blob.bytes()), StandardCharsets.UTF_8))) {
+            // A reader that replaces bad UTF-8, as the array reader did; Files.newBufferedReader throws.
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(
+                    Files.newInputStream(tempFile.toPath()), StandardCharsets.UTF_8))) {
                 br.readLine();
                 while (br.readLine() != null) {
                     totalRows++;
@@ -223,20 +225,12 @@ public final class ConstraintDiscoveryOperator implements Operator {
                 return OperatorResult.success(Map.of("constraints", "[]"));
             }
 
-            // Schema inference plus the predicate lattice the sampler will then walk.
-            progress.stage("building lattice");
-            Scheduler.minGrad = aprox * 0.01;
-            CSVDataset csvDataset = new CSVDataset(tempFile.getAbsolutePath(), nrow, 42L);
-            
-            log.info("LIMA schema inference for dataset {}: discovered {} columns", datasetId, csvDataset.schema.columns.length);
-            for (edu.upc.data.schema.Column col : csvDataset.schema.columns) {
-                log.info("  Column '{}': inferred type {}", col.name, col.type);
-            }
-
-            Scheduler scheduler = new Scheduler(csvDataset);
-
-            progress.stage("sampling");
-            discoveredConstraints = scheduler.populatePredicates();
+            discoveredConstraints = runLima(tempFile.getAbsolutePath(), nrow, aprox, progress, csvDataset -> {
+                log.info("LIMA schema inference for dataset {}: discovered {} columns", datasetId, csvDataset.schema.columns.length);
+                for (edu.upc.data.schema.Column col : csvDataset.schema.columns) {
+                    log.info("  Column '{}': inferred type {}", col.name, col.type);
+                }
+            });
             log.info("LIMA discovered {} denial constraints for dataset {}", discoveredConstraints.size(), datasetId);
 
         } catch (Exception e) {
@@ -250,13 +244,8 @@ public final class ConstraintDiscoveryOperator implements Operator {
             }
         }
 
-        String jsonResult;
-        try {
-            jsonResult = objectMapper.writeValueAsString(discoveredConstraints);
-        } catch (Exception e) {
-            log.error("Failed to serialize constraints", e);
-            jsonResult = "[]";
-        }
+        String jsonResult = constraintsJson(discoveredConstraints,
+                e -> log.error("Failed to serialize constraints", e));
 
         progress.stage("done");
         return OperatorResult.success(Map.of(
@@ -276,7 +265,7 @@ public final class ConstraintDiscoveryOperator implements Operator {
      * vendored research code and re-implement the CSV parsing and type inference {@code CSVDataset}
      * already does from a file — strictly more surface for no gain.)
      *
-     * <p>The scratch connection mirrors {@code QueryEngineOperator.verifyWrapper}'s safety exactly:
+     * <p>The scratch connection mirrors {@code WrapperVerifier.verify}'s safety exactly:
      * the {@code wrapperSql} token screen has already run in {@link #discover} (before any tenant
      * data was touched); here the snapshot is bound to {@code ${SNAPSHOT}} through an operator-built
      * read expression, the connection's filesystem is locked down to a single per-invocation
@@ -313,7 +302,7 @@ public final class ConstraintDiscoveryOperator implements Operator {
             progress.stage("downloading snapshot");
             Path snapshotFile = Files.createTempFile(workDir, "snapshot-", ".raw");
             String contentType = lakeClient.downloadSnapshotTo(
-                    UUID.fromString(tenant.value()), dataset.snapshotId(), snapshotFile);
+                    tenant.uuid(), dataset.snapshotId(), snapshotFile);
             String readExpr = readExpressionFor(contentType, snapshotFile);
 
             progress.stage("resolving wrapper output");
@@ -330,13 +319,7 @@ public final class ConstraintDiscoveryOperator implements Operator {
             }
 
             // The EXISTING LIMA CSV path — unchanged constructor, untouched algorithm.
-            progress.stage("building lattice");
-            Scheduler.minGrad = aprox * 0.01;
-            CSVDataset csvDataset = new CSVDataset(outputCsv.toAbsolutePath().toString(), nrow, 42L);
-
-            progress.stage("sampling");
-            Scheduler scheduler = new Scheduler(csvDataset);
-            discovered = scheduler.populatePredicates();
+            discovered = runLima(outputCsv.toAbsolutePath().toString(), nrow, aprox, progress, null);
             log.info("LIMA discovered {} denial constraints over the WRAPPER OUTPUT of dataset {} (class {})",
                     discovered.size(), datasetId, classIri);
         } catch (Exception e) {
@@ -351,21 +334,45 @@ public final class ConstraintDiscoveryOperator implements Operator {
             deleteScratchDir(workDir);
         }
 
-        String json;
-        try {
-            json = objectMapper.writeValueAsString(discovered);
-        } catch (Exception e) {
-            log.warn("Failed to serialize wrapper-output constraints for dataset {}", datasetId, e);
-            json = "[]";
-        }
+        String json = constraintsJson(discovered,
+                e -> log.warn("Failed to serialize wrapper-output constraints for dataset {}", datasetId, e));
         progress.stage("done");
         return wrapperOutputResult(json, classIri);
     }
 
     /**
+     * LIMA over a CSV the operator wrote: schema inference plus the predicate lattice the sampler
+     * then walks, over {@code nrow} rows drawn with a fixed seed. {@code onSchema} sees the
+     * inferred schema before sampling starts.
+     */
+    private static List<String> runLima(String csvPath, int nrow, double aprox, ProgressReporter progress,
+                                        @Nullable Consumer<CSVDataset> onSchema) throws IOException {
+        progress.stage("building lattice");
+        Scheduler.minGrad = aprox * 0.01;
+        CSVDataset csvDataset = new CSVDataset(csvPath, nrow, 42L);
+        if (onSchema != null) {
+            onSchema.accept(csvDataset);
+        }
+        Scheduler scheduler = new Scheduler(csvDataset);
+
+        progress.stage("sampling");
+        return scheduler.populatePredicates();
+    }
+
+    /** The constraints as the result's JSON string; {@code []} when they cannot be written. */
+    private String constraintsJson(List<String> constraints, Consumer<Exception> onFailure) {
+        try {
+            return objectMapper.writeValueAsString(constraints);
+        } catch (Exception e) {
+            onFailure.accept(e);
+            return "[]";
+        }
+    }
+
+    /**
      * Bind {@code ${SNAPSHOT}} and COPY the wrapper's output to {@code outputCsv} on a locked-down
      * scratch DuckDB connection, returning the number of data rows written. The same idiom as
-     * {@code QueryEngineOperator.verifyWrapper}'s scratch connection: create the snapshot view,
+     * {@code WrapperVerifier.verify}'s scratch connection: create the snapshot view,
      * lock the filesystem down, then run the user's (already-screened) SQL.
      *
      * <p>The driver is reached through {@link DuckDbSession}, which loads it by name over
@@ -429,32 +436,27 @@ public final class ConstraintDiscoveryOperator implements Operator {
     }
 
     /**
-     * The DuckDB read expression for a snapshot of the given content type. constraint-discovery has
-     * always consumed CSV (the raw-snapshot path hands bytes straight to a CSV parser), so CSV is
-     * the default; the content type the lake recorded disambiguates JSON and parquet snapshots.
-     * Mirrors {@code SnapshotFormats} (query-engine) rather than depending on it — see
-     * {@link #lockDownFilesystem} for why query-engine is not a dependency of this module.
+     * The DuckDB read expression for a snapshot of the given content type, with the options every
+     * reader of a snapshot uses ({@link SnapshotFormats#readExpression}). A wrapper names the
+     * columns bootstrap recorded, and bootstrap recorded them through that reader: read any other
+     * way, a CSV whose header looks like its data gets the columns {@code column0},
+     * {@code column1} and the wrapper binds to nothing.
+     *
+     * <p>CSV is the fallback here, where {@code SnapshotFormats} falls back to JSON:
+     * constraint-discovery has always consumed CSV, and the content type the lake recorded
+     * disambiguates JSON and parquet snapshots.
      */
     private static String readExpressionFor(@Nullable String contentType, Path file) {
         String ct = contentType == null ? "" : contentType.toLowerCase(Locale.ROOT);
-        String reader;
-        if (ct.contains("parquet")) {
-            reader = "read_parquet";
-        } else if (ct.contains("json")) {
-            reader = "read_json_auto";
-        } else {
-            // csv, tsv, text/plain, or unrecorded — CSV is this operator's native input, and
-            // read_csv_auto sniffs the delimiter, so TSV is covered too.
-            reader = "read_csv_auto";
-        }
-        return reader + "('" + Names.sqlLiteral(file.toAbsolutePath().toString()) + "')";
+        String format = ct.contains("parquet") ? "PARQUET" : ct.contains("json") ? "JSON" : "CSV";
+        return SnapshotFormats.readExpression(format, file.toAbsolutePath().toString());
     }
 
     /** {@code {constraints, subject=WRAPPER_OUTPUT[, classIri]}} — the wrapper-path result shape. */
     private static OperatorResult wrapperOutputResult(String constraintsJson, @Nullable String classIri) {
         Map<String, String> data = new LinkedHashMap<>();
         data.put("constraints", constraintsJson);
-        data.put("subject", "WRAPPER_OUTPUT");
+        data.put("subject", ColumnProfile.SUBJECT_WRAPPER_OUTPUT);
         if (classIri != null) {
             data.put("classIri", classIri);
         }
@@ -477,7 +479,7 @@ public final class ConstraintDiscoveryOperator implements Operator {
     private static OperatorResult degradedResult(@Nullable String classIri, Exception cause) {
         Map<String, String> data = new LinkedHashMap<>();
         data.put("constraints", "[]");
-        data.put("subject", "WRAPPER_OUTPUT");
+        data.put("subject", ColumnProfile.SUBJECT_WRAPPER_OUTPUT);
         if (classIri != null) {
             data.put("classIri", classIri);
         }

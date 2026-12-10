@@ -1,5 +1,6 @@
 package edu.upc.dtak.aran.operators.queryengine;
 
+import edu.upc.dtak.aran.core.domain.ModelSource;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
@@ -103,9 +104,10 @@ public final class RoundTrip {
         Fingerprint user = fingerprint(duckdb, userSql);
         Fingerprint expansion = fingerprint(duckdb, unparsedSql);
         if (user.equals(expansion)) {
-            return new Verdict("EXPANDED", null);
+            return new Verdict(ModelSource.EXPANDED, null);
         }
-        return new Verdict("OPAQUE", "round-trip mismatch: user SQL fingerprinted to (count="
+        return new Verdict(ModelSource.OPAQUE,
+                "round-trip mismatch: user SQL fingerprinted to (count="
                 + user.count + ", hash=" + user.hash + ") but the expansion fingerprinted to"
                 + " (count=" + expansion.count + ", hash=" + expansion.hash + ")");
     }

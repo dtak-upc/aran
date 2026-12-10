@@ -25,9 +25,6 @@ import org.jspecify.annotations.NullMarked;
 @NullMarked
 public interface ObjectStorageExtractor {
 
-    /** Parquet bytes and how many rows are in them. */
-    record Extracted(byte[] parquet, long rowCount) {}
-
     /**
      * Copy {@code objectKey} out of {@code repository}'s bucket into parquet.
      *
@@ -39,6 +36,6 @@ public interface ObjectStorageExtractor {
      * @param maxBytes   ceiling on the parquet produced; over it, the copy is abandoned rather than
      *                   held whole in the backend heap
      */
-    Extracted extract(ObjectStorageRepository repository, String objectKey, String format,
-                      long maxBytes);
+    ParquetExtract extract(ObjectStorageRepository repository, String objectKey, String format,
+                           long maxBytes);
 }

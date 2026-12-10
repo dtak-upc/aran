@@ -24,6 +24,17 @@ public interface DatasetRefreshRepository {
     /** Every refresh record under a repository, for listing datasets with their freshness. */
     List<DatasetRefresh> findAllByRepository(TenantContext tenant, UUID repositoryId);
 
+    /**
+     * Every refresh record under these repositories — the workspace dataset list's freshness
+     * column (J2-F17) in one read. The default walks {@link #findAllByRepository}; the persistence
+     * adapter answers with one query.
+     */
+    default List<DatasetRefresh> findAllByRepositories(TenantContext tenant, java.util.Collection<UUID> repositoryIds) {
+        return repositoryIds.stream()
+                .flatMap(repositoryId -> findAllByRepository(tenant, repositoryId).stream())
+                .toList();
+    }
+
     DatasetRefresh save(TenantContext tenant, DatasetRefresh refresh);
 
     /** Drop the record, e.g. when a user sets a dataset back to manual-only or deletes it. */

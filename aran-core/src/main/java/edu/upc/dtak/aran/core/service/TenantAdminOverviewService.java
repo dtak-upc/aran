@@ -106,7 +106,7 @@ public class TenantAdminOverviewService {
         if (!holderIsMember) {
             return "owner_removed";
         }
-        return token.isUsable(now) ? "active" : "expired";
+        return token.status(now);
     }
 
     public record Overview(
@@ -174,7 +174,7 @@ public class TenantAdminOverviewService {
         var tenant = tenants.findById(tenantId);
         // A token whose holder left the tenant cannot authenticate, whatever its own fields say.
         Instant now = Instant.now();
-        long activeTokens = tokens.findByTenant(new TenantContext(tenantId.toString())).stream()
+        long activeTokens = tokens.findByTenant(TenantContext.of(tenantId)).stream()
                 .filter(t -> "active".equals(statusOf(t, byUser.containsKey(t.userId()), now)))
                 .count();
 
@@ -203,7 +203,7 @@ public class TenantAdminOverviewService {
         java.util.Set<UUID> members = new java.util.HashSet<>();
         tenants.findMembershipsForTenant(actor.tenantId()).forEach(m -> members.add(m.userId()));
         Instant now = Instant.now();
-        return tokens.findByTenant(new TenantContext(actor.tenantId().toString())).stream()
+        return tokens.findByTenant(actor.tenant()).stream()
                 .map(t -> new TokenSummary(
                         t.id(), t.userId(),
                         names.computeIfAbsent(t.userId(), id ->
@@ -218,13 +218,13 @@ public class TenantAdminOverviewService {
     @Transactional(readOnly = true)
     public List<AuditEvent> activity(AuthenticatedUser actor, int limit) {
         requireOwner(actor);
-        return audit.recent(new TenantContext(actor.tenantId().toString()),
+        return audit.recent(actor.tenant(),
                 Math.max(1, Math.min(limit, 500)));
     }
 
     private static void requireOwner(AuthenticatedUser actor) {
         if (!actor.canAdministerTenant()) {
-            throw new AccessDeniedException("only a tenant owner can view the admin overview");
+            throw new AccessDeniedException("only an organization owner can view the admin overview");
         }
     }
 }

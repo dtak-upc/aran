@@ -3,10 +3,13 @@ package edu.upc.data.dataset;
 import java.io.BufferedReader;
 import java.io.FileReader;
 import java.io.IOException;
+import java.io.Reader;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.SplittableRandom;
 
-import com.csvreader.CsvReader;
+import org.apache.commons.csv.CSVFormat;
+import org.apache.commons.csv.CSVRecord;
 import com.koloboke.collect.map.hash.HashObjIntMap;
 import com.koloboke.collect.map.hash.HashObjIntMaps;
 
@@ -21,7 +24,7 @@ public class CSVDataset extends RelationalDataset{
     
     
     BufferedReader reader;
-    CsvReader csvReader;
+    Iterator<CSVRecord> records;
 
     SplittableRandom random;
 
@@ -29,16 +32,39 @@ public class CSVDataset extends RelationalDataset{
     public CSVDataset(String path,int size,long seed) throws IOException {
         this.reader= new BufferedReader(new FileReader(path));
         char delimiter = detectDelimiter(path);
-        this.csvReader=new CsvReader(this.reader, delimiter);
-        this.csvReader.readHeaders();
-        
-        String[] headers = csvReader.getHeaders();
+        this.records=records(this.reader, delimiter);
+        String[] headers = this.records.hasNext() ? this.records.next().values() : new String[0];
         Column.Type[] inferredTypes = detectColumnTypes(path, headers, delimiter);
         this.schema=new Schema(headers, inferredTypes);
         
         this.size=size;
         this.buildColumns();
         this.random=new SplittableRandom(seed);
+    }
+
+    /**
+     * Local change: this class read CSV with javacsv (LGPL), which was in the product for this one
+     * class. The format reproduces javacsv's defaults that this class relied on — a double quote
+     * as text qualifier, doubled quotes as its escape, surrounding whitespace trimmed and empty
+     * lines skipped — and CSVDatasetParsingTest pins the cells. The first record is the header,
+     * read as values so duplicate or empty names are kept as javacsv kept them. A quote left open
+     * at the end of the file reads to the end, as it did. Three differences: text after a
+     * closing quote ({@code "a" b}) now fails the read, where javacsv dropped the text silently;
+     * every Unicode whitespace character at a cell's edges is trimmed (a form feed, U+2003),
+     * where javacsv trimmed only spaces and tabs; and a tab ending a file with no final newline
+     * is trimmed, where javacsv kept it. commons-csv does not say whether a value was quoted, so
+     * matching javacsv's trimming exactly would mean trimming by hand.
+     */
+    private static Iterator<CSVRecord> records(Reader reader, char delimiter) throws IOException {
+        return CSVFormat.DEFAULT.builder()
+                .setDelimiter(delimiter)
+                .setQuote('"')
+                .setIgnoreSurroundingSpaces(true)
+                .setIgnoreEmptyLines(true)
+                .setLenientEof(true)
+                .get()
+                .parse(reader)
+                .iterator();
     }
 
     /**
@@ -58,12 +84,12 @@ public class CSVDataset extends RelationalDataset{
         }
 
         try (BufferedReader reader = new BufferedReader(new FileReader(path))) {
-            CsvReader csvReader = new CsvReader(reader, delimiter);
-            csvReader.readHeaders();
+            Iterator<CSVRecord> records = records(reader, delimiter);
+            if (records.hasNext()) records.next();   // the header
 
             int sampleCount = 0;
-            while (sampleCount < 100 && csvReader.readRecord()) {
-                String[] values = csvReader.getValues();
+            while (sampleCount < 100 && records.hasNext()) {
+                String[] values = records.next().values();
                 if (values == null || values.length == 0) continue;
                 
                 for (int i = 0; i < numCols; i++) {
@@ -183,8 +209,8 @@ public class CSVDataset extends RelationalDataset{
 
         int actualRows = 0;
         for(int row=0;row<n;row++){
-            if (!csvReader.readRecord()) break;   // EOF reached before n rows
-            String[] fields=this.csvReader.getValues();
+            if (!records.hasNext()) break;   // EOF reached before n rows
+            String[] fields=this.records.next().values();
             if (fields == null || fields.length == 0) break;  // malformed/empty line
 
             for(int i=0;i<numIntCols;i++){

@@ -132,7 +132,7 @@ class CubeControllerTest {
     private final InMemoryCubes cubes = new InMemoryCubes();
     private final GraphStore graphStore = mock(GraphStore.class);
     private final OperatorOrchestrator orchestrator = mock(OperatorOrchestrator.class);
-    private final DataProductService products = mock(DataProductService.class);
+    private final DataProductService products = productsWithRealCatalog();
     private final CurrentUserResolver currentUser = mock(CurrentUserResolver.class);
     /** Permissive by default: these tests are about the wizard's contract, not the gate. */
     private final ProjectAccess projectAccess = mock(ProjectAccess.class);
@@ -140,7 +140,14 @@ class CubeControllerTest {
     private final CubeService cubeService =
             new CubeService(cubes, graphStore, orchestrator, products, new ObjectMapper());
     private final CubeController controller =
-            new CubeController(cubeService, currentUser, projectAccess);
+            new CubeController(cubeService, new ProjectCaller(currentUser, projectAccess));
+
+    /** A mock whose {@code catalog} is the real derivation over the mock's (empty) product list. */
+    private static DataProductService productsWithRealCatalog() {
+        DataProductService products = mock(DataProductService.class);
+        when(products.catalog(any(), any())).thenCallRealMethod();
+        return products;
+    }
 
     /**
      * The port, in memory. A mock would have to be told the answer to every read the service makes
@@ -185,8 +192,8 @@ class CubeControllerTest {
     }
 
     private void schemaIsActive() {
-        when(graphStore.currentVersion(any())).thenReturn(new GraphVersion(
-                schemaVersionId, tenantId, 3, "ACTIVE", Instant.now(), userId, Instant.now(), null));
+        when(graphStore.currentVersion(any(), any())).thenReturn(new GraphVersion(
+                schemaVersionId, tenantId, projectId, 3, "ACTIVE", Instant.now(), userId, Instant.now(), null));
     }
 
     private void engineAnswersEvidence() {
@@ -446,7 +453,7 @@ class CubeControllerTest {
     void invisible_project_is_refused_first() {
         when(currentUser.require())
                 .thenReturn(new AuthenticatedUser(userId, "sub", tenantId, TenantRole.MEMBER));
-        when(projectAccess.getVisibleProject(any(), eq(projectId)))
+        when(projectAccess.requireReadable(any(), eq(projectId)))
                 .thenThrow(new ResourceNotFoundException("project not found: " + projectId));
 
         assertThatThrownBy(() -> controller.list(projectId)).isInstanceOf(ResourceNotFoundException.class);

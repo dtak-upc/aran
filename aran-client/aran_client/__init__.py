@@ -2,7 +2,7 @@
 
     import aran_client as aran
 
-    aran.connect("http://localhost:8080", token="aran_pat_…")
+    aran.connect("http://localhost:8080", token="aran_pat_…", project_id="research")
     df = aran.query("SELECT Paper.title, Paper.year FROM Paper")
 
 The connection is a network client and nothing else. Aran's schema graph,
@@ -27,6 +27,7 @@ from .errors import (
     AranError,
     AranHttpError,
     AranInsecureTransportError,
+    AranJobError,
     AranQueryError,
     AranServerError,
 )
@@ -40,6 +41,7 @@ __all__ = [
     "AranError",
     "AranHttpError",
     "AranInsecureTransportError",
+    "AranJobError",
     "AranQueryError",
     "AranServerError",
     "Connection",

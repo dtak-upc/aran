@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { readStoredJson, writeStored } from '@/lib/browserStorage';
 
 /**
  * One key holds every tour's seen-flag as a JSON object. The previous shape was
@@ -15,23 +16,14 @@ const STORAGE_KEY = 'aran.tutorial.seen';
  * tour is cosmetic — it must never be the reason the app fails to boot.
  */
 function readSeen(): Record<string, boolean> {
-  try {
-    const raw = globalThis.localStorage?.getItem(STORAGE_KEY);
-    if (!raw) return {};
-    const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    return parsed as Record<string, boolean>;
-  } catch {
-    return {};
-  }
+  const parsed = readStoredJson(STORAGE_KEY);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+  return parsed as Record<string, boolean>;
 }
 
 function writeSeen(seen: Record<string, boolean>): void {
-  try {
-    globalThis.localStorage?.setItem(STORAGE_KEY, JSON.stringify(seen));
-  } catch {
-    /* quota or private mode — losing the flag only re-shows a tour */
-  }
+  // Quota or private mode — losing the flag only re-shows a tour.
+  writeStored(STORAGE_KEY, JSON.stringify(seen));
 }
 
 interface TutorialState {
@@ -39,18 +31,14 @@ interface TutorialState {
   seenTours: Record<string, boolean>;
   /** tourId the user explicitly asked to replay, or null. */
   manualTrigger: string | null;
-  hasSeenTour: (tourId: string) => boolean;
   markTourSeen: (tourId: string) => void;
   triggerTour: (tourId: string) => void;
   clearManualTrigger: () => void;
-  resetTours: () => void;
 }
 
-export const useTutorialStore = create<TutorialState>((set, get) => ({
+export const useTutorialStore = create<TutorialState>((set) => ({
   seenTours: readSeen(),
   manualTrigger: null,
-
-  hasSeenTour: (tourId) => get().seenTours[tourId] === true,
 
   markTourSeen: (tourId) =>
     set((state) => {
@@ -62,13 +50,4 @@ export const useTutorialStore = create<TutorialState>((set, get) => ({
 
   triggerTour: (tourId) => set({ manualTrigger: tourId }),
   clearManualTrigger: () => set({ manualTrigger: null }),
-
-  resetTours: () => {
-    try {
-      globalThis.localStorage?.removeItem(STORAGE_KEY);
-    } catch {
-      /* see writeSeen */
-    }
-    set({ seenTours: {} });
-  },
 }));

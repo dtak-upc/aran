@@ -1,15 +1,16 @@
 package edu.upc.dtak.aran.operators.bootstrapping;
 
 import edu.upc.dtak.aran.core.domain.DriverDownloader;
+import edu.upc.dtak.aran.core.domain.ParquetExtract;
 import edu.upc.dtak.aran.core.domain.RelationalDatabaseRepository;
 import edu.upc.dtak.aran.core.domain.TableExtractor;
 import edu.upc.dtak.aran.core.net.OutboundAddressGuard;
+import edu.upc.dtak.aran.core.testing.ParquetFiles;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.Driver;
 import java.sql.DriverManager;
 import java.sql.DriverPropertyInfo;
-import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Properties;
@@ -21,6 +22,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * S2-7: the generic JDBC extract must read the relation the scan offered, not the one the
@@ -48,21 +50,20 @@ class JdbcTableExtractorSchemaTest {
 
     private Path database;
 
+    private Properties propertiesSeen;
+
     /** Hands back a connection to the DuckDB standing in for the source, whatever URL it is given. */
     private final class DuckDbDownloader implements DriverDownloader {
         @Override
         public Driver loadDriver(String engine) {
             return new DuckDbDriver();
         }
-
-        @Override
-        public void unloadDriver(String engine) {
-        }
     }
 
     /** A {@link Driver} that ignores the Oracle URL and opens the test's DuckDB file. */
     private final class DuckDbDriver implements Driver {
         @Override public Connection connect(String url, Properties info) throws SQLException {
+            propertiesSeen = info;
             return DriverManager.getConnection("jdbc:duckdb:" + database.toAbsolutePath());
         }
         @Override public boolean acceptsURL(String url) { return true; }
@@ -106,19 +107,13 @@ class JdbcTableExtractorSchemaTest {
 
     private static long rowsIn(byte[] parquet, Path scratch) throws Exception {
         java.nio.file.Files.write(scratch, parquet);
-        try (Connection c = DriverManager.getConnection("jdbc:duckdb:");
-             Statement s = c.createStatement();
-             ResultSet rs = s.executeQuery(
-                     "SELECT count(*) FROM read_parquet('" + scratch.toAbsolutePath() + "')")) {
-            rs.next();
-            return rs.getLong(1);
-        }
+        return ParquetFiles.rowCount(scratch);
     }
 
     @Test
     @DisplayName("the configured schema's rows are copied, not the search path's same-named table")
     void extracts_from_the_configured_schema() throws Exception {
-        TableExtractor.Extracted extracted = extractor().extract(repo("reporting"), "venue", 10_000_000);
+        ParquetExtract extracted = extractor().extract(repo("reporting"), "venue", 10_000_000);
 
         assertThat(extracted.rowCount())
                 .as("main.venue has %d rows and reporting.venue has %d — the count says which was read",
@@ -133,5 +128,23 @@ class JdbcTableExtractorSchemaTest {
     void no_schema_reads_the_search_path() throws Exception {
         assertThat(extractor().extract(repo(""), "venue", 10_000_000).rowCount())
                 .isEqualTo(PUBLIC_ROWS);
+    }
+
+    @Test
+    @DisplayName("the extract's connection has a connect timeout but no socket timeout: reading a whole table may pause")
+    void extract_is_connect_bounded_only() {
+        RelationalDatabaseRepository mysql = new RelationalDatabaseRepository(
+                UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),
+                "src", "", "MYSQL", "127.0.0.1", 3306, "srcdb", "u", "p", "", false);
+
+        // The DuckDB stand-in cannot parse MySQL's backtick quoting, so the read fails after the
+        // connection was opened; the connection's properties are what this test is about.
+        assertThatThrownBy(() -> extractor().extract(mysql, "venue", 10_000_000))
+                .hasMessageContaining("`venue`");
+
+        assertThat(propertiesSeen)
+                .containsEntry("user", "u")
+                .containsEntry("connectTimeout", "10000")
+                .doesNotContainKey("socketTimeout");
     }
 }

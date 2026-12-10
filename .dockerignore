@@ -6,7 +6,8 @@
 **/build/
 **/.gradle/
 
-# Frontend build artefacts — the SPA is deployed separately
+# Frontend build artefacts — never an image input: the frontend stage rebuilds dist when
+# WITH_UI=true, and otherwise the SPA is served separately
 aran-web/node_modules/
 aran-web/dist/
 

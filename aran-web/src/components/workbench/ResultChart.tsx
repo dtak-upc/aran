@@ -1,11 +1,12 @@
 import { useMemo, useState } from 'react';
 import type { QueryRunResult } from '../../services/types';
 import {
-  buildSeries, classifyColumns, formatValue,
+  buildSeries, classifyColumns,
   labelledIndices, omittedCount, stripCommonPrefix, truncateLabel, valueScale,
   type ChartKind, type ChartPoint, type ChartSpec,
 } from '@/lib/chartModel';
 import { recommend, type Candidate } from '@/lib/chartRecommender';
+import { formatCompact } from '@/lib/format';
 
 /** Plot geometry. The container is sized to include the x-axis band, not just the plot. */
 const WIDTH = 720;
@@ -168,7 +169,7 @@ function Grid({ scale }: { scale: Scale }) {
           <g key={tick}>
             <line x1={PAD.left} x2={WIDTH - PAD.right} y1={y} y2={y} />
             <text x={PAD.left - 8} y={y + 3} className="chart-tick" textAnchor="end">
-              {formatValue(tick)}
+              {formatCompact(tick)}
             </text>
           </g>
         );
@@ -212,7 +213,7 @@ function Bars({ points, scale, labelled, hover, onHover }: MarkProps) {
               // line, where it reads as belonging to the axis rather than to the mark.
               <text x={x + width / 2} y={p.value < 0 ? top + height + 12 : top - 5}
                 className="chart-value" textAnchor="middle">
-                {formatValue(p.value)}
+                {formatCompact(p.value)}
               </text>
             )}
           </g>
@@ -243,7 +244,7 @@ function Line({ points, scale, labelled, hover, onHover }: MarkProps) {
               className={`chart-dot${hover === i ? ' is-hover' : ''}`} />
             {labelled.has(i) && (
               <text x={cx} y={cy - 10} className="chart-value" textAnchor="middle">
-                {formatValue(p.value)}
+                {formatCompact(p.value)}
               </text>
             )}
           </g>
@@ -285,7 +286,7 @@ function Tooltip({ point, index, count, scale }: {
 }) {
   const cx = centreOf(index, count);
   const label = truncateLabel(point.label, 28);
-  const text = `${label}  ${formatValue(point.value)}`;
+  const text = `${label}  ${formatCompact(point.value)}`;
   const width = text.length * 6.2 + 16;
   // Flip to the left near the right edge so the box never leaves the plot.
   const x = Math.min(Math.max(PAD.left, cx - width / 2), WIDTH - PAD.right - width);
@@ -298,5 +299,3 @@ function Tooltip({ point, index, count, scale }: {
     </g>
   );
 }
-
-export default ResultChart;

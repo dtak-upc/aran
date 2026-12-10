@@ -2,19 +2,17 @@ package edu.upc.dtak.aran.core.service;
 
 import edu.upc.dtak.aran.core.domain.Dataset;
 import edu.upc.dtak.aran.core.domain.DatasetRefresh;
-import edu.upc.dtak.aran.core.domain.DatasetRefreshRepository;
 import edu.upc.dtak.aran.core.domain.DatasetRepository;
 import edu.upc.dtak.aran.core.domain.DatasetStatus;
 import edu.upc.dtak.aran.core.domain.Job;
+import edu.upc.dtak.aran.core.domain.ParquetExtract;
 import edu.upc.dtak.aran.core.domain.RelationalDatabaseRepository;
 import edu.upc.dtak.aran.core.domain.TableExtractor;
 import edu.upc.dtak.aran.core.domain.TenantRole;
 import edu.upc.dtak.aran.core.fake.CapturingLakeClient;
-import edu.upc.dtak.aran.core.fake.RecordingUsageEventRepository;
-import edu.upc.dtak.aran.core.fake.UncappedLicenses;
+import edu.upc.dtak.aran.core.fake.InMemoryDatasetRefreshRepository;
 import edu.upc.dtak.aran.core.identity.AuthenticatedUser;
 import edu.upc.dtak.aran.core.operator.Operator;
-import edu.upc.dtak.aran.core.operator.OperatorOrchestrator;
 import edu.upc.dtak.aran.core.operator.OperatorRequest;
 import edu.upc.dtak.aran.core.operator.OperatorResult;
 import edu.upc.dtak.aran.core.operator.ProgressReporter;
@@ -25,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -37,6 +36,7 @@ import org.mockito.quality.Strictness;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.when;
 
 /**
@@ -64,6 +64,7 @@ class DatasetRefreshDriftGateTest {
     private static final UUID REPOSITORY = UUID.randomUUID();
     private static final UUID DATASET = UUID.randomUUID();
     private static final String PRIOR_SNAPSHOT = "snap-previous";
+    private static final Instant PRIOR_TAKEN = Instant.parse("2026-12-06T09:00:00Z");
 
     @Mock
     private DataRepositoryService repositoryService;
@@ -73,39 +74,18 @@ class DatasetRefreshDriftGateTest {
     private JobService jobService;
 
     private final CapturingLakeClient lake = new CapturingLakeClient();
-    private final InMemoryRefreshes refreshStore = new InMemoryRefreshes();
+    private final InMemoryDatasetRefreshRepository refreshStore = new InMemoryDatasetRefreshRepository();
     private final ScriptedBootstrap bootstrap = new ScriptedBootstrap();
     private final Map<UUID, Dataset> stored = new LinkedHashMap<>();
-
-    /** Enough of the port to see what a refresh records. Not a mock: the assertions are on state. */
-    private static final class InMemoryRefreshes implements DatasetRefreshRepository {
-        final Map<UUID, DatasetRefresh> byDataset = new LinkedHashMap<>();
-
-        @Override public Optional<DatasetRefresh> findByDataset(TenantContext t, UUID datasetId) {
-            return Optional.ofNullable(byDataset.get(datasetId));
-        }
-
-        @Override public List<DatasetRefresh> findAllByRepository(TenantContext t, UUID repositoryId) {
-            return List.copyOf(byDataset.values());
-        }
-
-        @Override public DatasetRefresh save(TenantContext t, DatasetRefresh refresh) {
-            byDataset.put(refresh.datasetId(), refresh);
-            return refresh;
-        }
-
-        @Override public void delete(TenantContext t, UUID datasetId) {
-            byDataset.remove(datasetId);
-        }
-
-        @Override public List<DatasetRefresh> claimDue(Instant now, int limit) {
-            return List.of();
-        }
-    }
+    /** When each stored copy was taken, stamped as the persistence adapter stamps it: on a new snapshot id. */
+    private final Map<UUID, Instant> takenAt = new LinkedHashMap<>();
+    private final StubExtractor extractor = new StubExtractor();
 
     /** A bootstrapping operator that returns whatever verdict the test under way needs. */
     private static final class ScriptedBootstrap implements Operator {
         OperatorResult next = OperatorResult.success(Map.of("applied", "true"));
+        /** Runs while the bootstrap is under way, that is while the refresh holds its claim. */
+        Runnable during = () -> { };
 
         @Override public String getOperatorId() {
             return "bootstrapping";
@@ -118,24 +98,27 @@ class DatasetRefreshDriftGateTest {
         @Override public OperatorResult execute(OperatorRequest request) {
             // Only the bootstrap op is scripted; auto-profiling runs through a different operator
             // id, which is absent here and therefore a no-op the pipeline already swallows.
+            during.run();
             return next;
         }
     }
 
     private DatasetService service() {
-        return new DatasetService(
-                datasetRepository, repositoryService, lake,
-                new OperatorOrchestrator(List.of(bootstrap)), jobService,
-                new UsageService(new RecordingUsageEventRepository()),
-                UncappedLicenses.create(), Optional.of(new StubExtractor()), Optional.empty(),
-                Optional.of(refreshStore), Optional.empty(),
-                org.mockito.Mockito.mock(IntegrationModelService.class), Optional.empty());
+        return DatasetServiceFixture.over(datasetRepository, repositoryService, lake)
+                .operators(bootstrap).jobService(jobService)
+                .tableExtractor(Optional.of(extractor)).refreshes(Optional.of(refreshStore))
+                .build();
     }
 
     /** Hands back parquet-shaped bytes without a database, so the refresh produces a NEW snapshot. */
     private static final class StubExtractor implements TableExtractor {
-        @Override public Extracted extract(RelationalDatabaseRepository repository, String table, long maxBytes) {
-            return new Extracted("PAR1-refreshed".getBytes(java.nio.charset.StandardCharsets.UTF_8), 7);
+        boolean unreachable;
+
+        @Override public ParquetExtract extract(RelationalDatabaseRepository repository, String table, long maxBytes) {
+            if (unreachable) {
+                throw new IllegalStateException("the source database did not answer");
+            }
+            return new ParquetExtract("PAR1-refreshed".getBytes(java.nio.charset.StandardCharsets.UTF_8), 7);
         }
     }
 
@@ -168,23 +151,40 @@ class DatasetRefreshDriftGateTest {
     private void datasetHasSnapshot(@org.jspecify.annotations.Nullable String snapshotId) {
         stored.put(DATASET, new Dataset(DATASET, REPOSITORY, "orders", "", snapshotId,
                 List.of(), null, DatasetStatus.READY));
+        if (snapshotId != null) {
+            takenAt.put(DATASET, PRIOR_TAKEN);
+        }
     }
 
     @BeforeEach
     void setUp() {
         when(datasetRepository.save(any(), any())).thenAnswer(inv -> {
             Dataset d = inv.getArgument(1);
-            stored.put(d.id(), d);
+            Dataset previous = stored.put(d.id(), d);
+            if (previous == null || !java.util.Objects.equals(previous.snapshotId(), d.snapshotId())) {
+                takenAt.put(d.id(), Instant.now());
+            }
             return d;
         });
+        when(datasetRepository.snapshotTimes(any(), any())).thenAnswer(inv -> {
+            Map<UUID, Instant> out = new LinkedHashMap<>();
+            inv.<java.util.Collection<UUID>>getArgument(1).forEach(id -> {
+                if (takenAt.containsKey(id)) {
+                    out.put(id, takenAt.get(id));
+                }
+            });
+            return out;
+        });
+        doAnswer(inv -> takenAt.put(inv.getArgument(1), inv.getArgument(2)))
+                .when(datasetRepository).restoreSnapshotTime(any(), any(), any());
         when(datasetRepository.findById(any(), any()))
                 .thenAnswer(inv -> Optional.ofNullable(stored.get(inv.<UUID>getArgument(1))));
-        when(repositoryService.getRepository(any(), any(), any())).thenReturn(mysqlRepo());
-        when(repositoryService.listAvailableDatasets(any(), any(), any())).thenReturn(List.of("orders"));
+        when(repositoryService.getRepository(any(), any(), any(), any())).thenReturn(mysqlRepo());
+        when(repositoryService.listAvailableDatasets(any(), any(), any(), any())).thenReturn(List.of("orders"));
 
         // Inline, like DatasetJdbcExtractImportTest: everything worth asserting on is inside the
         // job body, and a body that throws must surface here rather than be swallowed by a mock.
-        when(jobService.submit(any(), any(), any(), any(), any(), any())).thenAnswer(inv -> {
+        when(jobService.submit(any(), any(), any(), any(), any(), any(), any())).thenAnswer(inv -> {
             JobService.JobTask task = inv.getArgument(5);
             task.run(ProgressReporter.NOOP);
             return new Job(
@@ -210,6 +210,9 @@ class DatasetRefreshDriftGateTest {
                 .describedAs("the graph still describes the old schema, so it must still be served the old bytes")
                 .isEqualTo(PRIOR_SNAPSHOT);
         assertThat(stored.get(DATASET).bootstrapStatus()).isEqualTo(DatasetStatus.DRIFTED);
+        assertThat(takenAt.get(DATASET))
+                .describedAs("the copy put back is as old as it was: a refresh that was withheld took nothing")
+                .isEqualTo(PRIOR_TAKEN);
     }
 
     @Test
@@ -243,6 +246,19 @@ class DatasetRefreshDriftGateTest {
                 .isInstanceOf(JobFailureException.class)
                 .extracting(e -> ((JobFailureException) e).errorCode())
                 .isEqualTo("REFRESH_BLOCKED_BY_DRIFT");
+    }
+
+    @Test
+    @DisplayName("with the previous copy back, the message sends the user to the alignments, not to a re-bootstrap")
+    void withheld_verdict_does_not_advise_a_re_bootstrap_that_would_re_read_the_old_copy() {
+        datasetHasSnapshot(PRIOR_SNAPSHOT);
+        bootstrap.next = withheld();
+
+        assertThatThrownBy(() -> service()
+                .refreshDataset(caller(), PROJECT, REPOSITORY, DATASET, refreshRow()))
+                .hasMessageContaining("keeps its previous copy")
+                .hasMessageContaining("refresh again")
+                .hasMessageNotContaining("re-bootstrap");
     }
 
     @Test
@@ -296,5 +312,141 @@ class DatasetRefreshDriftGateTest {
         assertThat(stored.get(DATASET).snapshotId()).isEqualTo(lake.completedSnapshotId);
         assertThat(stored.get(DATASET).bootstrapStatus()).isEqualTo(DatasetStatus.DRIFTED);
         assertThat(refreshStore.byDataset.get(DATASET).lastError()).containsIgnoringCase("drift");
+    }
+
+    @Test
+    @DisplayName("a bootstrap that fails on the new copy puts the previous copy back, with the status it had — the graph still describes the old bytes")
+    void bootstrap_failure_restores_the_previous_snapshot() {
+        datasetHasSnapshot(PRIOR_SNAPSHOT);
+        bootstrap.next = OperatorResult.failure("BOOTSTRAP_BROKE", "the snapshot could not be read");
+
+        assertThatThrownBy(() -> service()
+                .refreshDataset(caller(), PROJECT, REPOSITORY, DATASET, refreshRow()))
+                .isInstanceOf(JobFailureException.class)
+                .hasMessage("the snapshot could not be read")
+                .extracting(e -> ((JobFailureException) e).errorCode())
+                .isEqualTo("BOOTSTRAP_BROKE");
+
+        assertThat(stored.get(DATASET).snapshotId())
+                .describedAs("a planner that places a read on the row's copy must find bytes its graph describes")
+                .isEqualTo(PRIOR_SNAPSHOT);
+        assertThat(stored.get(DATASET).bootstrapStatus())
+                .describedAs("the previous copy and its graph serve again, as they did before the attempt")
+                .isEqualTo(DatasetStatus.READY);
+        assertThat(takenAt.get(DATASET))
+                .describedAs("a failed refresh must not make the old bytes look freshly taken")
+                .isEqualTo(PRIOR_TAKEN);
+    }
+
+    @Test
+    @DisplayName("a bootstrap that throws on the new copy puts the previous copy back too")
+    void bootstrap_exception_restores_the_previous_snapshot() {
+        datasetHasSnapshot(PRIOR_SNAPSHOT);
+        bootstrap.during = () -> {
+            throw new IllegalStateException("operator crashed");
+        };
+
+        assertThatThrownBy(() -> service()
+                .refreshDataset(caller(), PROJECT, REPOSITORY, DATASET, refreshRow()))
+                // An exception nobody threw for the caller reaches the job as the generic sentence.
+                .isInstanceOf(JobFailureException.class)
+                .hasMessageNotContaining("operator crashed");
+
+        assertThat(stored.get(DATASET).snapshotId()).isEqualTo(PRIOR_SNAPSHOT);
+        assertThat(stored.get(DATASET).bootstrapStatus()).isEqualTo(DatasetStatus.READY);
+    }
+
+    @Test
+    @DisplayName("a failed bootstrap with no previous copy keeps the new one and says FAILED — there is nothing to restore")
+    void bootstrap_failure_without_a_previous_copy_keeps_the_new_one() {
+        datasetHasSnapshot(null);
+        bootstrap.next = OperatorResult.failure("BOOTSTRAP_BROKE", "the snapshot could not be read");
+
+        assertThatThrownBy(() -> service()
+                .refreshDataset(caller(), PROJECT, REPOSITORY, DATASET, refreshRow()))
+                .isInstanceOf(JobFailureException.class);
+
+        assertThat(stored.get(DATASET).snapshotId()).isEqualTo(lake.completedSnapshotId);
+        assertThat(stored.get(DATASET).bootstrapStatus()).isEqualTo(DatasetStatus.FAILED);
+    }
+
+    @Test
+    @DisplayName("a second refresh while one runs is refused — DATASET_BUSY — and the running one is unaffected")
+    void a_second_refresh_while_one_runs_is_refused() {
+        datasetHasSnapshot(PRIOR_SNAPSHOT);
+        DatasetService service = service();
+        AtomicReference<RuntimeException> second = new AtomicReference<>();
+        bootstrap.during = () -> {
+            try {
+                service.refreshDataset(caller(), PROJECT, REPOSITORY, DATASET, refreshRow());
+            } catch (RuntimeException e) {
+                second.set(e);
+            }
+        };
+
+        service.refreshDataset(caller(), PROJECT, REPOSITORY, DATASET, refreshRow());
+
+        assertThat(second.get())
+                .isInstanceOfSatisfying(ConflictException.class, e -> {
+                    assertThat(e.errorCode()).isEqualTo(DatasetVersionService.DATASET_BUSY);
+                    assertThat(e.getMessage()).contains("'orders' is already being refreshed");
+                });
+        assertThat(stored.get(DATASET).snapshotId()).isEqualTo(lake.completedSnapshotId);
+    }
+
+    @Test
+    @DisplayName("a refresh while the dataset's first import runs is refused — DATASET_BUSY")
+    void a_refresh_during_the_first_import_is_refused() {
+        DatasetService service = service();
+        AtomicReference<RuntimeException> refresh = new AtomicReference<>();
+        AtomicReference<UUID> imported = new AtomicReference<>();
+        bootstrap.during = () -> {
+            try {
+                UUID id = stored.keySet().iterator().next();
+                imported.set(id);
+                service.refreshDataset(caller(), PROJECT, REPOSITORY, id,
+                        DatasetRefresh.manual(id, TENANT, REPOSITORY, PROJECT, UUID.randomUUID(), "orders"));
+            } catch (RuntimeException e) {
+                refresh.set(e);
+            }
+        };
+
+        service.registerDatasetFromRepositoryTable(caller(), PROJECT, REPOSITORY, "orders");
+
+        assertThat(refresh.get())
+                .isInstanceOfSatisfying(ConflictException.class,
+                        e -> assertThat(e.errorCode()).isEqualTo(DatasetVersionService.DATASET_BUSY));
+        bootstrap.during = () -> { };
+        service.refreshDataset(caller(), PROJECT, REPOSITORY, imported.get(),
+                DatasetRefresh.manual(imported.get(), TENANT, REPOSITORY, PROJECT, UUID.randomUUID(), "orders"));
+    }
+
+    @Test
+    @DisplayName("the claim is free again after a refresh succeeds, is blocked by drift, fails in the operator, or cannot read its upstream")
+    void the_claim_is_released_however_the_refresh_ends() {
+        datasetHasSnapshot(PRIOR_SNAPSHOT);
+        DatasetService service = service();
+
+        service.refreshDataset(caller(), PROJECT, REPOSITORY, DATASET, refreshRow());
+
+        bootstrap.next = withheld();
+        assertThatThrownBy(() -> service.refreshDataset(caller(), PROJECT, REPOSITORY, DATASET, refreshRow()))
+                .isInstanceOf(JobFailureException.class);
+
+        bootstrap.next = OperatorResult.failure("BOOTSTRAP_BROKE", "the snapshot could not be read");
+        assertThatThrownBy(() -> service.refreshDataset(caller(), PROJECT, REPOSITORY, DATASET, refreshRow()))
+                .isInstanceOf(JobFailureException.class);
+
+        bootstrap.next = OperatorResult.success(Map.of("applied", "true"));
+        extractor.unreachable = true;
+        assertThatThrownBy(() -> service.refreshDataset(caller(), PROJECT, REPOSITORY, DATASET, refreshRow()))
+                .hasMessage("the source database did not answer");
+
+        extractor.unreachable = false;
+        datasetHasSnapshot(PRIOR_SNAPSHOT);
+        service.refreshDataset(caller(), PROJECT, REPOSITORY, DATASET, refreshRow());
+        assertThat(stored.get(DATASET).snapshotId())
+                .describedAs("each ending released the claim, so the last refresh ran")
+                .isEqualTo(lake.completedSnapshotId);
     }
 }

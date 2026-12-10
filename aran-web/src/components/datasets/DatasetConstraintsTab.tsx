@@ -6,8 +6,12 @@ import { ErrorNotice } from '@/components/ErrorNotice';
 import { CONCEPTS } from '@/lib/concepts';
 import { CONSTRAINT_ENFORCE_EFFECT } from '@/lib/impactCopy';
 import type { CatalogClass, Job, ModelConstraint } from '@/services/types';
+import { readOnlyProps } from '@/lib/projectAccess';
+import { DATASET_READ_ONLY_NOTE } from './types';
 
 interface DatasetConstraintsTabProps {
+  /** Why the caller may not change the project's rules (a viewer's sentence); null when they may. */
+  readOnlyReason?: string | null;
   modelLoading: boolean;
   /** The model or the active catalog could not be read — not "no integrated classes" (J8-F2). */
   modelError?: unknown;
@@ -59,7 +63,6 @@ interface DatasetConstraintsTabProps {
    * one that has not been run.
    */
   discoveryNotes: Record<string, string>;
-  isDark: boolean;
 }
 
 /**
@@ -73,7 +76,7 @@ interface DatasetConstraintsTabProps {
  * It also decides whether the enforce control is live: the server refuses to enforce a DISCOVERED
  * row with a 400 (V43: constraint discovery states its result over a PAIR of rows, and
  * only the single-row collapse of that can be stored, so enforcing it would filter nothing, or
- * everything, and drop NULL-bearing rows either way). A live checkbox whose only possible outcome
+ * everything, and quarantine NULL-bearing rows either way). A live checkbox whose only possible outcome
  * is an error toast is a worse affordance than a disabled one that says why.
  */
 function isDiscovered(origin: ModelConstraint['origin']): boolean {
@@ -102,13 +105,14 @@ const ENFORCE_BLOCKED_EXPLANATION =
 const OrphanedConstraints: React.FC<{
   constraints: ModelConstraint[];
   onDeleteConstraint: (constraint: ModelConstraint) => void;
-}> = ({ constraints, onDeleteConstraint }) => {
+  readOnlyReason: string | null;
+}> = ({ constraints, onDeleteConstraint, readOnlyReason }) => {
   if (constraints.length === 0) return null;
   return (
     <div data-testid="orphaned-constraints" className="flex flex-col gap-2 shrink-0">
       <div className="flex items-center gap-2">
-        <ShieldAlert size={13} className="text-red-400 shrink-0" />
-        <span className="font-mono text-[11px] uppercase tracking-wider text-red-400 font-semibold">
+        <ShieldAlert size={13} className="text-error shrink-0" />
+        <span className="font-mono text-[11px] uppercase tracking-wider text-error font-semibold">
           {constraints.length} orphaned constraint{constraints.length === 1 ? '' : 's'}
         </span>
       </div>
@@ -123,11 +127,11 @@ const OrphanedConstraints: React.FC<{
           data-testid="orphaned-constraint-row"
           data-expression={c.expression}
           data-class-iri={c.classIri}
-          className="flex items-center justify-between gap-4 p-3 rounded border border-red-500/30 bg-red-500/5 font-mono text-xs text-muted-foreground"
+          className="flex items-center justify-between gap-4 p-3 rounded border border-error/30 bg-error/5 font-mono text-xs text-muted-foreground"
         >
           <div className="min-w-0 flex-1 flex flex-col gap-1">
             <span className="break-all select-text text-foreground/80">{c.expression}</span>
-            <span className="break-all select-text text-[10px] text-muted-foreground/60">
+            <span className="break-all select-text text-[10px] text-muted-foreground">
               {c.classIri}
             </span>
           </div>
@@ -138,15 +142,16 @@ const OrphanedConstraints: React.FC<{
               checked={false}
               disabled
               readOnly
-              className="accent-amber-500"
+              className="accent-warning"
             />
             <span>enforced</span>
           </label>
           <button
             type="button"
             onClick={() => onDeleteConstraint(c)}
-            className="p-1.5 rounded border border-border/30 text-muted-foreground hover:text-red-400 hover:border-red-500/30 transition-all shrink-0"
+            className="p-1.5 rounded border border-border/30 text-muted-foreground hover:text-error hover:border-error/30 transition-all shrink-0 disabled:opacity-40"
             title="Delete constraint"
+            {...readOnlyProps(readOnlyReason, DATASET_READ_ONLY_NOTE)}
           >
             <Trash2 size={11} />
           </button>
@@ -159,6 +164,7 @@ const OrphanedConstraints: React.FC<{
 /** Denial Constraints tab: a class picker, an add-constraint input, and the
  *  list of constraints on the selected integrated class. */
 export const DatasetConstraintsTab: React.FC<DatasetConstraintsTabProps> = ({
+  readOnlyReason = null,
   modelLoading,
   modelError = null,
   onRetryModel,
@@ -178,7 +184,6 @@ export const DatasetConstraintsTab: React.FC<DatasetConstraintsTabProps> = ({
   onDiscoverConstraints,
   onDiscoverJobDone,
   discoveryNotes,
-  isDark,
 }) => {
   if (modelLoading) {
     return (
@@ -207,13 +212,13 @@ export const DatasetConstraintsTab: React.FC<DatasetConstraintsTabProps> = ({
     // constraints stopped applying.
     return (
       <div className="flex-grow flex flex-col p-6 min-h-0 overflow-y-auto gap-4">
-        <OrphanedConstraints constraints={orphanedConstraints} onDeleteConstraint={onDeleteConstraint} />
+        <OrphanedConstraints constraints={orphanedConstraints} onDeleteConstraint={onDeleteConstraint} readOnlyReason={readOnlyReason} />
         <div className="flex flex-col items-center justify-center p-12 border border-dashed border-border rounded flex-grow text-center text-xs text-muted-foreground space-y-4 font-mono">
-          <ShieldAlert size={32} className="text-amber-500/60" />
+          <ShieldAlert size={32} className="text-warning opacity-60" />
           <div className="max-w-md leading-relaxed">
             No integrated classes for this dataset yet.
             <br />
-            <span className="text-muted-foreground/60 text-[11px]">
+            <span className="text-muted-foreground text-[11px]">
               Enroll the dataset and promote a schema so its classes appear here — an enforced constraint then applies to graph-tier queries over them.
             </span>
           </div>
@@ -237,13 +242,14 @@ export const DatasetConstraintsTab: React.FC<DatasetConstraintsTabProps> = ({
     <div className="flex-grow flex flex-col p-6 min-h-0 overflow-y-auto gap-4">
       <div className="flex items-center justify-between border-b border-border/30 pb-2 shrink-0 gap-3 flex-wrap">
         <div className="flex items-center gap-2 min-w-0">
-          <ShieldAlert size={14} className="text-amber-500 shrink-0" />
+          <ShieldAlert size={14} className="text-warning shrink-0" />
           <span className="font-mono text-xs uppercase tracking-wider text-muted-foreground font-semibold shrink-0 inline-flex items-center gap-1.5">
             Constraints
             <InfoTip text={CONCEPTS.denialConstraint} label="denial constraints" />
           </span>
           <select
             data-testid="dataset-constraint-class-select"
+            aria-label="Class the constraints apply to"
             value={selCls.iri}
             onChange={(e) => setSelectedConstraintClass(e.target.value)}
             className="text-xs font-mono bg-muted/20 border border-border/40 rounded px-2 py-1.5 focus:outline-none focus:ring-1 focus:ring-primary/50 max-w-[220px] truncate"
@@ -258,15 +264,16 @@ export const DatasetConstraintsTab: React.FC<DatasetConstraintsTabProps> = ({
           data-testid="dataset-discover-constraints"
           onClick={() => onDiscoverConstraints(selCls.iri)}
           disabled={discovering}
-          title="Run constraint discovery (LIMA) for this class; candidates land below as unenforced and reviewable"
-          className="px-2.5 py-1.5 text-xs bg-violet-500/10 text-violet-400 border border-violet-500/30 font-medium rounded hover:bg-violet-500/20 disabled:opacity-40 flex items-center gap-1.5 shrink-0"
+          title="Run constraint discovery for this class. This release reports what it found and stores no rule."
+          {...readOnlyProps(readOnlyReason, DATASET_READ_ONLY_NOTE)}
+          className="px-2.5 py-1.5 text-xs bg-primary/10 text-primary border border-primary/30 font-medium rounded hover:bg-primary/20 disabled:opacity-40 flex items-center gap-1.5 shrink-0"
         >
           {discovering ? <Loader2 size={12} className="animate-spin" /> : <Sparkles size={12} />}
           Discover constraints
         </button>
       </div>
 
-      <OrphanedConstraints constraints={orphanedConstraints} onDeleteConstraint={onDeleteConstraint} />
+      <OrphanedConstraints constraints={orphanedConstraints} onDeleteConstraint={onDeleteConstraint} readOnlyReason={readOnlyReason} />
 
       {/* Discovery running: show the job, not a guess about it (same idiom as the dataset
           detail panel's bootstrap JobCard). */}
@@ -285,9 +292,9 @@ export const DatasetConstraintsTab: React.FC<DatasetConstraintsTabProps> = ({
       {discoveryNote && (
         <div
           data-testid="discovery-empty-note"
-          className="shrink-0 flex items-start gap-2 p-3 rounded border border-violet-500/30 bg-violet-500/5 text-[11px] font-mono leading-relaxed text-muted-foreground"
+          className="shrink-0 flex items-start gap-2 p-3 rounded border border-primary/30 bg-primary/5 text-[11px] font-mono leading-relaxed text-muted-foreground"
         >
-          <Sparkles size={12} className="text-violet-400 shrink-0 mt-0.5" />
+          <Sparkles size={12} className="text-primary shrink-0 mt-0.5" />
           <span className="min-w-0">{discoveryNote}</span>
         </div>
       )}
@@ -297,22 +304,25 @@ export const DatasetConstraintsTab: React.FC<DatasetConstraintsTabProps> = ({
       <div className="flex flex-col gap-2 shrink-0">
         <div className="flex gap-2">
           <input
+            aria-label="New denial constraint"
             value={constraintExpr}
             onChange={(e) => setConstraintExpr(e.target.value)}
-            onKeyDown={(e) => { if (e.key === 'Enter') onAddConstraint(); }}
+            onKeyDown={(e) => { if (e.key === 'Enter' && !readOnlyReason) onAddConstraint(); }}
+            {...readOnlyProps(readOnlyReason, DATASET_READ_ONLY_NOTE)}
             className="flex-1 font-mono text-sm px-3 py-2 bg-muted/20 border border-border/40 rounded focus:outline-none focus:ring-1 focus:ring-primary/50"
             placeholder="h_index >= 0"
           />
           <button
             onClick={onAddConstraint}
             disabled={savingConstraint || !constraintExpr.trim()}
+            {...readOnlyProps(readOnlyReason, DATASET_READ_ONLY_NOTE)}
             className="px-3 py-2 text-xs bg-primary text-primary-foreground font-medium rounded hover:bg-primary/90 disabled:opacity-40 flex items-center gap-2 shrink-0"
           >
             {savingConstraint && <Loader2 size={12} className="animate-spin" />} Add
           </button>
         </div>
         {cols.length > 0 && (
-          <div className="text-[10px] text-muted-foreground/60 font-mono">
+          <div className="text-[10px] text-muted-foreground font-mono">
             columns: {cols.join(', ')}
           </div>
         )}
@@ -335,8 +345,8 @@ export const DatasetConstraintsTab: React.FC<DatasetConstraintsTabProps> = ({
               data-origin={c.origin ?? 'MANUAL'}
               data-enforced={String(c.enforced)}
               className={`group flex items-center justify-between gap-4 p-3 rounded border transition-all font-mono text-xs ${
-                c.enforced ? 'border-amber-500/40 bg-amber-500/5' : 'border-border/20 bg-background/20'
-              } ${isDark ? 'text-zinc-300' : 'text-zinc-700'}`}
+                c.enforced ? 'border-warning/40 bg-warning/5' : 'border-border/20 bg-background/20'
+              } text-foreground`}
             >
               <div className="flex-1 min-w-0 flex flex-col gap-1">
                 <span className="break-all select-text">{c.expression}</span>
@@ -345,7 +355,7 @@ export const DatasetConstraintsTab: React.FC<DatasetConstraintsTabProps> = ({
                 {enforceBlocked && (
                   <span
                     data-testid="constraint-enforce-blocked"
-                    className="text-[10px] leading-snug text-muted-foreground/70"
+                    className="text-[10px] leading-snug text-muted-foreground"
                   >
                     {ENFORCE_BLOCKED_EXPLANATION}
                   </span>
@@ -355,9 +365,9 @@ export const DatasetConstraintsTab: React.FC<DatasetConstraintsTabProps> = ({
                 <span
                   data-testid="constraint-discovered-badge"
                   title="found by constraint discovery — evidence about the data, not an enforceable filter"
-                  className="inline-flex items-center gap-1 shrink-0 px-1.5 py-0.5 rounded border border-violet-500/30 bg-violet-500/10 text-violet-400 text-[10px] uppercase tracking-wider"
+                  className="inline-flex items-center gap-1 shrink-0 px-1.5 py-0.5 rounded border border-primary/30 bg-primary/10 text-primary text-[10px] uppercase tracking-wider"
                 >
-                  <span className="w-1.5 h-1.5 rounded-full bg-violet-500 shrink-0" />
+                  <span className="w-1.5 h-1.5 rounded-full bg-primary shrink-0" />
                   discovered
                 </span>
               )}
@@ -372,17 +382,19 @@ export const DatasetConstraintsTab: React.FC<DatasetConstraintsTabProps> = ({
                   id={`enforced-${c.id}`}
                   type="checkbox"
                   checked={c.enforced}
-                  disabled={enforceBlocked}
+                  disabled={enforceBlocked || readOnlyReason !== null}
+                  aria-describedby={readOnlyReason ? DATASET_READ_ONLY_NOTE : undefined}
                   onChange={() => onToggleEnforced(c)}
-                  className="accent-amber-500"
+                  className="accent-warning"
                 />
-                <span className={c.enforced ? 'text-amber-400' : 'text-muted-foreground'}>enforced</span>
+                <span className={c.enforced ? 'text-warning' : 'text-muted-foreground'}>enforced</span>
               </label>
               <button
                 type="button"
                 onClick={() => onDeleteConstraint(c)}
-                className="p-1.5 rounded border border-border/30 text-muted-foreground hover:text-red-400 hover:border-red-500/30 transition-all shrink-0"
+                className="p-1.5 rounded border border-border/30 text-muted-foreground hover:text-error hover:border-error/30 transition-all shrink-0 disabled:opacity-40"
                 title="Delete constraint"
+                {...readOnlyProps(readOnlyReason, DATASET_READ_ONLY_NOTE)}
               >
                 <Trash2 size={11} />
               </button>
@@ -392,7 +404,7 @@ export const DatasetConstraintsTab: React.FC<DatasetConstraintsTabProps> = ({
         </div>
       ) : (
         <div className="flex flex-col items-center justify-center p-8 border border-dashed border-border rounded text-center text-xs text-muted-foreground space-y-2 font-mono">
-          <ShieldAlert size={24} className="text-muted-foreground/35 text-amber-500/50" />
+          <ShieldAlert size={24} className="text-warning opacity-50" />
           <div className="max-w-md leading-relaxed">
             No constraints on <span className="text-foreground">{selCls.name}</span> yet. Add a rule above. {CONSTRAINT_ENFORCE_EFFECT}
           </div>
@@ -401,5 +413,3 @@ export const DatasetConstraintsTab: React.FC<DatasetConstraintsTabProps> = ({
     </div>
   );
 };
-
-export default DatasetConstraintsTab;

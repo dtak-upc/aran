@@ -1,6 +1,7 @@
 package edu.upc.dtak.aran.core.service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import edu.upc.dtak.aran.core.domain.SchemaGraphs;
 import edu.upc.dtak.aran.core.util.Names;
 import org.apache.jena.rdf.model.*;
 import org.jspecify.annotations.NullMarked;
@@ -112,7 +113,7 @@ public class SourceGraphSerializer {
 
         Map<String, Object> response = new LinkedHashMap<>();
         response.put("datasetId", datasetId);
-        response.put("graphUri", "urn:aran:source:" + datasetId);
+        response.put("graphUri", SchemaGraphs.source(datasetId));
         response.put("tripleCount", model.size());
         response.put("empty", model.isEmpty());
         response.put("nodes", graph.nodes());

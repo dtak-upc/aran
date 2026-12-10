@@ -37,6 +37,10 @@ class PlanCostTest {
     private static final String S_NAME    = NS + "smallName";
     private static final String L_NAME    = NS + "largeName";
 
+    /** Each class has one source, so a plan reads it as that member's {@code u_} view. */
+    private static final String SMALL_VIEW = "u_ds_small_Small";
+    private static final String LARGE_VIEW = "u_ds_large_Large";
+
     /**
      * Builds a catalog where Small has {@code smallRows} rows and Large has {@code largeRows}.
      */
@@ -60,10 +64,10 @@ class PlanCostTest {
         FrameworkConfig config = Frameworks.newConfigBuilder().defaultSchema(schema).build();
         RelBuilder builder = RelBuilder.create(config);
 
-        builder.scan("int_Small");
+        builder.scan(SMALL_VIEW);
         RelNode smallScan = builder.build();
 
-        builder.scan("int_Large");
+        builder.scan(LARGE_VIEW);
         RelNode largeScan = builder.build();
 
         RelMetadataQuery mq = smallScan.getCluster().getMetadataQuery();
@@ -82,20 +86,20 @@ class PlanCostTest {
         MappingCatalog low  = catalogWithRowCounts(50L,    50L);
         MappingCatalog high = catalogWithRowCounts(5_000L, 5_000L);
 
-        double lowCount  = scanRowCount(low,  "int_Small");
-        double highCount = scanRowCount(high, "int_Small");
+        double lowCount  = scanRowCount(low,  SMALL_VIEW);
+        double highCount = scanRowCount(high, SMALL_VIEW);
 
         assertThat(highCount).isGreaterThan(lowCount);
     }
 
     @Test
     void unprofiedTableYieldsDefaultCalciteEstimate() {
-        // rowCount=0 → AranStatistic.getRowCount() == null → Calcite uses its own default
+        // rowCount=0 → WrapperStatistic.getRowCount() == null → Calcite uses its own default
         MappingCatalog catalog = catalogWithRowCounts(0L, 0L);
         SchemaPlus schema = AranSchema.create(catalog);
         FrameworkConfig config = Frameworks.newConfigBuilder().defaultSchema(schema).build();
         RelBuilder builder = RelBuilder.create(config);
-        builder.scan("int_Small");
+        builder.scan(SMALL_VIEW);
         RelNode scan = builder.build();
 
         // Calcite's default estimate (RelMdRowCount falls back to 100 when table has no stat)

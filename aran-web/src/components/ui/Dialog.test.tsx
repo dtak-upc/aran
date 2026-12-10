@@ -5,6 +5,7 @@ import { Dialog } from './Dialog'
 import { ProjectDetailPanel } from '../ProjectDetailPanel'
 import { ConnectionDetailRow, RepositoryDetailPanel } from '../RepositoryDetailPanel'
 import type { DataRepository, Project } from '../../services/types'
+import { withQueryClient } from '@/test/withQueryClient'
 
 /**
  * The one overlay primitive, in its two shapes (UI audit J1-F18, J2-F25). The side panels for a
@@ -44,9 +45,9 @@ describe('the project and repository side panels (J1-F18, J2-F25)', () => {
   it('leave positioning to the sheet', () => {
     const project = { id: 'p', name: 'papers', description: '', createdBy: 'u', createdAt: '2026-08-01T00:00:00Z' } as Project
     const repo = { id: 'r', projectId: 'p', name: 'uploads', type: 'FILE_SYSTEM', description: '' } as unknown as DataRepository
-    const projectHtml = renderToStaticMarkup(<MemoryRouter><ProjectDetailPanel project={project} onClose={() => {}} /></MemoryRouter>)
+    const projectHtml = renderToStaticMarkup(withQueryClient(<MemoryRouter><ProjectDetailPanel project={project} onClose={() => {}} /></MemoryRouter>))
     const repoHtml = renderToStaticMarkup(
-      <RepositoryDetailPanel repository={repo} onClose={() => {}} onEdit={() => {}} onDelete={() => {}} />,
+      <MemoryRouter><RepositoryDetailPanel repository={repo} onClose={() => {}} onEdit={() => {}} onDelete={() => {}} /></MemoryRouter>,
     )
     for (const html of [projectHtml, repoHtml]) {
       expect(html).not.toMatch(/^<div class="absolute right-0/)
@@ -59,7 +60,7 @@ describe('the project and repository side panels (J1-F18, J2-F25)', () => {
       engine: 'POSTGRESQL', host: 'db.internal', port: 5432, database: 'app', username: 'u', schema: 'public',
     } as unknown as DataRepository
     const html = renderToStaticMarkup(
-      <RepositoryDetailPanel repository={repo} onClose={() => {}} onEdit={() => {}} onDelete={() => {}} />,
+      <MemoryRouter><RepositoryDetailPanel repository={repo} onClose={() => {}} onEdit={() => {}} onDelete={() => {}} /></MemoryRouter>,
     )
     expect(html).toContain('focus-visible:opacity-100')
   })
@@ -72,12 +73,12 @@ describe('the project and repository side panels (J1-F18, J2-F25)', () => {
       engine: 'POSTGRESQL', host: 'db.internal', port: 5432, database: 'app', username: 'u', schema: 'public',
     } as unknown as DataRepository
     const repoHtml = renderToStaticMarkup(
-      <RepositoryDetailPanel repository={repo} onClose={() => {}} onEdit={() => {}} onDelete={() => {}} />,
+      <MemoryRouter><RepositoryDetailPanel repository={repo} onClose={() => {}} onEdit={() => {}} onDelete={() => {}} /></MemoryRouter>,
     )
     expect(repoHtml).toMatch(/<span class="[^"]*\bselect-text\b[^"]*">db\.internal:5432<\/span>/)
     const project = { id: 'p', name: 'papers', description: '', createdBy: 'c0ffee-creator', createdAt: '2026-08-01T00:00:00Z' } as Project
-    const projectHtml = renderToStaticMarkup(<MemoryRouter><ProjectDetailPanel project={project} onClose={() => {}} /></MemoryRouter>)
-    expect(projectHtml).toMatch(/<span class="[^"]*\bselect-all\b[^"]*">c0ffee-creator<\/span>/)
+    const projectHtml = renderToStaticMarkup(withQueryClient(<MemoryRouter><ProjectDetailPanel project={project} onClose={() => {}} /></MemoryRouter>))
+    expect(projectHtml).toMatch(/<span [^>]*class="[^"]*\bselect-all\b[^"]*"[^>]*>c0ffee-creator<\/span>/)
   })
 
   it('say when a copy did not happen, instead of doing nothing', () => {

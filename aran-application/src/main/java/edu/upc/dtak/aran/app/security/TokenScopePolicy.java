@@ -21,7 +21,8 @@ import org.springframework.security.web.util.matcher.RequestMatcher;
  * <ol>
  *   <li><b>Is this an administrative route?</b> Then no token may call it, whatever its scope.
  *       See {@link #ADMIN_ROUTES}.</li>
- *   <li><b>Does the scope allow this method and path?</b> The filter's check.</li>
+ *   <li><b>Does the scope allow this method and path?</b> {@link #isAllowedByScope}, which the
+ *       filter asks.</li>
  *   <li><b>Does the scope allow this <em>operation</em>?</b> Answerable only in the controller,
  *       because the operator's operation is in the request body.</li>
  * </ol>
@@ -42,6 +43,10 @@ public final class TokenScopePolicy {
      * the tenant — that is a different blast radius from the one a user consents to when they
      * generate a token to run a query.
      *
+     * <p>{@code /api/activity} is the audit log with the names the log only stores as ids; an
+     * owner reads the whole tenant's through it, which is {@code /api/tenant/admin/activity}'s
+     * authority by another path — so a token may not (UI audit J7-F9).
+     *
      * <p>{@code /api/tokens} is on the list for the same reason one level down: a leaked token that
      * can mint more tokens survives the revocation of the one that leaked.
      *
@@ -57,6 +62,7 @@ public final class TokenScopePolicy {
             "/api/tenant/members/**",
             "/api/tenant/admin/**",
             "/api/admin/**",
+            "/api/activity/**",
             "/api/tokens/**",
             "/api/tenants/*/members/**",
             "/api/tenants/*/membership/**");
@@ -72,33 +78,53 @@ public final class TokenScopePolicy {
             .map(pattern -> (RequestMatcher) PathPatternRequestMatcher.pathPattern(pattern))
             .toList();
 
+    /** HTTP methods that cannot change state. */
+    private static final Set<String> SAFE_METHODS = Set.of("GET", "HEAD", "OPTIONS");
+
+    /**
+     * POST routes a READ token may still use, because they read despite the verb.
+     *
+     * <p>The first two are POST only because their input does not belong in a URL: an OQL query is
+     * unbounded in length and has no business in an access log. Listed individually rather than by
+     * prefix — {@code /api/operators/*} as a pattern would hand a read-only token the
+     * bootstrapping and schema-integration operators.
+     */
+    private static final List<String> READ_ONLY_POSTS = List.of(
+            "/api/query/export",
+            "/api/operators/query-engine/invoke",
+            // Avatica speaks one POST route for everything, including reads. Every operation
+            // behind it runs OQL or answers a catalog question — AranMeta has no write path at
+            // all — so a read-only token is the right credential for a JDBC client.
+            "/api/jdbc");
+
     /**
      * Query-engine operations a {@code READ} token may invoke.
      *
      * <p>{@code /api/operators/query-engine/invoke} is a single POST path carrying the operation in
      * its body, so the filter's path check cannot tell a catalog lookup from a schema mutation. It
-     * is allowlisted there because every operation this operator exposes today reads — which is a
-     * property of the operator right now, not a guarantee. Naming the read-only set here makes the
-     * assumption explicit, and {@code TokenScopePolicyTest} fails the build if the operator grows
-     * an operation that is in neither this set nor the known-writing set, so "we forgot to classify
-     * it" cannot ship.
+     * is allowlisted there because every operation this operator lets a client call reads — which
+     * is a property of the operator right now, not a guarantee. Naming the read-only set here makes
+     * the assumption explicit, and {@code TokenScopePolicyTest} fails the build if the operator
+     * publishes an operation that is in neither this set nor the known-writing set, so "we forgot
+     * to classify it" cannot ship.
      *
-     * <p>{@code materialize-oql} counts as a read: it writes a parquet file to the lake, which is
-     * how {@code /api/query/export} — already allowed for {@code READ} — produces its bytes.
-     * {@code materialize-product-sql} is the same shape on the products half of the JDBC split —
-     * a SELECT over already-materialized snapshots, written to a temp file the caller streams.
-     * {@code materialize-source-sql} is that shape again on the sources tier — a SELECT over the
-     * per-source alias views, same temp-file contract.
-     *
-     * <p>{@code verify-wrapper} is a read like {@code validate-constraint}: it persists nothing
-     * (the verdict it returns is not written back to the model by this call), and its only
-     * side effect is a throwaway in-memory DuckDB connection it opens and closes within the
-     * request.
+     * <p>Only operations the operator API accepts at all are listed: the materialize operations,
+     * {@code preview-parquet}, {@code oql-references}, {@code validate-constraint} and
+     * {@code verify-wrapper} are internal to Aran, so no token reaches them here. {@code
+     * verify-wrapper} in particular executes the SQL it is given, which a read-only credential has
+     * no use for.
      *
      * <p>{@code cube-evidence} is {@code catalog} with types, tiers and profile statistics
      * attached: it is derived entirely from the same cached mapping catalog, touches neither the
      * lake nor a snapshot, and writes nothing. Creating a cube <em>does</em> write, but that goes
      * through {@code /api/projects/&#123;id&#125;/cubes}, not through this path.
+     *
+     * <p>{@code constraint-impact} counts rows over the active schema's views — {@code run} with a
+     * fixed statement — and writes nothing; enforcing the constraint is a model write elsewhere.
+     *
+     * <p>{@code check-oql} is {@code rewrite-oql} stopped earlier: it parses and lowers a query
+     * against the cached catalog and returns names and types — no optimizer, no DuckDB, no lake,
+     * nothing written.
      */
     static final Set<String> READ_ONLY_QUERY_ENGINE_OPERATIONS = Set.of(
             "catalog",
@@ -106,13 +132,9 @@ public final class TokenScopePolicy {
             "explain",
             "run",
             "rewrite-oql",
+            "check-oql",
             "run-oql",
-            "validate-constraint",
-            "verify-wrapper",
-            "materialize-oql",
-            "materialize-product-sql",
-            "materialize-source-sql",
-            "preview-parquet");
+            "constraint-impact");
 
     /**
      * True if this request targets a route that no token may reach.
@@ -124,6 +146,24 @@ public final class TokenScopePolicy {
      */
     static boolean isAdminRoute(HttpServletRequest request) {
         return ADMIN_MATCHERS.stream().anyMatch(matcher -> matcher.matches(request));
+    }
+
+    /**
+     * The filter's method-and-path check: the raw {@code getRequestURI()} is compared exactly
+     * against {@link #READ_ONLY_POSTS}, with no decoding or normalisation.
+     */
+    static boolean isAllowedByScope(ApiTokenScope scope, HttpServletRequest request) {
+        if (scope == ApiTokenScope.FULL) {
+            return true;
+        }
+        if (SAFE_METHODS.contains(request.getMethod().toUpperCase(Locale.ROOT))) {
+            return true;
+        }
+        if (!"POST".equalsIgnoreCase(request.getMethod())) {
+            return false;
+        }
+        String path = request.getRequestURI();
+        return READ_ONLY_POSTS.contains(path);
     }
 
     /**

@@ -1,5 +1,6 @@
 package edu.upc.dtak.aran.operators.schemaintegration;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import edu.upc.dtak.aran.core.domain.AuditedActor;
 import edu.upc.dtak.aran.core.domain.GraphStore;
@@ -27,6 +28,8 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.lenient;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
@@ -47,6 +50,7 @@ class SchemaIntegrationOperatorTest {
     private ObjectMapper objectMapper;
 
     private static final String TENANT_ID = UUID.randomUUID().toString();
+    private static final UUID PROJECT = UUID.randomUUID();
     private static final UUID USER_ID = UUID.randomUUID();
     private static final UUID DS_A = UUID.randomUUID();
     private static final UUID DS_B = UUID.randomUUID();
@@ -140,6 +144,19 @@ class SchemaIntegrationOperatorTest {
         }
 
         @Test
+        @DisplayName("compile without a project is refused: every draft belongs to one project's live schema")
+        void missing_project_id() {
+            OperatorResult r = operator.execute(new OperatorRequest(TENANT_ID, USER_ID, "compile", Map.of(
+                    "sourceDatasetIds", "[\"" + DS_A + "\"]",
+                    "alignments", "[]",
+                    "modelId", MODEL_ID.toString())));
+            assertThat(r.success()).isFalse();
+            assertThat(r.errorCode()).isEqualTo("MISSING_PARAMETER");
+            assertThat(r.errorMessage()).contains("projectId");
+            verifyNoInteractions(graphStore);
+        }
+
+        @Test
         @DisplayName("blank modelId is refused too, not stamped as a marker")
         void blank_model_id() {
             OperatorResult r = operator.execute(req("compile", Map.of(
@@ -172,7 +189,7 @@ class SchemaIntegrationOperatorTest {
             OperatorRequest noUser = new OperatorRequest(
                     TENANT_ID, "compile",
                     Map.of("sourceDatasetIds", "[\"" + DS_A + "\"]", "alignments", "[]",
-                            "modelId", MODEL_ID.toString()));
+                            "modelId", MODEL_ID.toString(), "projectId", PROJECT.toString()));
             OperatorResult r = operator.execute(noUser);
             assertThat(r.success()).isFalse();
             assertThat(r.errorCode()).isEqualTo("UNAUTHENTICATED");
@@ -195,6 +212,8 @@ class SchemaIntegrationOperatorTest {
             )));
             assertThat(r.success()).isFalse();
             assertThat(r.errorCode()).isEqualTo("SOURCE_GRAPH_MISSING");
+            assertThat(r.data()).as("the first dataset without a schema, by id")
+                    .containsExactly(Map.entry("datasetId", DS_A.toString()));
         }
     }
 
@@ -212,8 +231,8 @@ class SchemaIntegrationOperatorTest {
                     .thenReturn(sourceB);
 
             GraphVersion draft = new GraphVersion(
-                    UUID.randomUUID(), UUID.fromString(TENANT_ID), 1, "DRAFT", Instant.now(), USER_ID, null, null);
-            when(graphStore.replaceDraft(any(), any(Model.class), any(AuditedActor.class)))
+                    UUID.randomUUID(), UUID.fromString(TENANT_ID), PROJECT, 1, "DRAFT", Instant.now(), USER_ID, null, null);
+            when(graphStore.replaceDraft(any(), any(), any(Model.class), any(AuditedActor.class)))
                     .thenReturn(draft);
 
             OperatorResult r = operator.execute(req("compile", Map.of(
@@ -226,7 +245,7 @@ class SchemaIntegrationOperatorTest {
             assertThat(r.data()).containsKey("draftVersionId");
             assertThat(r.data().get("draftVersionId")).isEqualTo(draft.id().toString());
             assertThat(r.data()).containsKey("tripleCount");
-            verify(graphStore).replaceDraft(any(), any(Model.class), any(AuditedActor.class));
+            verify(graphStore).replaceDraft(any(), any(), any(Model.class), any(AuditedActor.class));
         }
 
         @Test
@@ -239,8 +258,8 @@ class SchemaIntegrationOperatorTest {
                     .thenReturn(sourceB);
 
             GraphVersion draft = new GraphVersion(
-                    UUID.randomUUID(), UUID.fromString(TENANT_ID), 1, "DRAFT", Instant.now(), USER_ID, null, null);
-            when(graphStore.replaceDraft(any(), any(Model.class), any(AuditedActor.class)))
+                    UUID.randomUUID(), UUID.fromString(TENANT_ID), PROJECT, 1, "DRAFT", Instant.now(), USER_ID, null, null);
+            when(graphStore.replaceDraft(any(), any(), any(Model.class), any(AuditedActor.class)))
                     .thenReturn(draft);
 
             // An alignment that will go unused because IRIs don't exist in source graphs
@@ -257,6 +276,10 @@ class SchemaIntegrationOperatorTest {
 
             assertThat(r.success()).isTrue();
             assertThat(r.data().get("unusedAlignments")).contains("Ghost");
+            // J4-F8: the report says why, so the compile panel never lists it bare.
+            JsonNode row = objectMapper.readTree(r.data().get("unusedAlignments")).get(0);
+            assertThat(row.path("reason").asText())
+                    .contains("A is not in the schema of any source this model compiles");
         }
 
         @Test
@@ -270,8 +293,8 @@ class SchemaIntegrationOperatorTest {
 
             ArgumentCaptor<Model> modelCaptor = ArgumentCaptor.forClass(Model.class);
             GraphVersion draft = new GraphVersion(
-                    UUID.randomUUID(), UUID.fromString(TENANT_ID), 1, "DRAFT", Instant.now(), USER_ID, null, null);
-            when(graphStore.replaceDraft(any(), modelCaptor.capture(), any())).thenReturn(draft);
+                    UUID.randomUUID(), UUID.fromString(TENANT_ID), PROJECT, 1, "DRAFT", Instant.now(), USER_ID, null, null);
+            when(graphStore.replaceDraft(any(), any(), modelCaptor.capture(), any())).thenReturn(draft);
 
             String alignments = objectMapper.writeValueAsString(new Object[]{
                     Map.of("iriA", "http://src-a/Person", "iriB", "http://src-b/Employee",
@@ -308,8 +331,8 @@ class SchemaIntegrationOperatorTest {
 
             ArgumentCaptor<Model> modelCaptor = ArgumentCaptor.forClass(Model.class);
             GraphVersion draft = new GraphVersion(
-                    UUID.randomUUID(), UUID.fromString(TENANT_ID), 1, "DRAFT", Instant.now(), USER_ID, null, null);
-            when(graphStore.replaceDraft(any(), modelCaptor.capture(), any())).thenReturn(draft);
+                    UUID.randomUUID(), UUID.fromString(TENANT_ID), PROJECT, 1, "DRAFT", Instant.now(), USER_ID, null, null);
+            when(graphStore.replaceDraft(any(), any(), modelCaptor.capture(), any())).thenReturn(draft);
 
             String classWrappers = objectMapper.writeValueAsString(Map.of(
                     "http://src-a/Person", Map.of(
@@ -351,8 +374,8 @@ class SchemaIntegrationOperatorTest {
 
             ArgumentCaptor<Model> modelCaptor = ArgumentCaptor.forClass(Model.class);
             GraphVersion draft = new GraphVersion(
-                    UUID.randomUUID(), UUID.fromString(TENANT_ID), 1, "DRAFT", Instant.now(), USER_ID, null, null);
-            when(graphStore.replaceDraft(any(), modelCaptor.capture(), any())).thenReturn(draft);
+                    UUID.randomUUID(), UUID.fromString(TENANT_ID), PROJECT, 1, "DRAFT", Instant.now(), USER_ID, null, null);
+            when(graphStore.replaceDraft(any(), any(), modelCaptor.capture(), any())).thenReturn(draft);
 
             // The override carries a fresh sql but no expansionStatus — never (re)verified.
             String classWrappers = objectMapper.writeValueAsString(Map.of(
@@ -377,6 +400,37 @@ class SchemaIntegrationOperatorTest {
                     integrated.createProperty(NX_WRAPPER_EXPANSION), (org.apache.jena.rdf.model.RDFNode) null)
                     .toList()).isEmpty();
         }
+
+        @Test
+        @DisplayName("a classWrappers entry that fails the wrapper validator fails the compile and"
+                + " writes no draft — a file read cannot reach the schema graph")
+        void refuses_an_unscreened_wrapper() throws Exception {
+            // Wired as for a compile that succeeds, so only the screen can stop this one; lenient
+            // because the screen refuses before either is read.
+            lenient().when(graphStore.query(any(), any()))
+                    .thenReturn(sourceClassModel("http://src-a/Person"))
+                    .thenReturn(sourceClassModel("http://src-b/Employee"));
+            lenient().when(graphStore.replaceDraft(any(), any(), any(), any())).thenReturn(new GraphVersion(
+                    UUID.randomUUID(), UUID.fromString(TENANT_ID), PROJECT, 1, "DRAFT", Instant.now(), USER_ID, null, null));
+            String classWrappers = objectMapper.writeValueAsString(Map.of(
+                    "http://src-a/Person", Map.of(
+                            "sql", "SELECT * FROM read_text('/etc/hostname')",
+                            "expansionStatus", "EXPANDED")));
+
+            OperatorResult r = operator.execute(req("compile", Map.of(
+                    "sourceDatasetIds", "[\"" + DS_A + "\",\"" + DS_B + "\"]",
+                    "alignments", "[]",
+                    "classWrappers", classWrappers,
+                    "modelId", MODEL_ID.toString()
+            )));
+
+            assertThat(r.success()).isFalse();
+            assertThat(r.errorCode()).isEqualTo("INVALID_PARAMETER");
+            assertThat(r.errorMessage())
+                    .contains("http://src-a/Person")
+                    .contains("read_text");
+            verify(graphStore, never()).replaceDraft(any(), any(), any(), any());
+        }
     }
 
     @Nested
@@ -391,10 +445,74 @@ class SchemaIntegrationOperatorTest {
         }
     }
 
+    @Nested
+    @DisplayName("validate operation — a compile that writes nothing (J4-P5, J4-F8)")
+    class Validate {
+
+        @Test
+        @DisplayName("names the integrated classes and their sources, says what would be deferred, and writes no draft")
+        void validateReportsWithoutWriting() throws Exception {
+            Model sourceA = sourceClassModel("http://src-a/Person");
+            sourceA.add(sourceA.createResource("http://src-a/name"), RDF.type, RDF.Property);
+            sourceA.add(sourceA.createResource("http://src-a/name"), RDFS.domain, sourceA.createResource("http://src-a/Person"));
+            Model sourceB = sourceClassModel("http://src-b/Employee");
+            sourceB.add(sourceB.createResource("http://src-b/fullName"), RDF.type, RDF.Property);
+            sourceB.add(sourceB.createResource("http://src-b/fullName"), RDFS.domain, sourceB.createResource("http://src-b/Employee"));
+            when(graphStore.query(any(), any())).thenReturn(sourceA).thenReturn(sourceB);
+            UUID classMapping = UUID.randomUUID();
+            UUID propertyMapping = UUID.randomUUID();
+            String alignments = objectMapper.writeValueAsString(new Object[]{
+                    Map.of("mappingId", classMapping.toString(), "iriA", "http://src-a/Person",
+                            "iriB", "http://src-b/Employee", "label", "Person", "type", "class"),
+                    Map.of("mappingId", propertyMapping.toString(), "iriA", "http://src-a/name",
+                            "iriB", "http://src-c/missing", "label", "name", "type", "datatype")});
+
+            OperatorResult r = operator.execute(req("validate", Map.of(
+                    "sourceDatasetIds", "[\"" + DS_A + "\",\"" + DS_B + "\"]",
+                    "alignments", alignments)));
+
+            assertThat(r.success()).as(String.valueOf(r.errorMessage())).isTrue();
+            JsonNode classes = objectMapper.readTree(r.data().get("integratedClasses"));
+            assertThat(classes).hasSize(1);
+            assertThat(classes.get(0).path("name").asText()).isEqualTo("Person");
+            assertThat(classes.get(0).path("sourceClasses").toString())
+                    .contains("http://src-a/Person").contains("http://src-b/Employee");
+            assertThat(r.data().get("appliedMappingIds")).isEqualTo(classMapping.toString());
+            assertThat(r.data().get("deferredMappingIds")).isEqualTo(propertyMapping.toString());
+            assertThat(objectMapper.readTree(r.data().get("unusedAlignments")).get(0).path("reason").asText())
+                    .contains("missing");
+            verify(graphStore, org.mockito.Mockito.never())
+                    .replaceDraft(any(), any(), any(Model.class), any(AuditedActor.class));
+        }
+
+        @Test
+        @DisplayName("an alignment the integrator refuses is INVALID_ALIGNMENT naming that alignment's id")
+        void aRefusedAlignmentNamesItsMapping() throws Exception {
+            Model sourceA = sourceClassModel("http://src-a/Person");
+            sourceA.add(sourceA.createResource("http://src-a/name"), RDF.type, RDF.Property);
+            sourceA.add(sourceA.createResource("http://src-a/name"), RDFS.domain, sourceA.createResource("http://src-a/Person"));
+            when(graphStore.query(any(), any())).thenReturn(sourceA).thenReturn(sourceClassModel("http://src-b/Employee"));
+            UUID mapping = UUID.randomUUID();
+            String alignments = objectMapper.writeValueAsString(new Object[]{
+                    Map.of("mappingId", mapping.toString(), "iriA", "http://src-a/name",
+                            "iriB", "http://src-b/Employee", "label", "Person", "type", "class")});
+
+            OperatorResult r = operator.execute(req("validate", Map.of(
+                    "sourceDatasetIds", "[\"" + DS_A + "\",\"" + DS_B + "\"]",
+                    "alignments", alignments)));
+
+            assertThat(r.errorCode()).isEqualTo("INVALID_ALIGNMENT");
+            assertThat(r.errorMessage()).isEqualTo("Invalid CLASS alignment (Person): http://src-a/name is not an rdfs:Class");
+            assertThat(r.data()).containsEntry("mappingId", mapping.toString());
+        }
+    }
+
     // ─── Helpers ─────────────────────────────────────────────────────────────
 
     private OperatorRequest req(String operation, Map<String, String> params) {
-        return new OperatorRequest(TENANT_ID, USER_ID, operation, params);
+        Map<String, String> withProject = new java.util.HashMap<>(params);
+        withProject.putIfAbsent("projectId", PROJECT.toString());
+        return new OperatorRequest(TENANT_ID, USER_ID, operation, withProject);
     }
 
     private static Model sourceClassModel(String iri) {

@@ -3,18 +3,17 @@ package edu.upc.dtak.aran.core.service;
 import edu.upc.dtak.aran.core.domain.DataRepository;
 import edu.upc.dtak.aran.core.domain.Dataset;
 import edu.upc.dtak.aran.core.domain.DatasetRefresh;
-import edu.upc.dtak.aran.core.domain.DatasetRefreshRepository;
 import edu.upc.dtak.aran.core.domain.DatasetRepository;
 import edu.upc.dtak.aran.core.domain.DatasetStatus;
 import edu.upc.dtak.aran.core.domain.Job;
+import edu.upc.dtak.aran.core.domain.ParquetExtract;
 import edu.upc.dtak.aran.core.domain.RelationalDatabaseRepository;
 import edu.upc.dtak.aran.core.domain.TableExtractor;
 import edu.upc.dtak.aran.core.domain.TenantRole;
 import edu.upc.dtak.aran.core.fake.CapturingLakeClient;
-import edu.upc.dtak.aran.core.fake.RecordingUsageEventRepository;
-import edu.upc.dtak.aran.core.fake.UncappedLicenses;
+import edu.upc.dtak.aran.core.fake.InMemoryDatasetRefreshRepository;
+import edu.upc.dtak.aran.core.fake.NoopBootstrapOperator;
 import edu.upc.dtak.aran.core.identity.AuthenticatedUser;
-import edu.upc.dtak.aran.core.operator.OperatorOrchestrator;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
@@ -65,36 +64,7 @@ class DatasetJdbcExtractImportTest {
 
     private final CapturingLakeClient lake = new CapturingLakeClient();
     private final RecordingExtractor extractor = new RecordingExtractor();
-    private final InMemoryRefreshes refreshStore = new InMemoryRefreshes();
-
-    /** Enough of the port to see what an import records. Not a mock: the assertions are on state. */
-    private static final class InMemoryRefreshes implements DatasetRefreshRepository {
-        final java.util.Map<UUID, DatasetRefresh> byDataset = new java.util.LinkedHashMap<>();
-
-        @Override public Optional<DatasetRefresh> findByDataset(
-                edu.upc.dtak.aran.core.tenant.TenantContext t, UUID datasetId) {
-            return Optional.ofNullable(byDataset.get(datasetId));
-        }
-
-        @Override public List<DatasetRefresh> findAllByRepository(
-                edu.upc.dtak.aran.core.tenant.TenantContext t, UUID repositoryId) {
-            return List.copyOf(byDataset.values());
-        }
-
-        @Override public DatasetRefresh save(
-                edu.upc.dtak.aran.core.tenant.TenantContext t, DatasetRefresh refresh) {
-            byDataset.put(refresh.datasetId(), refresh);
-            return refresh;
-        }
-
-        @Override public void delete(edu.upc.dtak.aran.core.tenant.TenantContext t, UUID datasetId) {
-            byDataset.remove(datasetId);
-        }
-
-        @Override public List<DatasetRefresh> claimDue(java.time.Instant now, int limit) {
-            return List.of();
-        }
-    }
+    private final InMemoryDatasetRefreshRepository refreshStore = new InMemoryDatasetRefreshRepository();
 
     /** Records what it was asked for and hands back parquet-shaped bytes without a database. */
     private static final class RecordingExtractor implements TableExtractor {
@@ -103,38 +73,15 @@ class DatasetJdbcExtractImportTest {
         RuntimeException failWith;
 
         @Override
-        public Extracted extract(RelationalDatabaseRepository repository, String table, long maxBytes) {
+        public ParquetExtract extract(RelationalDatabaseRepository repository, String table, long maxBytes) {
             this.table = table;
             this.maxBytes = maxBytes;
             if (failWith != null) {
                 throw failWith;
             }
-            return new Extracted("PAR1-not-really".getBytes(java.nio.charset.StandardCharsets.UTF_8), 7);
+            return new ParquetExtract("PAR1-not-really".getBytes(java.nio.charset.StandardCharsets.UTF_8), 7);
         }
     }
-
-    /**
-     * A bootstrapping operator that succeeds and does nothing.
-     *
-     * <p>Every path here ends in a bootstrap, and the job body now runs inline, so an orchestrator
-     * with no operators would fail every test with OPERATOR_NOT_FOUND — a failure about the
-     * fixture, not about materialization, which is what these tests are for.
-     */
-    private static final edu.upc.dtak.aran.core.operator.Operator NOOP_BOOTSTRAP =
-            new edu.upc.dtak.aran.core.operator.Operator() {
-                @Override public String getOperatorId() {
-                    return "bootstrapping";
-                }
-
-                @Override public String getDisplayName() {
-                    return "no-op bootstrap";
-                }
-
-                @Override public edu.upc.dtak.aran.core.operator.OperatorResult execute(
-                        edu.upc.dtak.aran.core.operator.OperatorRequest request) {
-                    return edu.upc.dtak.aran.core.operator.OperatorResult.success(Map.of());
-                }
-            };
 
     private DatasetService service(Optional<TableExtractor> tableExtractor) {
         return serviceWithModel(tableExtractor, org.mockito.Mockito.mock(IntegrationModelService.class));
@@ -149,12 +96,11 @@ class DatasetJdbcExtractImportTest {
      */
     private DatasetService serviceWithModel(Optional<TableExtractor> tableExtractor,
                                             IntegrationModelService model) {
-        return new DatasetService(
-                datasetRepository, repositoryService, lake,
-                new OperatorOrchestrator(List.of(NOOP_BOOTSTRAP)), jobService,
-                new UsageService(new RecordingUsageEventRepository()),
-                UncappedLicenses.create(), tableExtractor, Optional.empty(), Optional.of(refreshStore),
-                Optional.empty(), model, Optional.empty());
+        return DatasetServiceFixture.over(datasetRepository, repositoryService, lake)
+                .operators(new NoopBootstrapOperator()).jobService(jobService)
+                .tableExtractor(tableExtractor).refreshes(Optional.of(refreshStore))
+                .integrationModels(model)
+                .build();
     }
 
     private static AuthenticatedUser caller() {
@@ -185,7 +131,7 @@ class DatasetJdbcExtractImportTest {
         // that only recorded the submission would leave these assertions testing nothing. Running
         // it here also means a failure inside the body surfaces as the exception the caller would
         // see, which is what the refusal tests assert on.
-        when(jobService.submit(any(), any(), any(), any(), any(), any())).thenAnswer(inv -> {
+        when(jobService.submit(any(), any(), any(), any(), any(), any(), any())).thenAnswer(inv -> {
             JobService.JobTask task = inv.getArgument(5);
             task.run(edu.upc.dtak.aran.core.operator.ProgressReporter.NOOP);
             return new Job(
@@ -196,8 +142,8 @@ class DatasetJdbcExtractImportTest {
     }
 
     private void repositoryIs(DataRepository repository, String... tables) {
-        when(repositoryService.getRepository(any(), any(), any())).thenReturn(repository);
-        when(repositoryService.listAvailableDatasets(any(), any(), any())).thenReturn(List.of(tables));
+        when(repositoryService.getRepository(any(), any(), any(), any())).thenReturn(repository);
+        when(repositoryService.listAvailableDatasets(any(), any(), any(), any())).thenReturn(List.of(tables));
     }
 
     @Test
@@ -321,6 +267,32 @@ class DatasetJdbcExtractImportTest {
     }
 
     @Test
+    @DisplayName("a failed extract says which table failed and why on the job row, without the source's address")
+    void failed_extract_is_explained_on_the_job() {
+        repositoryIs(repo("MYSQL", false), "orders");
+        extractor.failWith = new IllegalStateException("extract of 'orders' from MYSQL failed:"
+                + " Communications link failure to db.internal:3306, SELECT command denied to user 'u'");
+        edu.upc.dtak.aran.core.fake.InMemoryJobRepository jobs = new edu.upc.dtak.aran.core.fake.InMemoryJobRepository();
+        DatasetService service = DatasetServiceFixture.over(datasetRepository, repositoryService, lake)
+                .operators(new NoopBootstrapOperator())
+                .jobService(new JobService(jobs, Runnable::run, (jobId, snapshot) -> { }))
+                .tableExtractor(Optional.of(extractor)).refreshes(Optional.of(refreshStore))
+                .integrationModels(org.mockito.Mockito.mock(IntegrationModelService.class))
+                .build();
+
+        UUID jobId = java.util.Objects.requireNonNull(service
+                .registerDatasetFromRepositoryTable(caller(), PROJECT, REPOSITORY, "orders").bootstrapJobId());
+
+        Job job = jobs.findById(new edu.upc.dtak.aran.core.tenant.TenantContext(TENANT.toString()), jobId)
+                .orElseThrow();
+        assertThat(job.errorCode()).isEqualTo(DatasetService.IMPORT_FAILED);
+        assertThat(job.errorMessage())
+                .startsWith("extract of 'orders' from MYSQL failed:")
+                .contains("SELECT command denied")
+                .doesNotContain("db.internal");
+    }
+
+    @Test
     @DisplayName("an engine declaring a mechanism this build cannot run is a wiring fault, not a user error")
     void mechanism_mismatch_is_not_blamed_on_the_user() {
         // UnsupportedOperationException out of the extractor means the engine's declaration and the
@@ -402,7 +374,7 @@ class DatasetJdbcExtractImportTest {
     private List<String> submittedJobTypes() {
         ArgumentCaptor<String> jobType = ArgumentCaptor.forClass(String.class);
         org.mockito.Mockito.verify(jobService, org.mockito.Mockito.atLeastOnce())
-                .submit(any(), any(), jobType.capture(), any(), any(), any());
+                .submit(any(), any(), jobType.capture(), any(), any(), any(), any());
         return jobType.getAllValues();
     }
 }

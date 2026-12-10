@@ -68,6 +68,12 @@ aran:
     # happens when a guard tests SPRING_PROFILES_ACTIVE for "dev"/"test": "e2e"
     # contains neither, and this profile had to work around it.
     allow-insecure-defaults: true
+    # The whole browser suite is one address, so every parallel worker's anonymous requests (the
+    # sign-in page's policy read, the health probes) share one per-address allowance. At the
+    # production 60 a minute a full run met 429 even after waiting out Retry-After (LATE-39).
+    # No browser test checks the anonymous limit; RateLimitingIntegrationIT does, at 60.
+    rate-limit:
+      anon-per-minute: 6000
   identity:
     keycloak:
       base-url: http://localhost:8180

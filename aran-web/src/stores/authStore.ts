@@ -2,11 +2,10 @@ import { create } from 'zustand'
 import { api } from '@/services/api'
 import { logout as kcLogout } from '@/services/keycloak'
 import type { Me, TenantMembership } from '@/services/types'
+import { readStoredJson, removeStored } from '@/lib/browserStorage'
 
 interface AuthState {
   me: Me | null
-  loading: boolean
-  isReady: boolean
   /**
    * Where loading `/api/me` stands. `error` is rendered in place by RequireAuth, with the
    * failure in `sessionError` — it used to become a redirect to /offline, whose green health
@@ -29,18 +28,11 @@ interface AuthState {
 const LS_USER_OVERRIDE_PREFIX = 'aran.user.profile.override.'
 
 function getOverride(subject: string): Partial<Me> {
-  try {
-    const data = localStorage.getItem(LS_USER_OVERRIDE_PREFIX + subject)
-    return data ? JSON.parse(data) : {}
-  } catch {
-    return {}
-  }
+  return (readStoredJson(LS_USER_OVERRIDE_PREFIX + subject) ?? {}) as Partial<Me>
 }
 
 export const useAuthStore = create<AuthState>((set, get) => ({
   me: null,
-  loading: false,
-  isReady: false,
   sessionStatus: 'idle',
   sessionError: null,
   sessionExpired: false,
@@ -51,7 +43,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   setSessionExpired: (expired) => set({ sessionExpired: expired }),
 
   loadMe: async () => {
-    set({ loading: true, sessionStatus: 'loading', sessionError: null })
+    set({ sessionStatus: 'loading', sessionError: null })
     try {
       const serverMe = await api.me()
       const override = getOverride(serverMe.subject)
@@ -73,15 +65,12 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         tenants,
         activeTenantId: activeTenant?.tenantId ?? null,
         activeTenant,
-        isReady: true,
         sessionStatus: 'ready',
       })
       return true
     } catch (err: unknown) {
-      set({ isReady: false, sessionStatus: 'error', sessionError: err })
+      set({ sessionStatus: 'error', sessionError: err })
       return false
-    } finally {
-      set({ loading: false })
     }
   },
 
@@ -96,26 +85,18 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       console.error('Failed to persist user profile overrides:', e)
     }
 
-    const tenants = updatedMe.tenants ?? []
-    const activeTenant = tenants.find((t) => t.tenantId === get().activeTenantId) ?? null
-
-    set({ me: updatedMe, tenants, activeTenant })
+    set({ me: updatedMe })
   },
 
   logout: () => {
     const { me } = get()
     const subject = me?.subject
     set({
-      me: null, tenants: [], activeTenantId: null, activeTenant: null, isReady: false,
+      me: null, tenants: [], activeTenantId: null, activeTenant: null,
       sessionStatus: 'idle', sessionError: null, sessionExpired: false,
     })
-    if (subject) {
-      try {
-        localStorage.removeItem(LS_USER_OVERRIDE_PREFIX + subject)
-      } catch {
-        // We are logging out regardless; a failed cleanup must not block that.
-      }
-    }
+    // We are logging out regardless; a failed cleanup must not block that.
+    if (subject) removeStored(LS_USER_OVERRIDE_PREFIX + subject)
     kcLogout()
   },
 }))

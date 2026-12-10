@@ -5,6 +5,7 @@ import { useLocation } from 'react-router-dom';
 import type { DriveStep, Driver } from 'driver.js';
 import { useAuthStore } from '../stores/authStore';
 import { useTutorialStore } from '../stores/useTutorialStore';
+import useProjectsStore from '../stores/projectsStore';
 import { tourForPath, tourSteps } from './tours/tourRegistry';
 import { isDemoUser } from '../services/demo/demoInterceptor';
 
@@ -62,7 +63,11 @@ export const TutorialManager: React.FC = () => {
     const startTour = async () => {
       // Outside the demo, a scenario tour opens by saying it narrates the demo scenario and what
       // an empty workspace can do here (J1-F12).
-      const steps = resolvableSteps(tourSteps(tour, { demo: isDemo }));
+      // With no project yet, Home's tour points at the setup checklist instead (read at start, not
+      // subscribed: a project created mid-tour should not restart it).
+      const projects = useProjectsStore.getState();
+      const emptyWorkspace = projects.status === 'ready' && projects.projects.length === 0;
+      const steps = resolvableSteps(tourSteps(tour, { demo: isDemo, emptyWorkspace }));
 
       // Nothing left to show — settle the state anyway, or the effect re-runs
       // on the next render and the user is stuck in a silent retry loop.

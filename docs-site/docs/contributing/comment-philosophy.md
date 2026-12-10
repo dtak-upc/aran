@@ -1,7 +1,6 @@
 ---
 title: 'Comment philosophy'
 sidebar_label: 'Comment philosophy'
-sidebar_position: 3
 description: 'Why this repository comments the way it does, and the rule a reviewer will apply to a new comment.'
 # Diátaxis mode: explanation
 ---

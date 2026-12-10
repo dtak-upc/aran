@@ -1,5 +1,6 @@
 import { test as base } from '@playwright/test';
-import { storageStatePath } from './stack/specUsers';
+import type { Browser, BrowserContext, Page } from '@playwright/test';
+import { secondStorageStatePath, storageStatePath, type SecondPersonId } from './stack/specUsers';
 import { ProjectsPage } from './pages/ProjectsPage';
 import { RepositoriesPage } from './pages/RepositoriesPage';
 import { DatasetsPage } from './pages/DatasetsPage';
@@ -9,6 +10,9 @@ import { WorkbenchPage } from './pages/WorkbenchPage';
 import { ProductsPage } from './pages/ProductsPage';
 import { Journey } from './pages/Journey';
 import { JobsDrawerPage } from './pages/JobsDrawerPage';
+import { VersionsPage } from './pages/VersionsPage';
+import { ClassesPage } from './pages/ClassesPage';
+import { ApiSession } from './pages/ApiSession';
 
 /**
  * Binds a spec to its own Keycloak user, hence its own tenant. The schema
@@ -21,7 +25,7 @@ export function specUser(specId: string): { storageState: string } {
   return { storageState: storageStatePath(specId) };
 }
 
-type AranPages = {
+export type AranPages = {
   projects: ProjectsPage;
   repositories: RepositoriesPage;
   datasets: DatasetsPage;
@@ -31,7 +35,41 @@ type AranPages = {
   products: ProductsPage;
   journey: Journey;
   jobs: JobsDrawerPage;
+  versions: VersionsPage;
+  classes: ClassesPage;
+  api: ApiSession;
 };
+
+/** Every page object over one page: for a second person's page, which the fixtures do not cover. */
+export function aranPages(page: Page): AranPages {
+  const projects = new ProjectsPage(page);
+  const repositories = new RepositoriesPage(page);
+  const datasets = new DatasetsPage(page);
+  return {
+    projects, repositories, datasets,
+    alignments: new AlignmentsPage(page),
+    drift: new DriftPage(page),
+    workbench: new WorkbenchPage(page),
+    products: new ProductsPage(page),
+    journey: new Journey(projects, repositories, datasets),
+    jobs: new JobsDrawerPage(page),
+    versions: new VersionsPage(page),
+    classes: new ClassesPage(page),
+    api: new ApiSession(page),
+  };
+}
+
+/**
+ * A browser of its own for a spec's second person (`SECOND_PEOPLE`), signed in as them: an
+ * organisation MEMBER, not an owner, in the spec's tenant. The caller closes `context`.
+ */
+export async function secondPerson(browser: Browser, specId: SecondPersonId, baseURL: string | undefined): Promise<{
+  context: BrowserContext; page: Page; pages: AranPages;
+}> {
+  const context = await browser.newContext({ storageState: secondStorageStatePath(specId), baseURL });
+  const page = await context.newPage();
+  return { context, page, pages: aranPages(page) };
+}
 
 export const test = base.extend<AranPages>({
   projects: async ({ page }, use) => {
@@ -60,6 +98,15 @@ export const test = base.extend<AranPages>({
   },
   jobs: async ({ page }, use) => {
     await use(new JobsDrawerPage(page));
+  },
+  versions: async ({ page }, use) => {
+    await use(new VersionsPage(page));
+  },
+  classes: async ({ page }, use) => {
+    await use(new ClassesPage(page));
+  },
+  api: async ({ page }, use) => {
+    await use(new ApiSession(page));
   },
 });
 

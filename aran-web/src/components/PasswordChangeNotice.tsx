@@ -1,5 +1,6 @@
 import React from 'react';
 import { X } from 'lucide-react';
+import { LAYER } from './ui/layers';
 import { type ActionOutcome, passwordChangeMessage } from '../services/keycloak';
 
 /**
@@ -16,7 +17,7 @@ export const PasswordChangeNotice: React.FC<{ outcome: ActionOutcome; onDismiss:
   <div
     role={outcome === 'error' ? 'alert' : 'status'}
     data-testid="password-change-notice"
-    className={`fixed bottom-4 left-60 z-50 flex max-w-sm items-start gap-2 rounded-md border px-3 py-2 text-xs shadow-lg bg-card ${
+    className={`fixed bottom-4 left-60 ${LAYER.notice} flex max-w-sm items-start gap-2 rounded-md border px-3 py-2 text-xs shadow-lg bg-card ${
       outcome === 'error' ? 'border-error/40 text-error' : 'border-border text-foreground'
     }`}
   >
@@ -31,5 +32,3 @@ export const PasswordChangeNotice: React.FC<{ outcome: ActionOutcome; onDismiss:
     </button>
   </div>
 );
-
-export default PasswordChangeNotice;

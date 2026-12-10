@@ -7,6 +7,8 @@ import type {
   CubeEvidenceClass,
   CubeEvidenceEdge,
 } from '@/services/types';
+import { localNameOrCurie } from './iri';
+import { plural } from './format';
 
 /**
  * The evidence → suggestion half of the "shape as cube" wizard.
@@ -119,7 +121,7 @@ export function rankFactCandidates(evidence: CubeEvidence): FactCandidate[] {
         edgesOut,
         edgesIn,
         demotedReason: demoted
-          ? `referenced by ${edgesIn} class${edgesIn === 1 ? '' : 'es'} — looks like a dimension`
+          ? `referenced by ${plural(edgesIn, 'class', 'classes')} — looks like a dimension`
           : null,
       };
     })
@@ -464,18 +466,13 @@ export const CALENDAR_LEVELS = ['year', 'quarter', 'month', 'day'];
  */
 export const CALENDAR_PRESELECTED = false;
 
-/** Local name of an XSD range, which may be written `xsd:date` or as a full IRI. */
-function xsdLocal(xsd: string): string {
-  const cut = Math.max(xsd.lastIndexOf('#'), xsd.lastIndexOf('/'), xsd.lastIndexOf(':'));
-  return xsd.slice(cut + 1).toLowerCase();
-}
-
 /** The first date-typed column of a fact, as a generated-calendar offer; null when the fact
  *  has no date at all, in which case the wizard offers nothing rather than an empty card. */
 export function suggestCalendar(cls: CubeEvidenceClass): CubeCalendarDto | null {
   const col = cls.properties.find((p) => {
     if (!p.xsd) return false;
-    const local = xsdLocal(p.xsd);
+    // An XSD range may be written `xsd:date` or as a full IRI.
+    const local = localNameOrCurie(p.xsd).toLowerCase();
     return local === 'date' || local === 'datetime';
   });
   return col ? { fromColumnIri: col.iri, levels: [...CALENDAR_LEVELS] } : null;

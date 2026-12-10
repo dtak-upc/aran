@@ -1,5 +1,10 @@
 package edu.upc.dtak.aran.operators.queryengine;
 
+import edu.upc.dtak.aran.core.testing.TestProjects;
+
+import static edu.upc.dtak.aran.operators.queryengine.QueryEngineFixtures.TENANT;
+import static edu.upc.dtak.aran.operators.queryengine.QueryEngineFixtures.pinSnapshot;
+import static edu.upc.dtak.aran.operators.queryengine.QueryEngineFixtures.stubLakeParquet;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -11,29 +16,20 @@ import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import edu.upc.dtak.aran.core.domain.DataProductRepository;
 import edu.upc.dtak.aran.core.domain.DataRepository;
 import edu.upc.dtak.aran.core.domain.DataRepositoryRepository;
 import edu.upc.dtak.aran.core.domain.Dataset;
 import edu.upc.dtak.aran.core.domain.DatasetRepository;
 import edu.upc.dtak.aran.core.domain.GraphStore;
-import edu.upc.dtak.aran.core.domain.IntegrationModelRepository;
 import edu.upc.dtak.aran.core.domain.LakeClient;
 import edu.upc.dtak.aran.core.domain.ObjectStorageRepository;
 import edu.upc.dtak.aran.core.operator.OperatorRequest;
 import edu.upc.dtak.aran.core.operator.OperatorResult;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.sql.Connection;
-import java.sql.DriverManager;
-import java.sql.Statement;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
-import org.apache.jena.rdf.model.Model;
 import org.apache.jena.rdf.model.ModelFactory;
-import org.apache.jena.rdf.model.Resource;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -54,7 +50,6 @@ import org.junit.jupiter.api.Test;
 @DisplayName("MATERIALIZED object storage — read from the lake snapshot, not live over httpfs")
 class ObjectStorageMaterializedQueryTest {
 
-    private static final String TENANT = "11111111-1111-1111-1111-111111111111";
     private static final String NS = "http://www.essi.upc.edu/DTIM/NextiaDI/";
     private static final String PEOPLE = NS + "integration/People";
     private static final String P_ID = NS + "integration/id";
@@ -76,17 +71,12 @@ class ObjectStorageMaterializedQueryTest {
         MappingCatalog cat = new MappingCatalog(
                 Map.of(PEOPLE, new MappingCatalog.IntegratedClass(PEOPLE, List.of(sv))),
                 List.of(), List.of(), "v1");
-        when(catalogOperator.getCatalog(any())).thenReturn(cat);
+        when(catalogOperator.getCatalog(any(), any())).thenReturn(cat);
 
         // The active schema graph: a real (non-blank) snapshot id marks this dataset copied into the
         // lake. The object key is still recorded, but MATERIALIZED must ignore it and read the copy.
-        Model g = ModelFactory.createDefaultModel();
-        Resource c = g.createResource("urn:src:People");
-        g.add(c, g.createProperty(NS + "datasetId"), DS.toString());
-        g.add(c, g.createProperty(NS + "snapshotId"), SNAPSHOT_ID);
-        g.add(c, g.createProperty(NS + "format"), "PARQUET");
-        g.add(c, g.createProperty(NS + "iterator"), "people.parquet");
-        when(graphStore.query(any(), anyString())).thenReturn(g);
+        when(graphStore.query(any(), anyString())).thenReturn(pinSnapshot(ModelFactory.createDefaultModel(),
+                DS.toString(), SNAPSHOT_ID, "PARQUET", "people.parquet"));
 
         // The dataset row carries the snapshot — the per-dataset signal SourceAccess.resolve reads.
         when(datasetRepository.findById(any(), eq(DS)))
@@ -98,31 +88,16 @@ class ObjectStorageMaterializedQueryTest {
         // The lake hands back a snapshot whose rows exist in no object store: carol/dave. A query
         // returning them proves the snapshot path ran. downloadSnapshotTo is stubbed to actually
         // write the parquet the resolver then reads.
-        when(lake.downloadSnapshotTo(any(), eq(SNAPSHOT_ID), any())).thenAnswer(inv -> {
-            Path target = inv.getArgument(2);
-            writeParquet(target);
-            return "application/vnd.apache.parquet";
-        });
+        stubLakeParquet(lake, SNAPSHOT_ID, "SELECT * FROM (VALUES (1, 'carol'), (2, 'dave')) AS t(id, name)");
 
-        return new QueryEngineOperator(
-                graphStore, catalogOperator, lake, mapper,
-                mock(IntegrationModelRepository.class), datasetRepository, dataRepositoryRepository,
-                new SnapshotCache(lake, "", 0L), mock(DataProductRepository.class));
-    }
-
-    private static void writeParquet(Path target) throws Exception {
-        Files.deleteIfExists(target); // COPY TO creates the file
-        try (Connection c = DriverManager.getConnection("jdbc:duckdb:");
-             Statement s = c.createStatement()) {
-            s.execute("COPY (SELECT * FROM (VALUES (1, 'carol'), (2, 'dave')) AS t(id, name)) TO '"
-                    + target.toAbsolutePath() + "' (FORMAT parquet)");
-        }
+        return QueryEngineFixtures.operator().graphStore(graphStore).catalogOperator(catalogOperator).lake(lake)
+                .mapper(mapper).datasets(datasetRepository).repositories(dataRepositoryRepository).build();
     }
 
     @Test
     @DisplayName("run-oql reads the lake snapshot's rows, not the object store")
     void materializedReadsFromLakeSnapshot() throws Exception {
-        OperatorResult result = operator().execute(new OperatorRequest(TENANT, null, "run-oql",
+        OperatorResult result = operator().execute(TestProjects.request(TENANT, null, "run-oql",
                 Map.of("oql", "SELECT People.name FROM People")));
 
         assertThat(result.success()).as(String.valueOf(result.errorMessage())).isTrue();
@@ -140,7 +115,7 @@ class ObjectStorageMaterializedQueryTest {
     @Test
     @DisplayName("the plan annotates the materialized source MATERIALIZED, matching what ran")
     void planAnnotationIsMaterialized() throws Exception {
-        OperatorResult result = operator().execute(new OperatorRequest(TENANT, null, "rewrite-oql",
+        OperatorResult result = operator().execute(TestProjects.request(TENANT, null, "rewrite-oql",
                 Map.of("oql", "SELECT People.name FROM People")));
 
         assertThat(result.success()).as(String.valueOf(result.errorMessage())).isTrue();
@@ -155,7 +130,7 @@ class ObjectStorageMaterializedQueryTest {
     void materializedDoesNotReadObjectStorageLive() throws Exception {
         // If the resolver mis-selected FEDERATED it would try to reach http://127.0.0.1:1 (a dead
         // endpoint) and fail; success is itself proof, but pin the intent: the lake was used.
-        OperatorResult result = operator().execute(new OperatorRequest(TENANT, null, "run",
+        OperatorResult result = operator().execute(TestProjects.request(TENANT, null, "run",
                 Map.of("sql", "SELECT * FROM int_People")));
 
         assertThat(result.success()).as(String.valueOf(result.errorMessage())).isTrue();

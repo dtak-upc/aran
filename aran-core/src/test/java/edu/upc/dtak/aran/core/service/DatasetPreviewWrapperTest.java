@@ -5,10 +5,7 @@ import edu.upc.dtak.aran.core.domain.DatasetPreview;
 import edu.upc.dtak.aran.core.domain.DatasetRepository;
 import edu.upc.dtak.aran.core.domain.LakeClient;
 import edu.upc.dtak.aran.core.domain.TenantRole;
-import edu.upc.dtak.aran.core.fake.RecordingUsageEventRepository;
-import edu.upc.dtak.aran.core.fake.UncappedLicenses;
 import edu.upc.dtak.aran.core.identity.AuthenticatedUser;
-import edu.upc.dtak.aran.core.operator.OperatorOrchestrator;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
 
 import java.nio.charset.StandardCharsets;
@@ -17,7 +14,6 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
-import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.stream.Collectors;
@@ -63,22 +59,25 @@ class DatasetPreviewWrapperTest {
             new AuthenticatedUser(UUID.randomUUID(), "subject", tenantId, TenantRole.OWNER);
 
     private DatasetService service() {
-        return new DatasetService(
-                datasetRepository, repositoryService, lakeClient,
-                new OperatorOrchestrator(List.of()), mock(JobService.class),
-                new UsageService(new RecordingUsageEventRepository()),
-                UncappedLicenses.create(),
-                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(),
-                mock(IntegrationModelService.class), Optional.empty());
+        return DatasetServiceFixture.over(datasetRepository, repositoryService, lakeClient).build();
     }
 
-    /** A dataset with a snapshot the fake lake serves as {@code bytes} under {@code contentType}. */
+    /**
+     * A dataset with a snapshot the fake lake serves as {@code bytes} under {@code contentType},
+     * only by streaming it to a file: the byte-array download throws, so a preview that held the
+     * whole snapshot in the heap fails every test here.
+     */
     private void snapshotIs(String datasetName, byte[] bytes, String contentType) {
         Dataset dataset = new Dataset(datasetId, repositoryId, datasetName, "", "snap-1");
         when(datasetRepository.findById(any(TenantContext.class), eq(datasetId)))
                 .thenReturn(Optional.of(dataset));
-        when(lakeClient.downloadSnapshot(eq(tenantId), eq("snap-1")))
-                .thenReturn(new LakeClient.SnapshotBytes(bytes, contentType));
+        when(lakeClient.downloadSnapshot(any(), anyString()))
+                .thenThrow(new AssertionError("a preview must not hold the snapshot as an array"));
+        when(lakeClient.downloadSnapshotTo(eq(tenantId), eq("snap-1"), any(Path.class)))
+                .thenAnswer(call -> {
+                    Files.write(call.<Path>getArgument(2), bytes);
+                    return contentType;
+                });
     }
 
     private DatasetPreview preview(String wrapperSql) {
@@ -112,6 +111,17 @@ class DatasetPreviewWrapperTest {
     }
 
     @Test
+    @DisplayName("a CSV previews with the query path's reader: a ';' inside a quoted header is not a delimiter")
+    void csvPreviewReadsAsTheQueryReads() {
+        snapshotIs("prices.csv", "\"price;eur\",name\n10,ada\n".getBytes(StandardCharsets.UTF_8), "text/csv");
+
+        DatasetPreview result = preview("SELECT * FROM ${SNAPSHOT}");
+
+        assertThat(result.headers()).containsExactly("price;eur", "name");
+        assertThat(result.rows()).containsExactly(java.util.List.of("10", "ada"));
+    }
+
+    @Test
     @DisplayName("WRAPPER_VERIFY-5: a trailing -- comment cannot swallow the row cap")
     void trailingCommentCannotUncapThePreview() {
         String csv = "id,name\n" + IntStream.rangeClosed(1, 30)
@@ -131,9 +141,9 @@ class DatasetPreviewWrapperTest {
         // The other two shapes the old textual append got wrong. A trailing semicolon cannot
         // reach the engine today (Calcite's parser refuses it in the screen), so this pins the
         // helper itself rather than claiming an end-to-end behaviour the screen forbids.
-        assertThat(DatasetService.capPreviewRows("SELECT * FROM src_snapshot -- all"))
+        assertThat(DatasetPreviewer.capPreviewRows("SELECT * FROM src_snapshot -- all"))
                 .isEqualTo("SELECT * FROM (\nSELECT * FROM src_snapshot -- all\n) AS _aran_preview LIMIT 20");
-        assertThat(DatasetService.capPreviewRows("SELECT * FROM src_snapshot ;  "))
+        assertThat(DatasetPreviewer.capPreviewRows("SELECT * FROM src_snapshot ;  "))
                 .isEqualTo("SELECT * FROM (\nSELECT * FROM src_snapshot\n) AS _aran_preview LIMIT 20");
     }
 
@@ -185,7 +195,7 @@ class DatasetPreviewWrapperTest {
             try (Statement st = conn.createStatement()) {
                 st.execute("CREATE OR REPLACE VIEW src_snapshot AS SELECT * FROM read_csv_auto('"
                         + snapshot.toAbsolutePath() + "')");
-                DatasetService.lockDownFilesystem(st, allowed);
+                DatasetPreviewer.lockDownFilesystem(st, allowed);
             }
             // A statement DuckDB refuses is also a statement DuckDB closes, so each assertion
             // gets its own — otherwise the second failure is "Statement was closed", not the
@@ -267,7 +277,7 @@ class DatasetPreviewWrapperTest {
         Dataset dataset = new Dataset(datasetId, repositoryId, "people.csv", "", "snap-1");
         when(datasetRepository.findById(any(TenantContext.class), eq(datasetId)))
                 .thenReturn(Optional.of(dataset));
-        when(lakeClient.downloadSnapshot(eq(tenantId), anyString()))
+        when(lakeClient.downloadSnapshotTo(eq(tenantId), anyString(), any(Path.class)))
                 .thenThrow(new IllegalStateException("lake down"));
 
         assertThatThrownBy(() -> preview("SELECT * FROM ${SNAPSHOT}"))

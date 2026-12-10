@@ -56,9 +56,6 @@ import org.jspecify.annotations.NullMarked;
 @NullMarked
 public final class SourceCatalog {
 
-    /** How much of the dataset id disambiguates a collision. Matches {@link ProductCatalog}. */
-    private static final int SUFFIX_LENGTH = 8;
-
     /** A source class as the catalog needs it: which dataset, and which class within it. */
     public record SourceRef(String datasetId, String sourceClassIri) {}
 
@@ -67,14 +64,18 @@ public final class SourceCatalog {
 
     private final List<SourceTable> tables;
     private final Map<String, SourceTable> byName;
+    private final Map<SourceRef, SourceTable> byRef;
 
     private SourceCatalog(List<SourceTable> tables) {
         this.tables = List.copyOf(tables);
         Map<String, SourceTable> index = new LinkedHashMap<>();
+        Map<SourceRef, SourceTable> refIndex = new LinkedHashMap<>();
         for (SourceTable table : tables) {
             index.put(table.sqlName().toLowerCase(Locale.ROOT), table);
+            refIndex.put(new SourceRef(table.datasetId(), table.sourceClassIri()), table);
         }
         this.byName = Map.copyOf(index);
+        this.byRef = Map.copyOf(refIndex);
     }
 
     public static SourceCatalog of(Collection<SourceRef> refs) {
@@ -107,22 +108,19 @@ public final class SourceCatalog {
         return Optional.ofNullable(byName.get(sqlName.toLowerCase(Locale.ROOT)));
     }
 
+    /** The table standing for one source class of one dataset, matched on the exact pair. */
+    public Optional<SourceTable> byRef(String datasetId, String sourceClassIri) {
+        return Optional.ofNullable(byRef.get(new SourceRef(datasetId, sourceClassIri)));
+    }
+
     private static String uniqueName(SourceRef ref, Map<String, SourceRef> claimed) {
-        String base = normalise(ref.sourceClassIri());
-        if (!claimed.containsKey(base.toLowerCase(Locale.ROOT))) {
-            return base;
-        }
-        String id = ref.datasetId().replace("-", "");
-        for (int length = SUFFIX_LENGTH; length <= id.length(); length++) {
-            String candidate = base + "_" + id.substring(0, length);
-            if (!claimed.containsKey(candidate.toLowerCase(Locale.ROOT))) {
-                return candidate;
-            }
-        }
-        // Same dataset id and same class IRI would be the duplicate skipped above, so reaching here
-        // means two genuinely different datasets share an id — a corrupt catalog, not a name clash.
-        throw new IllegalStateException(
-                "could not derive a unique table name for source class " + ref.sourceClassIri());
+        // Same dataset id and same class IRI would be the duplicate skipped above, so running out
+        // of suffixes means two genuinely different datasets share an id — a corrupt catalog, not
+        // a name clash.
+        return CatalogNames.firstFree(normalise(ref.sourceClassIri()),
+                        ref.datasetId().replace("-", ""), claimed.keySet())
+                .orElseThrow(() -> new IllegalStateException(
+                        "could not derive a unique table name for source class " + ref.sourceClassIri()));
     }
 
     /** Source class IRI → SQL identifier, via the one normaliser that also names the views. */

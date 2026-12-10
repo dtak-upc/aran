@@ -44,4 +44,12 @@ public record SingerTapRepository(
     public RepositoryType type() {
         return RepositoryType.SINGER_TAP;
     }
+
+    /** Redacts the settings: the tap says which keys are secret, so all of them are treated as one. */
+    @Override
+    public String toString() {
+        return "SingerTapRepository[id=" + id + ", projectId=" + projectId + ", tenantId=" + tenantId
+                + ", name=" + name + ", description=" + description + ", tapId=" + tapId
+                + ", configJson=***]";
+    }
 }

@@ -20,7 +20,7 @@ import org.jspecify.annotations.Nullable;
  * (0.15 for a single equi-predicate) and never consults {@code getKeys()}/{@code isKey()}, so
  * a declared unique key on a join column is inert for join ordering. This handler special-cases
  * an INNER equi-join where one side's join key is a verified single-column key
- * ({@link AranStatistic#isKey}) and produces the standard many-to-one (PK–FK) estimate:
+ * ({@link WrapperStatistic#isKey}) and produces the standard many-to-one (PK–FK) estimate:
  *
  * <ul>
  *   <li>right key unique, left not → each left row matches ≤ 1 right row → {@code leftRows}</li>

@@ -1,7 +1,7 @@
 import React, { useState, useRef, useEffect, useLayoutEffect, useMemo } from 'react';
 import { MappedEdge, WorkbenchClass, edgeKey } from '../../lib/workbenchModel';
 import { savePositions, loadPositions } from '../../lib/workbenchStorage';
-import { PRESET_LAYOUTS } from '../../lib/demoLayouts';
+import { formatCompact } from '@/lib/format';
 
 const TYPE_COLOR = {
   integrated: '#3DCEA0',
@@ -31,13 +31,6 @@ function circleLayout(index: number, total: number): Position {
   const cx = 500, cy = 310, r = Math.min(200, 80 + total * 18);
   const angle = (index / total) * 2 * Math.PI - Math.PI / 2;
   return { x: cx + r * Math.cos(angle), y: cy + r * Math.sin(angle) };
-}
-
-function fmtCount(n: number): string {
-  if (n <= 0) return '';
-  if (n < 1_000) return `${n}`;
-  if (n < 1_000_000) return `${+(n / 1000).toFixed(n < 10_000 ? 1 : 0)}k`;
-  return `${+(n / 1_000_000).toFixed(1)}M`;
 }
 
 function simpleHash(s: string): string {
@@ -104,25 +97,17 @@ function runForceLayout(
 }
 
 interface GraphCanvasProps {
-  catalogData: { classes: WorkbenchClass[]; edges: MappedEdge[]; classByName: Record<string, WorkbenchClass> };
-  highlight?: { classes: Record<string, boolean>; fields: Record<string, boolean>; edges: Record<string, boolean> };
-  noDim?: boolean;
-  buildSelection?: { classes: Record<string, boolean>; joins: MappedEdge[] };
-  mode?: 'explore' | 'build';
+  catalogData: { classes: WorkbenchClass[]; edges: MappedEdge[] };
+  highlight?: { classes: Record<string, boolean>; edges: Record<string, boolean> };
   selectedId?: string | null;
   onNodeClick?: (className: string) => void;
   onNodeAdd?: (className: string) => void;
-  onEdgeClick?: (edge: MappedEdge) => void;
-  onLassoSelect?: (classNames: string[], edges: MappedEdge[]) => void;
 }
 
 export function GraphCanvas(props: GraphCanvasProps) {
   const { catalogData: { classes, edges } } = props;
-  const hl = props.highlight || { classes: {}, fields: {}, edges: {} };
-  const noDim = props.noDim;
+  const hl = props.highlight || { classes: {}, edges: {} };
   const anyHl = Object.keys(hl.classes).length > 0;
-  const build = props.buildSelection || { classes: {}, joins: [] };
-  const mode = props.mode || 'explore';
 
   // ── Canvas transform ──────────────────────────────────────────────────────
   const [zoom, setZoom] = useState(1);
@@ -150,7 +135,6 @@ export function GraphCanvas(props: GraphCanvasProps) {
 
     const nodes = classes.map((c, i) => {
       const base = (allSaved ? saved![c.name] : null)
-        ?? PRESET_LAYOUTS[c.name]
         ?? circleLayout(i, classes.length);
       return { name: c.name, x: base.x, y: base.y };
     });
@@ -264,8 +248,7 @@ export function GraphCanvas(props: GraphCanvasProps) {
 
   function onUp(e: React.MouseEvent<SVGSVGElement>) {
     if (lassoMode && lassoStart.current) {
-      const pt = toModelCoords(e.clientX, e.clientY);
-      finalizeLasso({ x1: lassoStart.current.x, y1: lassoStart.current.y, x2: pt.x, y2: pt.y });
+      finalizeLasso();
       return;
     }
     if (nodeDrag.current) {
@@ -283,20 +266,7 @@ export function GraphCanvas(props: GraphCanvasProps) {
     if (svgRef.current) svgRef.current.style.cursor = lassoMode ? 'crosshair' : 'grab';
   }
 
-  function finalizeLasso(r: LassoRect) {
-    const minX = Math.min(r.x1, r.x2), maxX = Math.max(r.x1, r.x2);
-    const minY = Math.min(r.y1, r.y2), maxY = Math.max(r.y1, r.y2);
-    if ((maxX - minX) * (maxY - minY) > 100) {
-      const selected: string[] = [];
-      classes.forEach(n => {
-        const p = positions[n.name]; if (!p) return;
-        if (p.x >= minX && p.x <= maxX && p.y >= minY && p.y <= maxY) selected.push(n.name);
-      });
-      if (selected.length > 0) {
-        const sel = new Set(selected);
-        props.onLassoSelect?.(selected, edges.filter(e => sel.has(e.from) && sel.has(e.to)));
-      }
-    }
+  function finalizeLasso() {
     lassoStart.current = null;
     setLassoRect(null);
     setLassoMode(false);
@@ -312,9 +282,6 @@ export function GraphCanvas(props: GraphCanvasProps) {
   }
 
   // ── Derived ───────────────────────────────────────────────────────────────
-  const joinKeys: Record<string, boolean> = {};
-  build.joins.forEach(j => { if (j._key) joinKeys[j._key] = true; });
-
   const cursor = lassoMode ? 'crosshair' : 'grab';
 
   // ── Render ────────────────────────────────────────────────────────────────
@@ -365,28 +332,41 @@ export function GraphCanvas(props: GraphCanvasProps) {
             const key = e._key || edgeKey(e, i);
             const aPos = positions[e.from], bPos = positions[e.to];
             if (!aPos || !bPos) return null;
+            if (e.from === e.to) {
+              // A self-join, drawn as a labelled loop above its node (audit §4.3 S7): it exists in
+              // the schema, and OQL refuses it — the label says both, so a reader neither misses
+              // it nor tries to write it.
+              const top = aPos.y - NODE_H / 2;
+              const x0 = aPos.x - 22, x1 = aPos.x + 22;
+              return (
+                <g key={key} data-testid="canvas-self-join" data-name={e.name} style={{ pointerEvents: 'none' }}>
+                  <title>{`${e.name}: a self-join — OQL refuses self-joins`}</title>
+                  <path d={`M${x0},${top} C${x0 - 26},${top - 58} ${x1 + 26},${top - 58} ${x1},${top}`} fill="none"
+                    style={{ stroke: 'var(--input)' }} strokeWidth={1.2} strokeDasharray="4 3" markerEnd="url(#arr)" />
+                  <g transform={`translate(${aPos.x - 62},${top - 62})`}>
+                    <rect width={124} height={16} rx={3} style={{ fill: 'var(--card)', stroke: 'var(--border)' }} />
+                    <text x={62} y={11} textAnchor="middle" fontFamily="JetBrains Mono, monospace" fontSize={9}
+                      style={{ fill: 'var(--muted-foreground)' }}>{e.name} · OQL refuses</text>
+                  </g>
+                </g>
+              );
+            }
             const p1 = boundary(bPos, aPos, 4, 4);
             const p2 = boundary(aPos, bPos, 6, 6);
-            const active = hl.edges[key], inJoin = joinKeys[key];
-            const dim = anyHl && !active && !noDim;
+            const active = hl.edges[key];
+            const dim = anyHl && !active;
             const mx = (p1.x + p2.x) / 2, my = (p1.y + p2.y) / 2;
-            const edgeStroke = (active || inJoin) ? '#E8B339' : 'var(--input)';
+            const edgeStroke = active ? '#E8B339' : 'var(--input)';
             return (
               <g key={key} opacity={dim ? 0.28 : 1} style={{ transition: 'opacity .2s' }}>
                 <path d={`M${p1.x},${p1.y} L${p2.x},${p2.y}`} fill="none"
-                  style={{ stroke: edgeStroke }} strokeWidth={(active || inJoin) ? 1.8 : 1.2}
-                  strokeDasharray={(active || inJoin) ? 'none' : '4 3'}
-                  markerEnd={(active || inJoin) ? 'url(#arrA)' : 'url(#arr)'} />
-                {mode === 'build' && !lassoMode && (
-                  <path d={`M${p1.x},${p1.y} L${p2.x},${p2.y}`} fill="none" stroke="transparent" strokeWidth={16}
-                    style={{ cursor: 'pointer' }}
-                    onMouseDown={ev => ev.stopPropagation()}
-                    onClick={ev => { ev.stopPropagation(); props.onEdgeClick?.(e); }} />
-                )}
+                  style={{ stroke: edgeStroke }} strokeWidth={active ? 1.8 : 1.2}
+                  strokeDasharray={active ? 'none' : '4 3'}
+                  markerEnd={active ? 'url(#arrA)' : 'url(#arr)'} />
                 <g transform={`translate(${mx - 30},${my - 9})`} style={{ pointerEvents: 'none' }}>
-                  <rect width={60} height={16} rx={3} style={{ fill: 'var(--card)', stroke: (active || inJoin) ? '#E8B339' : 'var(--border)' }} />
+                  <rect width={60} height={16} rx={3} style={{ fill: 'var(--card)', stroke: active ? '#E8B339' : 'var(--border)' }} />
                   <text x={30} y={11} textAnchor="middle" fontFamily="JetBrains Mono, monospace" fontSize={9}
-                    style={{ fill: (active || inJoin) ? '#E8B339' : 'var(--muted-foreground)' }}>{e.name}</text>
+                    style={{ fill: active ? 'var(--warning)' : 'var(--muted-foreground)' }}>{e.name}</text>
                 </g>
               </g>
             );
@@ -396,12 +376,26 @@ export function GraphCanvas(props: GraphCanvasProps) {
           {classes.map(n => {
             const pos = positions[n.name]; if (!pos) return null;
             const sel = props.selectedId === n.name;
-            const hi = hl.classes[n.name], inBuild = build.classes[n.name], isHover = hover === n.name;
-            const dim = anyHl && !hi && !sel && !noDim;
-            const ring = sel ? '#8B5CF6' : inBuild ? '#E8B339' : hi ? '#3DCEA0' : 'var(--border)';
-            const ringW = (sel || inBuild) ? 2 : hi ? 1.6 : 1;
+            const hi = hl.classes[n.name], isHover = hover === n.name;
+            const dim = anyHl && !hi && !sel;
+            const ring = sel ? '#8B5CF6' : hi ? '#3DCEA0' : 'var(--border)';
+            const ringW = sel ? 2 : hi ? 1.6 : 1;
             return (
               <g key={n.name}
+                // `canvas-node-`, never `catalog-class-`: the schema list stays mounted under the
+                // map, and the e2e page object counts every `catalog-class-*` id (§4.3 S7).
+                data-testid={`canvas-node-${n.name}`}
+                className="graph-node"
+                // Keyboard-first: each node is a Tab stop; Enter or Space is the click, and the
+                // double-click's "add" has its own key (Shift+Enter) so it is reachable too.
+                role="button"
+                tabIndex={0}
+                aria-label={`${n.name} — ${n.fields?.length || 0} properties`}
+                aria-pressed={sel}
+                onKeyDown={ev => {
+                  if (ev.key === 'Enter' && ev.shiftKey) { ev.preventDefault(); props.onNodeAdd?.(n.name); }
+                  else if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); props.onNodeClick?.(n.name); }
+                }}
                 transform={`translate(${pos.x - NODE_W / 2},${pos.y - NODE_H / 2})`}
                 opacity={dim ? 0.32 : 1}
                 style={{ cursor: lassoMode ? 'crosshair' : 'grab', transition: 'opacity .2s' }}
@@ -423,16 +417,16 @@ export function GraphCanvas(props: GraphCanvasProps) {
                 <text x={14} y={21} fontFamily="Inter, sans-serif" fontSize={13} fontWeight={600} style={{ fill: 'var(--foreground)' }}>{n.name}</text>
                 <text x={14} y={37} fontFamily="JetBrains Mono, monospace" fontSize={8.5} style={{ fill: 'var(--muted-foreground)' }} letterSpacing="0.04em">INTEGRATED</text>
                 <text x={14} y={50} fontFamily="JetBrains Mono, monospace" fontSize={9} style={{ fill: 'var(--muted-foreground)' }}>
-                  {n.fields?.length || 0} props{fmtCount(n.rowCount ?? 0) ? ` · ${fmtCount(n.rowCount ?? 0)} rows` : ''}
+                  {n.fields?.length || 0} props{(n.rowCount ?? 0) > 0 ? ` · ~${formatCompact(n.rowCount ?? 0)} rows est.` : ''}
                 </text>
-                {(mode === 'build' || isHover) && !lassoMode && (
+                {isHover && !lassoMode && (
                   <g transform={`translate(${NODE_W - 20}, 8)`}
                     onClick={ev => { ev.stopPropagation(); props.onNodeAdd?.(n.name); }}
                     style={{ cursor: 'pointer' }}>
                     <rect x={-2} y={-2} width={16} height={16} rx={4}
-                      style={{ fill: inBuild ? '#E8B339' : 'var(--muted)', stroke: inBuild ? '#E8B339' : 'var(--input)' }} />
+                      style={{ fill: 'var(--muted)', stroke: 'var(--input)' }} />
                     <text x={6} y={9} textAnchor="middle" fontFamily="JetBrains Mono, monospace" fontSize={11} fontWeight="bold"
-                      style={{ fill: inBuild ? '#0C0C10' : 'var(--muted-foreground)' }}>{inBuild ? '✓' : '+'}</text>
+                      style={{ fill: 'var(--muted-foreground)' }}>+</text>
                   </g>
                 )}
               </g>
@@ -457,7 +451,7 @@ export function GraphCanvas(props: GraphCanvasProps) {
         <span className="lg"><span className="lg-dot" style={{ background: '#3DCEA0' }} />in query</span>
         <span className="lg"><span className="lg-dot" style={{ background: '#8B5CF6' }} />inspecting</span>
         <span className="lg"><span className="lg-dot" style={{ background: '#E8B339' }} />join / picked</span>
-        {lassoMode && <span className="lg" style={{ color: '#5DA8F8' }}>◫ drag to select · click ◫ to cancel</span>}
+        {lassoMode && <span className="lg" style={{ color: 'var(--info)' }}>◫ drag to select · click ◫ to cancel</span>}
       </div>
     </div>
   );

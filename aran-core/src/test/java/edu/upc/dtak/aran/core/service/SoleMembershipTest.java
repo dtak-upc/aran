@@ -68,7 +68,7 @@ class SoleMembershipTest {
 
         assertThatThrownBy(() -> identity.soleMembership(USER))
                 .isInstanceOf(AccessDeniedException.class)
-                .hasMessageContaining("more than one tenant");
+                .hasMessageContaining("more than one organization");
     }
 
     /** Only {@code findMembershipsForUser} is exercised; the rest is unreachable from this path. */

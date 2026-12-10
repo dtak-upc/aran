@@ -1,7 +1,7 @@
 package edu.upc.dtak.aran.app.iceberg;
 
 import edu.upc.dtak.aran.adapter.iceberg.IcebergProductTable;
-import edu.upc.dtak.aran.app.jdbc.ProductRegistry;
+import edu.upc.dtak.aran.app.products.ProductRegistry;
 import edu.upc.dtak.aran.core.domain.LakeClient;
 import edu.upc.dtak.aran.core.domain.ProductTable;
 import edu.upc.dtak.aran.core.identity.AuthenticatedUser;
@@ -13,7 +13,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
 import org.jspecify.annotations.NullMarked;
+import org.jspecify.annotations.Nullable;
 import org.springframework.stereotype.Service;
 
 /**
@@ -44,6 +46,9 @@ public class IcebergProductService {
 
     private static final int ARTIFACT_CACHE_MAX = 64;
 
+    /** What an Iceberg client calls a project, in the sentences that refuse one. */
+    static final String WAREHOUSE = "warehouse";
+
     private final ProductRegistry products;
     private final LakeClient lake;
 
@@ -61,17 +66,51 @@ public class IcebergProductService {
         this.lake = lake;
     }
 
-    /** The caller's products servable as Iceberg tables, in the catalog's stable name order. */
-    public List<ProductTable> icebergTables(AuthenticatedUser caller) {
-        return products.catalogFor(caller).tables().stream()
+    /**
+     * The project a warehouse names: its handle, or with none the only project the caller can
+     * read.
+     *
+     * @throws edu.upc.dtak.aran.core.service.ResourceNotFoundException when the handle names no
+     *         project the caller can read, in the words of one that does not exist
+     * @throws edu.upc.dtak.aran.app.products.SoleProjectRequiredException when none is named and
+     *         the caller can read no project, or several
+     */
+    public ProductRegistry.ReadableProject warehouse(AuthenticatedUser caller,
+                                                     @Nullable String handle) {
+        return products.resolve(caller, handle, WAREHOUSE);
+    }
+
+    /**
+     * The products of one project servable as Iceberg tables, in the catalog's stable name
+     * order. The caller must already have named the project through {@link #warehouse}.
+     */
+    public List<ProductTable> icebergTables(AuthenticatedUser caller, UUID projectId) {
+        return products.catalogFor(caller, projectId).tables().stream()
                 .filter(ProductTable::servedOverIceberg)
                 .toList();
     }
 
     /** One servable table by its SQL name, case-insensitively (the catalog's own lookup rule). */
-    public Optional<ProductTable> icebergTable(AuthenticatedUser caller, String name) {
-        return products.catalogFor(caller).byName(name)
+    public Optional<ProductTable> icebergTable(AuthenticatedUser caller, UUID projectId, String name) {
+        return products.catalogFor(caller, projectId).byName(name)
                 .filter(ProductTable::servedOverIceberg);
+    }
+
+    /**
+     * The servable table whose product has this id, searched in every project the caller can
+     * read and nowhere else. A file's path names a product, not a warehouse, so this is where the
+     * file routes check the product's project — whatever warehouse the client loaded it through.
+     */
+    public Optional<ProductTable> servableTable(AuthenticatedUser caller, UUID productId) {
+        for (ProductRegistry.ReadableProject project : products.readableProjects(caller)) {
+            Optional<ProductTable> found = icebergTables(caller, project.id()).stream()
+                    .filter(t -> t.product().id().equals(productId))
+                    .findFirst();
+            if (found.isPresent()) {
+                return found;
+            }
+        }
+        return Optional.empty();
     }
 
     /**

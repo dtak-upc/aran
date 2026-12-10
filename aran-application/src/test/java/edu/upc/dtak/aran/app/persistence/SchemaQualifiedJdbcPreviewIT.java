@@ -6,6 +6,7 @@ import edu.upc.dtak.aran.core.domain.DatasetPreview;
 import edu.upc.dtak.aran.core.domain.DriverDownloader;
 import edu.upc.dtak.aran.core.domain.Project;
 import edu.upc.dtak.aran.core.domain.ProjectMember;
+import edu.upc.dtak.aran.core.domain.ProjectRole;
 import edu.upc.dtak.aran.core.domain.ProjectRepository;
 import edu.upc.dtak.aran.core.domain.RelationalDatabaseRepository;
 import edu.upc.dtak.aran.core.domain.Tenant;
@@ -90,9 +91,6 @@ class SchemaQualifiedJdbcPreviewIT extends BaseIntegrationTest {
                 @Override public Driver loadDriver(String engine) throws Exception {
                     return DriverManager.getDriver(SOURCE.getJdbcUrl());
                 }
-                @Override public void unloadDriver(String engine) {
-                    // Nothing to release: no sandboxed classloader here.
-                }
             };
         }
     }
@@ -154,7 +152,7 @@ class SchemaQualifiedJdbcPreviewIT extends BaseIntegrationTest {
         project = projects.save(ctx, new Project(
                 UUID.randomUUID(), tenantId, "S2-7-" + suffix, "", userId, Instant.now()));
         projects.addMember(ctx, new ProjectMember(
-                UUID.randomUUID(), project.id(), userId, Instant.now()));
+                UUID.randomUUID(), project.id(), userId, Instant.now(), ProjectRole.ADMIN));
     }
 
     private UUID repositoryWithSchema(String schema) {
@@ -169,7 +167,7 @@ class SchemaQualifiedJdbcPreviewIT extends BaseIntegrationTest {
     void preview_reads_the_configured_schema() {
         UUID repositoryId = repositoryWithSchema("reporting");
 
-        assertThat(repositories.listAvailableDatasets(caller, project.id(), repositoryId))
+        assertThat(repositories.listAvailableDatasets(caller, project.id(), repositoryId, edu.upc.dtak.aran.core.identity.ProjectAccess.Need.READ))
                 .as("the scan is schema-scoped, which is what makes the table name ambiguous")
                 .contains("venue")
                 .doesNotContain("pg_stat_statements");
@@ -200,7 +198,7 @@ class SchemaQualifiedJdbcPreviewIT extends BaseIntegrationTest {
     void preview_accepts_every_name_the_scan_offered() {
         UUID repositoryId = repositoryWithSchema("reporting");
 
-        assertThat(repositories.listAvailableDatasets(caller, project.id(), repositoryId))
+        assertThat(repositories.listAvailableDatasets(caller, project.id(), repositoryId, edu.upc.dtak.aran.core.identity.ProjectAccess.Need.READ))
                 .contains("year end");
         assertThat(repositories.previewDataset(caller, project.id(), repositoryId, "year end").rows())
                 .hasSize(1);
@@ -221,10 +219,10 @@ class SchemaQualifiedJdbcPreviewIT extends BaseIntegrationTest {
     @Test
     @DisplayName("the scan's own schema scoping is what this depends on")
     void scan_is_scoped_to_the_repositorys_schema() {
-        assertThat(repositories.listAvailableDatasets(caller, project.id(), repositoryWithSchema("public")))
+        assertThat(repositories.listAvailableDatasets(caller, project.id(), repositoryWithSchema("public"), edu.upc.dtak.aran.core.identity.ProjectAccess.Need.READ))
                 .contains("venue")
                 .doesNotContain("year end");
-        assertThat(repositories.listAvailableDatasets(caller, project.id(), repositoryWithSchema("reporting")))
+        assertThat(repositories.listAvailableDatasets(caller, project.id(), repositoryWithSchema("reporting"), edu.upc.dtak.aran.core.identity.ProjectAccess.Need.READ))
                 .contains("venue", "year end");
     }
 }

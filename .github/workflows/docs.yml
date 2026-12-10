@@ -1,33 +1,20 @@
 name: Docs site
 
-# The gate: it fails the pull request when the site does not build, when a link
-# is dead, when a diagram does not render, or when the committed OpenAPI
-# snapshot no longer matches the service. On main it also publishes the site to
-# GitHub Pages (Settings → Pages → Source: GitHub Actions).
+# The gate: it fails when the site does not build, when a link is dead, or when
+# a diagram does not render. It runs on every push and every pull request,
+# whatever the change touched: the site quotes the product (labels, commands,
+# file names), so a change outside docs-site can break it too. On main it also
+# publishes the site to GitHub Pages (Settings → Pages → Source: GitHub Actions).
+#
+# That the committed OpenAPI snapshot still matches the service is checked by
+# the Java job of the CI workflow, which has the freshly generated one at hand.
 on:
-  pull_request:
-    paths:
-      - 'docs-site/**'
-      - '.github/workflows/docs.yml'
-      # The API reference is generated from these, so a backend change can make
-      # the committed snapshot stale without touching docs-site at all. The two
-      # build files pin Spring Boot and springdoc: a version bump reshapes the
-      # spec too, and without them the drift would surface on the next unrelated
-      # backend pull request instead of on the bump.
-      - 'aran-application/src/main/**'
-      - 'aran-core/src/main/**'
-      - 'build.gradle'
-      - 'aran-application/build.gradle'
   push:
-    branches: [main]
-    paths:
-      - 'docs-site/**'
-      - '.github/workflows/docs.yml'
-      - 'aran-application/src/main/**'
-      - 'aran-core/src/main/**'
-      - 'build.gradle'
-      - 'aran-application/build.gradle'
+  pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: docs-${{ github.ref }}
@@ -36,7 +23,10 @@ concurrency:
 jobs:
   build:
     name: Build and link-check
+    # Skip a pull request from this repository's own branch: the push already ran this.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: docs-site
@@ -65,14 +55,60 @@ jobs:
       - name: Check links
         run: npm run check-links
 
+      # The search plugin writes an empty index rather than fail the build.
+      - name: Check the search index
+        run: npm run check-search
+
+      # Asks each external link's server whether the page is still there. Only
+      # a 404, a 410, a host name that does not resolve twice, or a run in which
+      # no server answered fails the step; a server that refuses robots, times
+      # out, errors or redirects elsewhere is reported and passes. A page that
+      # vanishes from another site is not caused by the change being tested, so
+      # on any branch but main the step reports and does not fail the job. On
+      # main it does: a dead external link blocks publishing until it is fixed.
+      - name: Check external links
+        run: npm run check-external-links
+        continue-on-error: ${{ github.ref != 'refs/heads/main' }}
+
       - name: Check diagrams render
         run: npm run check-diagrams
 
       - name: Check prose patterns
         run: npm run check-prose
 
-  # The checks above run against a root-served build; Pages serves the site under
-  # /aran/, so the published build is a second one with that base.
+      # The error-code page is generated from the server's register; a register
+      # change without a regenerated page fails here.
+      - name: Check the error-code page matches the register
+        run: npm run check-error-codes
+
+      # Pages serves the site under /aran/, so what is published is a second
+      # build with that base. Its links are checked as Pages will serve them: a
+      # link that ignores the base works on the root build above and is dead on
+      # the published site. The cache is cleared first: it keeps the asset
+      # paths inside the stylesheet (the font files) from the build above, and
+      # the published fonts would then point outside /aran/.
+      - name: Build as published
+        run: npx docusaurus clear && npm run build -- --out-dir build-pages
+        env:
+          DOCS_BASE_URL: /aran/
+
+      - name: Check links of the published build
+        run: npm run check-links -- build-pages
+        env:
+          DOCS_BASE_URL: /aran/
+
+      - name: Check the search index of the published build
+        run: npm run check-search -- build-pages
+        env:
+          DOCS_BASE_URL: /aran/
+
+      - name: Keep the published build for the deploy job
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs-site/build-pages
+
+  # Publishes exactly the build the job above checked.
   deploy:
     name: Publish to GitHub Pages
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
@@ -85,63 +121,6 @@ jobs:
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
-    defaults:
-      run:
-        working-directory: docs-site
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: npm
-          cache-dependency-path: docs-site/package-lock.json
-
-      - run: npm ci
-
-      - name: Build for GitHub Pages
-        run: npm run build
-        env:
-          DOCS_BASE_URL: /aran/
-
-      - uses: actions/upload-pages-artifact@v3
-        with:
-          path: docs-site/build
-
       - id: deployment
         uses: actions/deploy-pages@v4
-
-  openapi:
-    name: OpenAPI snapshot is current
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '25'
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-
-      # Captures /v3/api-docs from a real application context. Needs Docker for
-      # the Testcontainers PostgreSQL the context boots against; ubuntu-latest
-      # has one.
-      - name: Capture the spec from the service
-        run: ./gradlew :aran-application:test --tests '*OpenApiGenerationTest' --no-daemon
-
-      - name: Fail if the committed snapshot is stale
-        working-directory: docs-site
-        run: node scripts/openapi-sync.mjs --check
-
-      # Uploaded whether or not the check passed, so a stale-snapshot failure
-      # comes with the file that would fix it.
-      - name: Upload the generated spec
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: openapi.json
-          path: aran-application/build/openapi.json
-          if-no-files-found: warn

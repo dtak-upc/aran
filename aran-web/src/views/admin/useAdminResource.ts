@@ -46,6 +46,12 @@ export function resourceReducer<T>(state: ResourceState<T>, action: ResourceActi
 
 export interface AdminResource<T> extends ResourceState<T> {
   reload: () => void
+  /**
+   * Put an answer the caller already holds on screen as the latest read — a re-read made to
+   * describe an outcome (the members, after a create that timed out) must not be paid for twice.
+   * Supersedes any read still in flight, as a newer read would.
+   */
+  replace: (data: T) => void
 }
 
 /**
@@ -76,14 +82,14 @@ export function useAdminResource<T>(load: () => Promise<T>, deps: readonly unkno
     )
   }, [])
 
+  const replace = useCallback((data: T) => {
+    generation.current += 1
+    dispatch({ type: 'success', data, at: new Date() })
+  }, [])
+
   useEffect(() => {
     reload()
   }, [key, reload])
 
-  return { ...state, reload }
-}
-
-/** "14:02 UTC" — the zone is stated, because an owner pastes this into a ticket. */
-export function formatRefreshed(at: Date): string {
-  return `${at.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZone: 'UTC' })} UTC`
+  return { ...state, reload, replace }
 }

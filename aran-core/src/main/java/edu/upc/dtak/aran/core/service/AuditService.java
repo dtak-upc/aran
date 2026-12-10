@@ -3,6 +3,7 @@ package edu.upc.dtak.aran.core.service;
 import edu.upc.dtak.aran.core.domain.AuditEvent;
 import edu.upc.dtak.aran.core.domain.AuditPort;
 import edu.upc.dtak.aran.core.domain.LicensePlan;
+import edu.upc.dtak.aran.core.domain.ProjectRole;
 import edu.upc.dtak.aran.core.domain.TenantRole;
 import edu.upc.dtak.aran.core.identity.AuthenticatedUser;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
@@ -33,7 +34,7 @@ public class AuditService {
 
     /**
      * The metadata key that ties a line not targeted at a project to one, for the dashboard feed's
-     * member scoping (UI-OD11). {@link AuditPort#recentForProjects} matches on it.
+     * member scoping (UI-OD11). {@link AuditPort#search} matches on it.
      */
     public static final String PROJECT_ID_KEY = "projectId";
 
@@ -53,11 +54,20 @@ public class AuditService {
                 Map.of("name", projectName));
     }
 
-    /** {@code project.member.added}. */
+    /** {@code project.member.added}, with the role the member was given. */
     @Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY)
-    public void projectMemberAdded(AuthenticatedUser actor, UUID projectId, UUID addedUserId) {
+    public void projectMemberAdded(AuthenticatedUser actor, UUID projectId, UUID addedUserId,
+                                   ProjectRole role) {
         record(actor, "project.member.added", "project", projectId,
-                Map.of("addedUserId", addedUserId.toString()));
+                Map.of("addedUserId", addedUserId.toString(), "role", role.name()));
+    }
+
+    /** {@code project.member.role_changed}, with the role before and after. */
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY)
+    public void projectMemberRoleChanged(AuthenticatedUser actor, UUID projectId, UUID userId,
+                                         ProjectRole from, ProjectRole to) {
+        record(actor, "project.member.role_changed", "project", projectId,
+                Map.of("userId", userId.toString(), "from", from.name(), "to", to.name()));
     }
 
     /**
@@ -85,16 +95,18 @@ public class AuditService {
 
     /**
      * {@code project.member.added}, for a project handed over because the member leaving the
-     * organization was its only member ({@link MemberDepartureService}). The same action as a
+     * organization was its only admin ({@link MemberDepartureService}). The same action as a
      * share, since that is what happened to the project; {@code handedOverFrom} says why, and the
-     * line reaches the project's members' dashboards like any other project line.
+     * line reaches the project's members' dashboards like any other project line. The role is
+     * always {@code ADMIN}: the hand-over is what keeps the project an admin.
      */
     @Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY)
     public void projectHandedOver(AuthenticatedUser actor, UUID projectId, UUID toUserId,
                                   UUID fromUserId) {
         record(actor, "project.member.added", "project", projectId,
                 Map.of("addedUserId", toUserId.toString(),
-                        "handedOverFrom", fromUserId.toString()));
+                        "handedOverFrom", fromUserId.toString(),
+                        "role", ProjectRole.ADMIN.name()));
     }
 
     /** {@code project.member.removed} — the reverse of {@link #projectMemberAdded}. */
@@ -140,7 +152,7 @@ public class AuditService {
      * audit read: another tenant's history is not consulted and cannot be.
      */
     public boolean removedFromTenant(UUID tenantId, UUID userId) {
-        return port.exists(new TenantContext(tenantId.toString()), "tenant.member.removed",
+        return port.exists(TenantContext.of(tenantId), "tenant.member.removed",
                 REMOVED_USER_ID_KEY, userId.toString());
     }
 
@@ -227,6 +239,36 @@ public class AuditService {
                         "restoredVersionId", restoredVersionId.toString()));
     }
 
+    /**
+     * {@code worksheet.created} (W-B9). The title and tab count are recorded; the query text is
+     * not — it is the project's working text, and an audit line is readable by more people than
+     * the worksheet ever was meant to be.
+     */
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY)
+    public void worksheetCreated(AuthenticatedUser actor, UUID worksheetId, UUID projectId,
+                                 String title, int tabCount) {
+        record(actor, "worksheet.created", "worksheet", worksheetId,
+                Map.of(PROJECT_ID_KEY, projectId.toString(), "title", title,
+                        "tabs", String.valueOf(tabCount)));
+    }
+
+    /** {@code worksheet.saved} — a save over an existing worksheet, with the version it made. */
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY)
+    public void worksheetSaved(AuthenticatedUser actor, UUID worksheetId, UUID projectId,
+                               String title, long version, int tabCount) {
+        record(actor, "worksheet.saved", "worksheet", worksheetId,
+                Map.of(PROJECT_ID_KEY, projectId.toString(), "title", title,
+                        "version", String.valueOf(version), "tabs", String.valueOf(tabCount)));
+    }
+
+    /** {@code worksheet.deleted}. */
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.MANDATORY)
+    public void worksheetDeleted(AuthenticatedUser actor, UUID worksheetId, UUID projectId,
+                                 String title) {
+        record(actor, "worksheet.deleted", "worksheet", worksheetId,
+                Map.of(PROJECT_ID_KEY, projectId.toString(), "title", title));
+    }
+
     private void record(AuthenticatedUser actor, String action, String targetType,
                         UUID targetId, Map<String, String> metadata) {
         recordRaw(actor.tenantId(), actor.userId(), action, targetType, targetId, metadata);
@@ -240,7 +282,7 @@ public class AuditService {
     private void recordRaw(UUID tenantId, @org.jspecify.annotations.Nullable UUID actorId,
                            String action, String targetType,
                            UUID targetId, Map<String, String> metadata) {
-        TenantContext tenant = new TenantContext(tenantId.toString());
+        TenantContext tenant = TenantContext.of(tenantId);
         port.record(tenant, new AuditEvent(
                 UUID.randomUUID(),
                 tenantId,

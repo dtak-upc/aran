@@ -1,0 +1,151 @@
+{
+  "skip_reason": "awaiting the owner's ruling or the publisher's written authorisation (terms of use)",
+  "sources": [
+    {
+      "id": "renfe-horarios-cercanias",
+      "owner": "Renfe Operadora",
+      "collect": true,
+      "kind": "ckan-resource",
+      "ckan_base": "https://data.renfe.com/api/3/action/",
+      "package": "horarios-cercanias",
+      "resource_filter": "gtfs-zip",
+      "licence": "CC BY 4.0",
+      "attribution": "Origen de los datos: Renfe Operadora",
+      "terms_url": "https://data.renfe.com/legal",
+      "terms_read": "2026-11-09",
+      "expected_licence_id": "CC-BY-4.0"
+    },
+    {
+      "id": "renfe-estaciones-listado-completo",
+      "owner": "Renfe Operadora",
+      "collect": true,
+      "kind": "ckan-resource",
+      "ckan_base": "https://data.renfe.com/api/3/action/",
+      "package": "estaciones-listado-completo",
+      "resource_filter": "all",
+      "licence": "CC BY 4.0",
+      "attribution": "Origen de los datos: Renfe Operadora",
+      "terms_url": "https://data.renfe.com/legal",
+      "terms_read": "2026-11-09",
+      "expected_licence_id": "CC-BY-4.0"
+    },
+    {
+      "id": "renfe-estaciones-rodalies-barcelona",
+      "owner": "Renfe Operadora",
+      "collect": true,
+      "kind": "ckan-resource",
+      "ckan_base": "https://data.renfe.com/api/3/action/",
+      "package": "estaciones-rodalies-barcelona",
+      "resource_filter": "all",
+      "licence": "CC BY 4.0",
+      "attribution": "Origen de los datos: Renfe Operadora",
+      "terms_url": "https://data.renfe.com/legal",
+      "terms_read": "2026-11-09",
+      "expected_licence_id": "CC-BY-4.0"
+    },
+    {
+      "id": "renfe-volumen-viajeros-franja-horaria-barcelona",
+      "owner": "Renfe Operadora",
+      "collect": true,
+      "kind": "ckan-resource",
+      "ckan_base": "https://data.renfe.com/api/3/action/",
+      "package": "volumen-de-viajeros-por-franja-horaria-barcelona",
+      "resource_filter": "all",
+      "licence": "CC BY 4.0",
+      "attribution": "Origen de los datos: Renfe Operadora",
+      "terms_url": "https://data.renfe.com/legal",
+      "terms_read": "2026-11-09",
+      "expected_licence_id": "CC-BY-4.0"
+    },
+    {
+      "id": "opendata-bcn-transports",
+      "owner": "Ajuntament de Barcelona (Open Data BCN)",
+      "collect": true,
+      "kind": "ckan-datastore",
+      "ckan_base": "https://opendata-ajuntament.barcelona.cat/data/api/3/action/",
+      "package": "transports",
+      "licence": "CC BY 4.0",
+      "attribution": "Font: Open Data BCN, Ajuntament de Barcelona",
+      "terms_url": "https://opendata-ajuntament.barcelona.cat/ca/condicions-us",
+      "terms_read": "2026-11-09",
+      "expected_licence_id": "CC-BY-4.0"
+    },
+    {
+      "id": "tmb-gtfs",
+      "owner": "TMB (metro and bus)",
+      "collect": false,
+      "kind": "ckan-resource",
+      "licence": null,
+      "terms_url": null,
+      "terms_read": null,
+      "terms_note": "legal notice on the publisher's site; no terms document linked here",
+      "skip_reason": "awaiting the owner's ruling or the publisher's written authorisation (terms of use): legal notice forbids extraction and reuse without written authorisation; own download needs a key"
+    },
+    {
+      "id": "fgc-gtfs",
+      "owner": "FGC",
+      "collect": false,
+      "kind": "ckan-resource",
+      "licence": null,
+      "terms_url": null,
+      "terms_read": null,
+      "terms_note": "terms document not linked here",
+      "skip_reason": "awaiting the owner's ruling or the publisher's written authorisation (terms of use): site notice forbids copying without authorisation; the catalogue's terms for these datasets are \"See Terms of Use\""
+    },
+    {
+      "id": "fgc-monthly-passengers",
+      "owner": "FGC",
+      "collect": false,
+      "kind": "ckan-resource",
+      "licence": null,
+      "terms_url": null,
+      "terms_read": null,
+      "terms_note": "terms document not linked here",
+      "skip_reason": "awaiting the owner's ruling or the publisher's written authorisation (terms of use): site notice forbids copying without authorisation; the catalogue's terms for these datasets are \"See Terms of Use\""
+    },
+    {
+      "id": "tram-tbx-tbs",
+      "owner": "Tram (TBX and TBS)",
+      "collect": false,
+      "kind": "ckan-resource",
+      "licence": null,
+      "terms_url": null,
+      "terms_read": null,
+      "terms_note": "terms document not linked here",
+      "skip_reason": "awaiting the owner's ruling or the publisher's written authorisation (terms of use): terms forbid altering and redistributing"
+    },
+    {
+      "id": "atm-gtfs",
+      "owner": "ATM",
+      "collect": false,
+      "kind": "ckan-resource",
+      "licence": null,
+      "terms_url": null,
+      "terms_read": null,
+      "terms_note": "terms not read",
+      "skip_reason": "awaiting the owner's ruling or the publisher's written authorisation (terms of use): terms not read"
+    },
+    {
+      "id": "bicing-gbfs",
+      "owner": "Bicing (GBFS)",
+      "collect": false,
+      "kind": "gbfs",
+      "licence": null,
+      "terms_url": null,
+      "terms_read": null,
+      "terms_note": "no licence stated",
+      "skip_reason": "awaiting the owner's ruling or the publisher's written authorisation (terms of use): no licence stated"
+    },
+    {
+      "id": "amb",
+      "owner": "AMB",
+      "collect": false,
+      "kind": "ckan-resource",
+      "licence": null,
+      "terms_url": null,
+      "terms_read": null,
+      "terms_note": "terms not read",
+      "skip_reason": "awaiting the owner's ruling or the publisher's written authorisation (terms of use): terms not read"
+    }
+  ]
+}

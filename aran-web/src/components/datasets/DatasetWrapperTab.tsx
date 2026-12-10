@@ -6,9 +6,46 @@ import { LiveStatus } from '@/components/LiveStatus';
 import { CONCEPTS } from '@/lib/concepts';
 import type { WrapperSaveCheck } from '@/lib/wrapperSaveCheck';
 import type { EnrolCheck } from '@/lib/enrolCheck';
-import type { DatasetPreview, ModelSource } from '@/services/types';
+import type { DatasetPreview, ModelSource, WrapperCheck } from '@/services/types';
+import { readOnlyProps } from '@/lib/projectAccess';
+import { DATASET_READ_ONLY_NOTE } from './types';
+import { StepLink } from './DatasetReachLine';
+import { ALIGN_COMPILE } from '@/lib/datasetReach';
+import { localName } from '@/lib/iri';
+
+/**
+ * What Validate found for the text on screen (UI Tier C1, J4-F13: "Validate & Preview" showed
+ * rows, then Save refused the same text). `check` is Save's own checks run dry; the preview's rows
+ * travel separately, as `wrapperPreviewData`.
+ */
+export interface WrapperValidation {
+  check: WrapperCheck | null;
+  checkError: string | null;
+  previewError: string | null;
+  /** The check has not answered yet (review of C1): it runs a full verify, the rows do not wait for it. */
+  checking?: boolean;
+  /** The preview's rows have not answered yet. */
+  previewing?: boolean;
+  /** What the check reads: every row of the lake copy, or — a dataset read live — the source table. */
+  checkReads?: 'copy' | 'source';
+}
+
+/** What Validate found for one selection (dataset + class) and the text it ran on. */
+export interface WrapperPreviewState {
+  selection: string;
+  sql: string;
+  data: DatasetPreview | null;
+  validation: WrapperValidation;
+}
 
 interface DatasetWrapperTabProps {
+  /** The dataset's project: a saved wrapper's link to the rebuild makes it the working one. */
+  projectId?: string;
+  /**
+   * Why the caller may not enrol or save (a viewer's sentence); null when they may. Validate &
+   * Preview writes nothing, so it stays on: a viewer may try a wrapper they cannot save.
+   */
+  readOnlyReason?: string | null;
   modelLoading: boolean;
   /** The model could not be read: say so, never "enrol this dataset" (J8-F2) — enrolling on that
    *  premise is a write made on a guess. */
@@ -42,6 +79,13 @@ interface DatasetWrapperTabProps {
   wrapperPreviewData: DatasetPreview | null;
   onPreviewWrapper: () => void;
   onSaveWrapper: () => void;
+  /** What Validate found, while the editor still holds the text it validated. */
+  wrapperValidation?: WrapperValidation | null;
+  /** The last save the server refused, while the editor still holds the text it refused — pinned
+   *  here rather than left to a toast (J4-F13). */
+  saveRefusal?: string | null;
+  /** Why there are no rows to preview — a dataset read live has no copy — so Validate only checks. */
+  previewUnavailable?: string | null;
   /** Display names of the integrated classes this dataset feeds that have an enforced denial
    *  constraint right now (`CatalogClass.enforcedConstraintCount > 0`). The planner never
    *  expands such a class, whatever its wrapper's verdict (J4-F12). */
@@ -49,7 +93,7 @@ interface DatasetWrapperTabProps {
 }
 
 /** Why a verified wrapper can still run as written: the planner's own refusals
- *  (`OqlPlanner.pushExpandedMember`), which verify-wrapper does not mirror (WRAPPER_VERIFY-9). */
+ *  (`WrapperExpansion.pushExpandedMember`), which verify-wrapper does not mirror (WRAPPER_VERIFY-9). */
 function expansionScope(enforcedConstraintClasses: string[]): string {
   const now = enforcedConstraintClasses.length > 0
     ? `${enforcedConstraintClasses.join(', ')} ${enforcedConstraintClasses.length === 1 ? 'has' : 'have'} an enforced denial constraint, so queries run this wrapper as written. `
@@ -57,29 +101,63 @@ function expansionScope(enforcedConstraintClasses: string[]): string {
   return `${now}Verified means the SQL round-trips; queries still run it as written while its class has an enforced denial constraint or a DECIMAL or TIMESTAMP column.`;
 }
 
+/** A preview column named by an IRI (a property alias), not by a plain column name. */
+const isIri = (header: string) => /^[a-z][a-z0-9+.-]*:\/\//i.test(header) || header.startsWith('urn:');
+
 /** Longest reason text shown inline on the badge before truncating; the full text always still
  *  reaches the user via the `title` tooltip. `expansionReason` can run up to 512 chars
- *  server-side (IntegrationModelService.REASON_MAX_LENGTH), far too long for a one-line chip. */
+ *  server-side (the width of `model_source.expansion_reason`, V30), far too long for a one-line
+ *  chip. */
 const REASON_PREVIEW_LENGTH = 80;
 
-/** Maps a model-source's compile-time verify-wrapper verdict (Phase 3A) to badge copy.
- *  `status`/`reason` are null together exactly when the wrapper was seeded but never verified
- *  (see `ModelSource`'s javadoc) — that reads as opaque-with-no-explanation-yet, same as an
- *  OPAQUE verdict that happens to carry no reason string. */
+const VERIFY_UNAVAILABLE = 'verify unavailable';
+const NOT_IN_ACTIVE_SCHEMA = 'verify unavailable: no source view found';
+
+/** A wrapper whose round-trip check has not run: no verdict at all (seeded, never verified — see
+ *  `ModelSource`'s javadoc), or a "verify unavailable" reason. Such a verdict says nothing about the
+ *  SQL, so the badge and Validate's line must not call it Opaque. `cause` is null when the check
+ *  could not run because the dataset is not in the active schema yet (every dataset right after
+ *  enrolment); otherwise it is the server's own words after the prefix (the lake or the source was
+ *  unreachable, an engine error), which used to be on the badge and must not be lost. Null when the
+ *  check did run. One predicate for both, or the badge and the line beside it disagree. */
+function wrapperNotChecked(
+  status: ModelSource['expansionStatus'],
+  reason: ModelSource['expansionReason'],
+): { cause: string | null } | null {
+  if (status === 'EXPANDED') return null;
+  if (!reason || reason.startsWith(NOT_IN_ACTIVE_SCHEMA)) return { cause: null };
+  if (reason.startsWith(VERIFY_UNAVAILABLE)) {
+    return { cause: reason.slice(VERIFY_UNAVAILABLE.length).replace(/^:\s*/, '') || null };
+  }
+  return null;
+}
+
+/** Maps a model-source's compile-time verify-wrapper verdict (Phase 3A) to badge copy. An
+ *  unchecked wrapper (`wrapperNotChecked`) is neutral: in warning colour, with the dataset id the
+ *  server's reason carries, it read as an error on every new wrapper. Queries run the wrapper as
+ *  written either way, as they do for an opaque one. */
 function wrapperExpansionBadge(
   status: ModelSource['expansionStatus'],
   reason: ModelSource['expansionReason'],
-): { text: string; title?: string; tone: 'expanded' | 'opaque' } {
+): { text: string; title?: string; tone: 'expanded' | 'opaque' | 'unchecked' } {
   if (status === 'EXPANDED') {
     return { text: 'Optimizable — verified round-trip', tone: 'expanded' };
   }
-  if (reason) {
-    const preview = reason.length > REASON_PREVIEW_LENGTH
-      ? `${reason.slice(0, REASON_PREVIEW_LENGTH)}…`
-      : reason;
-    return { text: `Opaque — ${preview}`, title: reason, tone: 'opaque' };
+  const unchecked = wrapperNotChecked(status, reason);
+  if (unchecked) {
+    return {
+      text: 'Not checked yet',
+      title: unchecked.cause
+        ? `The check could not run: ${unchecked.cause}. It is retried at the next rebuild.`
+        : 'Checked at the next rebuild, once this dataset is in the active schema.',
+      tone: 'unchecked',
+    };
   }
-  return { text: 'Opaque — not yet verified', tone: 'opaque' };
+  const opaqueReason = reason ?? '';
+  const preview = opaqueReason.length > REASON_PREVIEW_LENGTH
+    ? `${opaqueReason.slice(0, REASON_PREVIEW_LENGTH)}…`
+    : opaqueReason;
+  return { text: `Opaque — ${preview}`, title: opaqueReason, tone: 'opaque' };
 }
 
 /** SQL Wrapper tab: an editable wrapper-SQL textarea for the selected enrolled
@@ -94,6 +172,7 @@ export const DatasetWrapperTab: React.FC<DatasetWrapperTabProps> = (props) => {
     saveCheck = null,
     checkingSave = false,
     onCheckSave,
+    projectId,
   } = props;
   // One live region for what a save or an enrol amounts to, mounted above every branch of the
   // tab: a status that arrives already holding its text is often not announced (BlockedReason's
@@ -141,6 +220,13 @@ export const DatasetWrapperTab: React.FC<DatasetWrapperTabProps> = (props) => {
         <LiveStatus id="dataset-wrapper-status" testId="dataset-wrapper-status" className="flex-1 min-w-0">
           {note?.content ?? null}
         </LiveStatus>
+        {/* Beside the region, as Check again is: the announcement is the sentence, not a link's name. */}
+        {note?.tone === 'saved' && projectId && (
+          <StepLink
+            link={{ label: 'Rebuild the schema', to: ALIGN_COMPILE, projectId }}
+            testId="dataset-wrapper-rebuild-link"
+          />
+        )}
         {note?.recheck && (
           <button
             type="button"
@@ -189,10 +275,14 @@ const WrapperTabBody: React.FC<DatasetWrapperTabProps & {
   wrapperPreviewData,
   onPreviewWrapper,
   onSaveWrapper,
+  wrapperValidation = null,
+  saveRefusal = null,
+  previewUnavailable = null,
   enforcedConstraintClasses = [],
   busySaving,
   busyEnrolling,
   describedBy,
+  readOnlyReason = null,
 }) => {
   if (modelLoading) {
     return (
@@ -218,7 +308,7 @@ const WrapperTabBody: React.FC<DatasetWrapperTabProps & {
   if (modelSources.length === 0) {
     return (
       <div className="flex-1 flex flex-col items-center justify-center p-12 text-center text-xs text-muted-foreground gap-4 font-mono">
-        <Network size={28} className="text-violet-400/60" />
+        <Network size={28} className="text-primary opacity-60" />
         <div className="max-w-md leading-relaxed">
           Enroll this dataset in the integration model to edit wrappers.
         </div>
@@ -231,6 +321,7 @@ const WrapperTabBody: React.FC<DatasetWrapperTabProps & {
           aria-disabled={busyEnrolling || undefined}
           aria-busy={enrolling || undefined}
           aria-describedby={describedBy}
+          {...readOnlyProps(readOnlyReason, DATASET_READ_ONLY_NOTE)}
           className="px-3 py-1.5 text-xs bg-primary text-primary-foreground font-medium rounded hover:bg-primary/90 inline-flex items-center gap-2 aria-disabled:opacity-50 aria-disabled:cursor-not-allowed"
         >
           {enrolling && <Loader2 size={12} className="animate-spin" aria-hidden="true" />}
@@ -243,7 +334,7 @@ const WrapperTabBody: React.FC<DatasetWrapperTabProps & {
   const selectedSource = modelSources.find(s => s.classIri === selectedWrapperClass);
   const badge = wrapperExpansionBadge(selectedSource?.expansionStatus, selectedSource?.expansionReason);
   // Unsaved = the editor differs from what the model holds. Switching class re-seeds the editor
-  // from the model (DatasetsListView's seed effect), so the picker waits while this is true.
+  // from the model (the model session's `seeded()`), so the picker waits while this is true.
   const savedText = selectedSource?.wrapperSql ?? '';
   const dirty = selectedSource !== undefined && wrapperText !== savedText;
 
@@ -301,7 +392,8 @@ const WrapperTabBody: React.FC<DatasetWrapperTabProps & {
             aria-busy={wrapperPreviewLoading || undefined}
             className="px-3 py-1.5 text-xs bg-muted text-foreground font-medium rounded hover:bg-muted/80 flex items-center gap-2 disabled:opacity-50 aria-disabled:opacity-50 aria-disabled:cursor-not-allowed"
           >
-            {wrapperPreviewLoading && <Loader2 size={12} className="animate-spin" aria-hidden="true" />} Validate & Preview
+            {wrapperPreviewLoading && <Loader2 size={12} className="animate-spin" aria-hidden="true" />}
+            {previewUnavailable ? 'Validate' : 'Validate & Preview'}
           </button>
           <button
             type="button"
@@ -311,6 +403,7 @@ const WrapperTabBody: React.FC<DatasetWrapperTabProps & {
             aria-disabled={busySaving || undefined}
             aria-busy={savingWrapper || undefined}
             aria-describedby={describedBy}
+            {...readOnlyProps(readOnlyReason, DATASET_READ_ONLY_NOTE)}
             className="px-3 py-1.5 text-xs bg-primary text-primary-foreground font-medium rounded hover:bg-primary/90 flex items-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed aria-disabled:opacity-50 aria-disabled:cursor-not-allowed"
           >
             {savingWrapper && <Loader2 size={12} className="animate-spin" aria-hidden="true" />}
@@ -323,11 +416,15 @@ const WrapperTabBody: React.FC<DatasetWrapperTabProps & {
         title={badge.title}
         className={`inline-flex items-center gap-1.5 self-start px-2 py-1 rounded border text-xs font-mono shrink-0 ${
           badge.tone === 'expanded'
-            ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-400'
-            : 'border-amber-500/30 bg-amber-500/10 text-amber-400'
+            ? 'border-success/30 bg-success/10 text-success'
+            : badge.tone === 'unchecked'
+              ? 'border-border bg-muted/10 text-muted-foreground'
+              : 'border-warning/30 bg-warning/10 text-warning'
         }`}
       >
-        <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${badge.tone === 'expanded' ? 'bg-emerald-500' : 'bg-amber-500'}`} />
+        <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+          badge.tone === 'expanded' ? 'bg-success' : badge.tone === 'unchecked' ? 'bg-muted-foreground' : 'bg-warning'
+        }`} />
         {badge.text}
       </span>
       {badge.tone === 'expanded' && (
@@ -338,6 +435,7 @@ const WrapperTabBody: React.FC<DatasetWrapperTabProps & {
           {expansionScope(enforcedConstraintClasses)}
         </p>
       )}
+      <WrapperFindings validation={wrapperValidation} saveRefusal={saveRefusal} />
       <textarea
         data-testid="dataset-wrapper-editor"
         aria-label="Wrapper SQL"
@@ -353,9 +451,12 @@ const WrapperTabBody: React.FC<DatasetWrapperTabProps & {
           <table data-testid="dataset-wrapper-preview-table" className="w-full text-left border-collapse text-xs whitespace-nowrap">
             <thead className="bg-muted/30 sticky top-0 z-10 backdrop-blur-sm">
               <tr>
+                {/* A column aliased to a property IRI (the alias the wrapper's SQL must keep) is
+                    headed by the property's name; the IRI stays on the heading. */}
                 {wrapperPreviewData.headers.map((h, i) => (
-                  <th key={i} className="px-4 py-3 font-semibold font-mono tracking-tight text-foreground/80 border-b border-r last:border-r-0 border-border">
-                    {h}
+                  <th key={i} data-column={h} title={isIri(h) ? h : undefined}
+                    className="px-4 py-3 font-semibold font-mono tracking-tight text-foreground/80 border-b border-r last:border-r-0 border-border">
+                    {isIri(h) ? localName(h) : h}
                   </th>
                 ))}
               </tr>
@@ -368,7 +469,7 @@ const WrapperTabBody: React.FC<DatasetWrapperTabProps & {
                   <tr key={rowIdx} className="hover:bg-muted/20 transition-colors group">
                     {row.map((cell, colIdx) => (
                       <td key={colIdx} className="px-4 py-2 border-b border-r last:border-r-0 border-border/50 text-muted-foreground group-hover:text-foreground">
-                        {cell !== null ? String(cell) : <span className="text-muted-foreground/30 italic">NULL</span>}
+                        {cell !== null ? String(cell) : <span className="text-muted-foreground italic">NULL</span>}
                       </td>
                     ))}
                   </tr>
@@ -376,6 +477,18 @@ const WrapperTabBody: React.FC<DatasetWrapperTabProps & {
               )}
             </tbody>
           </table>
+        ) : wrapperValidation?.previewing ? (
+          <div role="status" data-testid="dataset-wrapper-preview-loading" className="h-full flex items-center justify-center gap-2 text-muted-foreground text-xs font-mono">
+            <Loader2 size={12} className="animate-spin" aria-hidden="true" /> Reading the wrapper’s first rows…
+          </div>
+        ) : wrapperValidation?.previewError ? (
+          <div role="alert" data-testid="dataset-wrapper-preview-error" className="h-full flex items-center justify-center p-6 text-center text-error text-xs font-mono">
+            No rows: {wrapperValidation.previewError}
+          </div>
+        ) : previewUnavailable ? (
+          <div data-testid="dataset-wrapper-preview-unavailable" className="h-full flex items-center justify-center p-6 text-center text-muted-foreground text-xs font-mono leading-relaxed">
+            {previewUnavailable}
+          </div>
         ) : (
           <div className="h-full flex items-center justify-center text-muted-foreground text-xs font-mono">Run Validate & Preview to see results</div>
         )}
@@ -384,4 +497,58 @@ const WrapperTabBody: React.FC<DatasetWrapperTabProps & {
   );
 };
 
-export default DatasetWrapperTab;
+/**
+ * What Validate and Save said about the text on screen, pinned beside it (J4-F13): Save's
+ * refusals in Save's own words — the dry run and the save share one server check, so what this
+ * passes, Save accepts — or the verdict a save would store. Nothing when there is nothing to say.
+ */
+const WrapperFindings: React.FC<{ validation: WrapperValidation | null; saveRefusal: string | null }> = ({
+  validation, saveRefusal,
+}) => {
+  const refusals = saveRefusal ? [saveRefusal] : (validation?.check?.refusals ?? []);
+  if (refusals.length > 0) {
+    return (
+      <div role="alert" data-testid="dataset-wrapper-refusals"
+        className="rounded-md border border-error/40 bg-error/5 px-3 py-2 text-[11.5px] text-foreground shrink-0 space-y-1">
+        <div className="font-semibold text-error">
+          {saveRefusal ? 'Save refused this wrapper:' : 'Save would refuse this wrapper:'}
+        </div>
+        <ul className="list-disc pl-5 space-y-1 font-mono text-[11px] break-words">
+          {refusals.map((r) => <li key={r} data-testid="dataset-wrapper-refusal">{r}</li>)}
+        </ul>
+      </div>
+    );
+  }
+  if (validation?.checking) {
+    return (
+      <p role="status" data-testid="dataset-wrapper-checking" className="flex items-center gap-1.5 text-[11px] font-mono text-muted-foreground shrink-0">
+        <Loader2 size={11} className="animate-spin" aria-hidden="true" />
+        Checking it against Save’s rules — {validation.checkReads === 'source'
+          ? 'this reads the whole source table'
+          : 'this counts and hashes every row of the copy'}, so it can take a while; the rows below do not wait for it.
+      </p>
+    );
+  }
+  if (validation?.checkError) {
+    return (
+      <p role="status" data-testid="dataset-wrapper-check-error" className="text-[11px] font-mono text-warning shrink-0">
+        Couldn’t check it against Save’s rules: {validation.checkError} — the rows below are not a promise that Save accepts it.
+      </p>
+    );
+  }
+  const check = validation?.check;
+  if (!check) return null;
+  const unchecked = wrapperNotChecked(check.expansionStatus, check.expansionReason);
+  return (
+    <p role="status" data-testid="dataset-wrapper-check-ok" className="text-[11px] font-mono text-success shrink-0">
+      Save would accept it
+      {check.expansionStatus === 'EXPANDED'
+        ? ' — verified round-trip, so it will read as Optimizable.'
+        : unchecked
+          ? unchecked.cause
+            ? `. The check for optimization could not run: ${unchecked.cause}. It is retried at the next rebuild.`
+            : '. It is checked for optimization at the next rebuild, once this dataset is in the active schema.'
+          : ` — and mark it Opaque: ${check.expansionReason}`}
+    </p>
+  );
+};

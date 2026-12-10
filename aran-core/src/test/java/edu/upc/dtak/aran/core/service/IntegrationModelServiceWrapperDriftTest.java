@@ -10,9 +10,9 @@ import edu.upc.dtak.aran.core.domain.IntegrationModel;
 import edu.upc.dtak.aran.core.domain.ModelSource;
 import edu.upc.dtak.aran.core.fake.FakeGraphStore;
 import edu.upc.dtak.aran.core.fake.InMemoryIntegrationModelRepository;
+import edu.upc.dtak.aran.core.fake.StubOperator;
 import edu.upc.dtak.aran.core.operator.Operator;
 import edu.upc.dtak.aran.core.operator.OperatorOrchestrator;
-import edu.upc.dtak.aran.core.operator.OperatorRequest;
 import edu.upc.dtak.aran.core.operator.OperatorResult;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
 import java.util.List;
@@ -89,14 +89,10 @@ class IntegrationModelServiceWrapperDriftTest {
     }
 
     private IntegrationModelService service() {
-        Operator compiler = new Operator() {
-            @Override public String getOperatorId() { return "schema-integration"; }
-            @Override public String getDisplayName() { return "Schema Integration (stub)"; }
-            @Override public OperatorResult execute(OperatorRequest request) {
-                compiled = true;
-                return OperatorResult.success(Map.of("draftVersionId", UUID.randomUUID().toString()));
-            }
-        };
+        Operator compiler = StubOperator.of("schema-integration", request -> {
+            compiled = true;
+            return OperatorResult.success(Map.of("draftVersionId", UUID.randomUUID().toString()));
+        });
         return new IntegrationModelService(repo, graphStore,
                 new OperatorOrchestrator(List.of(compiler)), objectMapper, datasetRepository,
                 org.mockito.Mockito.mock(DataProductService.class));
@@ -116,7 +112,7 @@ class IntegrationModelServiceWrapperDriftTest {
 
     /** The promoted schema (pre-drift) and the freshly bootstrapped source graph (post-drift). */
     private void driftTheSource() {
-        graphStore.stageGraph(tenant, "urn:aran:schema",
+        graphStore.stageGraph(tenant, edu.upc.dtak.aran.core.domain.SchemaGraphs.active(projectId),
                 graphWith("venue_id", "name", "city", "capacity"));
         graphStore.stageGraph(tenant, "urn:aran:source:" + datasetId,
                 graphWith("venue_id", "name", "city_name", "country", "capacity"));
@@ -157,13 +153,8 @@ class IntegrationModelServiceWrapperDriftTest {
     @DisplayName("saving a wrapper through setWrapper is what marks it edited")
     void setWrapper_marks_the_row_edited() {
         enrol(wrapperFor("venue_id", "name", "city", "capacity"), false);
-        Operator queryEngine = new Operator() {
-            @Override public String getOperatorId() { return "query-engine"; }
-            @Override public String getDisplayName() { return "Query Engine (stub)"; }
-            @Override public OperatorResult execute(OperatorRequest request) {
-                return OperatorResult.success(Map.of("status", "OPAQUE", "reason", "stub"));
-            }
-        };
+        Operator queryEngine = StubOperator.of("query-engine",
+                request -> OperatorResult.success(Map.of("status", "OPAQUE", "reason", "stub")));
         IntegrationModelService service = new IntegrationModelService(repo, graphStore,
                 new OperatorOrchestrator(List.of(queryEngine)), objectMapper, datasetRepository,
                 org.mockito.Mockito.mock(DataProductService.class));
@@ -210,7 +201,11 @@ class IntegrationModelServiceWrapperDriftTest {
                 .hasMessageContaining("city")
                 .hasMessageContaining("city_name")
                 .as("the message must name the repair, not just the failure")
-                .hasMessageContaining("Wrapper tab");
+                .hasMessageContaining("Wrapper tab")
+                .isInstanceOfSatisfying(JobFailureException.class, e -> assertThat(e.detail())
+                        .as("and the job can link to the class's wrapper")
+                        .containsExactlyInAnyOrderEntriesOf(Map.of(
+                                "datasetId", datasetId.toString(), "classIri", VENUE, "columns", "city")));
 
         assertThat(compiled)
                 .as("nothing may be drafted or promoted — the active schema keeps serving queries")
@@ -231,7 +226,7 @@ class IntegrationModelServiceWrapperDriftTest {
         // see it. This one does.
         edu.upc.dtak.aran.core.domain.IntegrationRun draft = repo.startRun(
                 tenant, model.id(), edu.upc.dtak.aran.core.domain.IntegrationRunMode.REBUILD,
-                null, null);
+                null, null, null);
         UUID draftVersionId = UUID.randomUUID();
         repo.recordDraft(tenant, draft.id(), draftVersionId);
 
@@ -303,38 +298,30 @@ class IntegrationModelServiceWrapperDriftTest {
      * raw source column the ACTIVE schema records for it.
      */
     private IntegrationModelService serviceVerifyingAgainstTheActiveSchema() {
-        Operator queryEngine = new Operator() {
-            @Override public String getOperatorId() { return "query-engine"; }
-            @Override public String getDisplayName() { return "Query Engine (stub)"; }
-            @Override public OperatorResult execute(OperatorRequest request) {
-                String sql = request.parameters().get("sql");
-                Map<String, String> missing = new java.util.LinkedHashMap<>();
-                for (String col : ACTIVE_COLUMNS) {
-                    String iri = VENUE + "/" + col;
-                    if (!sql.contains("AS \"" + iri + "\"")) missing.put(iri, col);
-                }
-                if (missing.isEmpty()) {
-                    return OperatorResult.success(Map.of("status", "OPAQUE", "reason", "stub"));
-                }
-                try {
-                    return OperatorResult.success(Map.of("status", "OPAQUE",
-                            "reason", "the wrapper does not output column(s) its class reads: "
-                                    + String.join(", ", missing.keySet()),
-                            "missingColumns", String.join("\n", missing.keySet()),
-                            "missingSourceColumns", objectMapper.writeValueAsString(missing)));
-                } catch (com.fasterxml.jackson.core.JacksonException e) {
-                    throw new IllegalStateException(e);
-                }
+        Operator queryEngine = StubOperator.of("query-engine", request -> {
+            String sql = request.parameters().get("sql");
+            Map<String, String> missing = new java.util.LinkedHashMap<>();
+            for (String col : ACTIVE_COLUMNS) {
+                String iri = VENUE + "/" + col;
+                if (!sql.contains("AS \"" + iri + "\"")) missing.put(iri, col);
             }
-        };
-        Operator compiler = new Operator() {
-            @Override public String getOperatorId() { return "schema-integration"; }
-            @Override public String getDisplayName() { return "Schema Integration (stub)"; }
-            @Override public OperatorResult execute(OperatorRequest request) {
-                compiled = true;
-                return OperatorResult.success(Map.of("draftVersionId", UUID.randomUUID().toString()));
+            if (missing.isEmpty()) {
+                return OperatorResult.success(Map.of("status", "OPAQUE", "reason", "stub"));
             }
-        };
+            try {
+                return OperatorResult.success(Map.of("status", "OPAQUE",
+                        "reason", "the wrapper does not output column(s) its class reads: "
+                                + String.join(", ", missing.keySet()),
+                        "missingColumns", String.join("\n", missing.keySet()),
+                        "missingSourceColumns", objectMapper.writeValueAsString(missing)));
+            } catch (com.fasterxml.jackson.core.JacksonException e) {
+                throw new IllegalStateException(e);
+            }
+        });
+        Operator compiler = StubOperator.of("schema-integration", request -> {
+            compiled = true;
+            return OperatorResult.success(Map.of("draftVersionId", UUID.randomUUID().toString()));
+        });
         return new IntegrationModelService(repo, graphStore,
                 new OperatorOrchestrator(List.of(queryEngine, compiler)), objectMapper,
                 datasetRepository, org.mockito.Mockito.mock(DataProductService.class));
@@ -402,5 +389,20 @@ class IntegrationModelServiceWrapperDriftTest {
         service().rebuildToDraft(tenant, projectId, null);
 
         assertThat(compiled).isTrue();
+    }
+
+    @Test
+    @DisplayName("the Check reports a stale edited wrapper before a compile would, with the same code and detail")
+    void validate_reports_a_stale_edited_wrapper() {
+        enrol("SELECT \"city\" AS \"http://ex/source/ds1/venue/city\" FROM ${SNAPSHOT}", true);
+        driftTheSource();
+
+        IntegrationModelService.ModelValidation v = service().validateModel(tenant, projectId);
+
+        assertThat(v.status()).isEqualTo("invalid");
+        assertThat(v.errorCode()).isEqualTo("WRAPPER_STALE");
+        assertThat(v.message()).contains("Wrapper tab");
+        assertThat(v.detail()).containsEntry("datasetId", datasetId.toString()).containsEntry("classIri", VENUE);
+        assertThat(compiled).as("the operator is not asked once a cheap check refused").isFalse();
     }
 }

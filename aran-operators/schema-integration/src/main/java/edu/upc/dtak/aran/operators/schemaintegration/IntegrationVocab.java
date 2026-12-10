@@ -1,5 +1,6 @@
 package edu.upc.dtak.aran.operators.schemaintegration;
 
+import edu.upc.dtak.aran.core.domain.NxVocab;
 import org.jspecify.annotations.NullMarked;
 
 /**
@@ -12,10 +13,10 @@ import org.jspecify.annotations.NullMarked;
 @NullMarked
 public final class IntegrationVocab {
 
-    public static final String NS = "http://www.essi.upc.edu/DTIM/NextiaDI/";
+    public static final String NS = NxVocab.NS;
 
     /** Marker type for any integrated class or property. */
-    public static final String INTEGRATED_RESOURCE = NS + "IntegratedResource";
+    public static final String INTEGRATED_RESOURCE = NxVocab.INTEGRATED_RESOURCE;
 
     /** Marker linking an integrated datatype-property to its join-object-property representation. */
     public static final String JOIN_PROPERTY = NS + "JoinProperty";
@@ -25,12 +26,25 @@ public final class IntegrationVocab {
 
     public static final String JOIN_ON_LEFT = NS + "joinOnLeft";
     public static final String JOIN_ON_RIGHT = NS + "joinOnRight";
-    public static final String PROVENANCE = NS + "provenance";
-    public static final String SUB_CLASS_OF = NS + "subClassOf";
-    public static final String SUB_PROPERTY_OF = NS + "subPropertyOf";
+    public static final String PROVENANCE = NxVocab.PROVENANCE;
+    public static final String SUB_CLASS_OF = NxVocab.SUB_CLASS_OF;
+    public static final String SUB_PROPERTY_OF = NxVocab.SUB_PROPERTY_OF;
 
     /**
-     * Marker triple predicate: {@code <urn:aran:schema> nx:integrationModel "{modelId}"} records
+     * A source class's wrapper SQL, written at bootstrap. Compile overwrites it with the model's
+     * wrapper, and the leaf-class depth check keys on it.
+     */
+    public static final String WRAPPER_SQL = NxVocab.WRAPPER_SQL;
+
+    /**
+     * Phase 3A's verify-wrapper verdict for {@link #WRAPPER_SQL}, stamped next to it at compile
+     * so a consumer never has to join across two separate writes to see both. The query engine's
+     * catalog reads it back and treats an absent triple as OPAQUE.
+     */
+    public static final String WRAPPER_EXPANSION = NxVocab.WRAPPER_EXPANSION;
+
+    /**
+     * Marker triple predicate: {@code <urn:aran:schema:project:{id}> nx:integrationModel "{modelId}"} records
      * which integration model owns an integrated graph, so an incremental step can refuse to build
      * on a base graph owned by a different model (multiple models per tenant).
      */

@@ -63,7 +63,9 @@ class InsecureDefaultsGuard {
                     Set.of("dev-shared-secret-change-in-prod", "standalone-secret-change-me")),
             new Guarded("aran.freyja.secret", "ARAN_FREYJA_SECRET",
                     Set.of("dev-freyja-secret-change-in-prod")),
-            new Guarded("aran.fuseki.username", "ARAN_FUSEKI_USERNAME", Set.of("admin")),
+            // Fuseki's username is not guarded: the shipped Fuseki image creates only the user
+            // admin, so refusing it sent every production operator to hand-edit Fuseki's
+            // shiro.ini. The password is the secret.
             new Guarded("aran.fuseki.password", "ARAN_FUSEKI_PASSWORD", Set.of("admin")),
             new Guarded("aran.security.allowed-origins", "ARAN_ALLOWED_ORIGINS", Set.of("*")),
             // CLIENTS-5. The one entry named by its ENVIRONMENT VARIABLE rather than a property,

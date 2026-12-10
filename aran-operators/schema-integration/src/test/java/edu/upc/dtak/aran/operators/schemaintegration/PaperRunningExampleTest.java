@@ -1,5 +1,9 @@
 package edu.upc.dtak.aran.operators.schemaintegration;
 
+import static edu.upc.dtak.aran.operators.schemaintegration.TestGraphs.cls;
+import static edu.upc.dtak.aran.operators.schemaintegration.TestGraphs.dtp;
+import static edu.upc.dtak.aran.operators.schemaintegration.TestGraphs.integratedCls;
+import static edu.upc.dtak.aran.operators.schemaintegration.TestGraphs.obp;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.util.List;
@@ -263,31 +267,5 @@ class PaperRunningExampleTest {
         var it = m.listStatements(m.createResource(iri), pred, (RDFNode) null).toList();
         assertThat(it).as("%s should have exactly one %s", iri, pred.getLocalName()).hasSize(1);
         return it.get(0).getObject().asResource().getURI();
-    }
-
-    private static void cls(Model m, String iri) {
-        m.add(m.createResource(iri), RDF.type, RDFS.Class);
-        m.add(m.createResource(iri), RDFS.label, local(iri));
-    }
-
-    private static void integratedCls(Model m, String iri) {
-        cls(m, iri);
-        m.add(m.createResource(iri), RDF.type, m.createResource(IntegrationVocab.INTEGRATED_RESOURCE));
-    }
-
-    private static void dtp(Model m, String iri, String domain) {
-        Resource p = m.createResource(iri);
-        m.add(p, RDF.type, RDF.Property);
-        m.add(p, RDFS.domain, m.createResource(domain));
-        m.add(p, RDFS.label, local(iri));
-    }
-
-    private static void obp(Model m, String iri, String domain, String range) {
-        dtp(m, iri, domain);
-        m.add(m.createResource(iri), RDFS.range, m.createResource(range));
-    }
-
-    private static String local(String iri) {
-        return iri.substring(Math.max(iri.lastIndexOf('/'), iri.lastIndexOf('#')) + 1);
     }
 }

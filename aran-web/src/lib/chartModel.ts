@@ -1,7 +1,8 @@
 import type { QueryRunResult } from '../services/types'
 
 /**
- * Deciding what — if anything — to draw for a query result, and the arithmetic to draw it.
+ * The arithmetic to draw a query result as a chart. Which chart — if any — is
+ * `chartRecommender`'s decision.
  *
  * Kept free of React so it can be tested, which is how everything else in this folder is tested.
  * The rendering component owns only SVG.
@@ -26,11 +27,6 @@ export interface ChartSpec {
   valueColumn: number
 }
 
-/** Why a result cannot be charted, phrased for the user rather than for the developer. */
-export interface NotChartable {
-  reason: string
-}
-
 export interface ChartPoint {
   label: string
   value: number
@@ -42,7 +38,7 @@ export interface ChartPoint {
  * A column of all nulls is `empty` rather than `number`: it can neither label nor measure
  * anything, and calling it numeric would let it be picked as an axis and draw a flat nothing.
  */
-export function classifyColumn(result: QueryRunResult, index: number): ColumnKind {
+function classifyColumn(result: QueryRunResult, index: number): ColumnKind {
   let sawValue = false
   for (const row of result.rows) {
     const cell = row[index]
@@ -55,55 +51,6 @@ export function classifyColumn(result: QueryRunResult, index: number): ColumnKin
 
 export function classifyColumns(result: QueryRunResult): ColumnKind[] {
   return result.headerNames.map((_, i) => classifyColumn(result, i))
-}
-
-/**
- * What to draw, or why not.
- *
- * The rules follow the shapes OQL actually produces:
- * - `SELECT Class.name, COUNT(*) … GROUP BY` — a text key and a measure → **bar**.
- * - `SELECT Class.year, COUNT(*) … GROUP BY` — both numeric, but the first is the group key
- *   and reads as an ordered axis → **line**. Getting this wrong would draw a year as a
- *   magnitude, which is the classic way a chart lies.
- * - Anything with no measure, or a single row, is not a chart. A one-bar bar chart is an
- *   anti-pattern: the number is already the chart.
- */
-export function inferChartSpec(result: QueryRunResult): ChartSpec | NotChartable {
-  if (result.rows.length === 0) {
-    return { reason: 'The query returned no rows.' }
-  }
-  if (result.rows.length === 1) {
-    // A single value is a number, not a chart — drawing one bar adds nothing to reading it.
-    return { reason: 'One row — the value is easier to read in the table.' }
-  }
-
-  const kinds = classifyColumns(result)
-  const numeric = kinds.flatMap((k, i) => (k === 'number' ? [i] : []))
-  const text = kinds.flatMap((k, i) => (k === 'text' ? [i] : []))
-
-  if (numeric.length === 0) {
-    return { reason: 'No numeric column to measure. Try an aggregate such as COUNT(*).' }
-  }
-
-  const labelColumn = text.length > 0 ? text[0] : numeric[0]
-  const valueColumn = numeric.find(i => i !== labelColumn)
-  if (valueColumn === undefined) {
-    // One numeric column and nothing to group it by: a list of numbers, not a comparison.
-    return {
-      reason: 'Only one numeric column and nothing to group by. '
-        + 'Add a grouping column, or an aggregate such as COUNT(*).',
-    }
-  }
-
-  return {
-    kind: kinds[labelColumn] === 'number' ? 'line' : 'bar',
-    labelColumn,
-    valueColumn,
-  }
-}
-
-export function isChartable(spec: ChartSpec | NotChartable): spec is ChartSpec {
-  return 'kind' in spec
 }
 
 /**
@@ -187,15 +134,6 @@ function niceStep(rough: number): number {
 function roundToStep(value: number, step: number): number {
   const decimals = Math.max(0, -Math.floor(Math.log10(step)) + 1)
   return Number(value.toFixed(decimals))
-}
-
-/** Compact axis and label text: 12.3k rather than 12300. */
-export function formatValue(n: number): string {
-  const abs = Math.abs(n)
-  if (abs >= 1_000_000) return `${+(n / 1_000_000).toFixed(1)}M`
-  if (abs >= 1_000) return `${+(n / 1_000).toFixed(abs < 10_000 ? 1 : 0)}k`
-  if (Number.isInteger(n)) return String(n)
-  return String(+n.toFixed(2))
 }
 
 /**

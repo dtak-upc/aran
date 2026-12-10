@@ -26,6 +26,7 @@ import edu.upc.dtak.aran.core.operator.OperatorRequest;
 import edu.upc.dtak.aran.core.operator.OperatorResult;
 import edu.upc.dtak.aran.core.service.IntegrationModelService;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
+import edu.upc.dtak.aran.core.testing.InMemoryGraphStore;
 import edu.upc.dtak.aran.core.util.Names;
 import edu.upc.dtak.aran.operators.queryengine.DuckDbExecutor;
 import edu.upc.dtak.aran.operators.queryengine.MappingCatalog;
@@ -175,8 +176,8 @@ class DiscoveredConstraintRoundTripIT extends BaseIntegrationTest {
 
     private void promoteActiveGraph() {
         AuditedActor actor = new AuditedActor(userId);
-        GraphVersion draft = graphStore.replaceDraft(ctx, activeGraph(), actor);
-        graphStore.promote(ctx, draft.id(), actor);
+        GraphVersion draft = graphStore.replaceDraft(ctx, projectId, activeGraph(), actor);
+        graphStore.promote(ctx, projectId, draft.id(), actor);
     }
 
     /** A fake "constraint-discovery" operator returning one canned LIMA result — no real lake/LIMA. */
@@ -189,7 +190,16 @@ class DiscoveredConstraintRoundTripIT extends BaseIntegrationTest {
                 return OperatorResult.success(Map.of("constraints", json));
             }
         };
-        return new OperatorOrchestrator(List.of(fakeDiscovery));
+        // Enforcing a MANUAL rule asks the query engine to check it and run it once over the
+        // class; this fixture is about namespaces, so the engine accepts it.
+        Operator fakeQueryEngine = new Operator() {
+            @Override public String getOperatorId() { return "query-engine"; }
+            @Override public String getDisplayName() { return "fake"; }
+            @Override public OperatorResult execute(OperatorRequest request) {
+                return OperatorResult.success(Map.of("status", "ok", "validated", "true"));
+            }
+        };
+        return new OperatorOrchestrator(List.of(fakeDiscovery, fakeQueryEngine));
     }
 
     /**
@@ -253,7 +263,7 @@ class DiscoveredConstraintRoundTripIT extends BaseIntegrationTest {
         // ── the enforce PATCH REFUSES a discovered row (V43) ───────────────────────────────────
         // It used to accept one, which is what made the whole loop hollow: the persisted text is
         // an inter-tuple constraint collapsed to a single row, so enforcing it filters nothing (or
-        // everything) and drops NULL-bearing rows from both the int_ and q_ views.
+        // everything) and quarantines every NULL-bearing row.
         assertThatThrownBy(() -> modelService.setConstraintEnforced(ctx, projectId, constraintId, true))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("evidence only");
@@ -273,7 +283,7 @@ class DiscoveredConstraintRoundTripIT extends BaseIntegrationTest {
                 manualId, UUID.fromString(ctx.value()), modelRepository.getOrCreate(ctx, projectId).id(),
                 INTEGRATED_CLASS, EXPECTED_EXPRESSION, false, Instant.now(), "MANUAL"));
         modelService.setConstraintEnforced(ctx, projectId, manualId, true);
-        assertThat(modelRepository.findEnforcedConstraints(ctx))
+        assertThat(modelRepository.findEnforcedConstraints(ctx, projectId))
                 .singleElement()
                 .satisfies(c -> {
                     assertThat(c.origin()).as("only the MANUAL row ever enforces").isEqualTo("MANUAL");
@@ -282,7 +292,7 @@ class DiscoveredConstraintRoundTripIT extends BaseIntegrationTest {
 
         // ── build the REAL catalog + REAL DDL over the SAME active graph ────────────────────────
         MappingCatalogOperator catalogOperator = new MappingCatalogOperator(graphStore, null);
-        MappingCatalog catalog = catalogOperator.getCatalog(ctx);
+        MappingCatalog catalog = catalogOperator.getCatalog(ctx, projectId);
 
         assertThat(catalog.classes())
                 .as("the catalog is keyed by the INTEGRATED class IRI, confirming the namespace"
@@ -296,7 +306,7 @@ class DiscoveredConstraintRoundTripIT extends BaseIntegrationTest {
                 .containsEntry(SRC_PROP_B, SRC_PROP_B);
 
         Map<String, List<String>> enforcedByClass = Map.of(INTEGRATED_CLASS,
-                modelRepository.findEnforcedConstraints(ctx).stream().map(ModelConstraint::expression).toList());
+                modelRepository.findEnforcedConstraints(ctx, projectId).stream().map(ModelConstraint::expression).toList());
         List<String> ddl = DuckDbExecutor.buildDdl(
                 catalog, dsId -> "read_csv_auto('/dev/null')", enforcedByClass);
 

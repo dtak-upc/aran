@@ -1,5 +1,6 @@
 package edu.upc.dtak.aran.operators.bootstrapping;
 
+import edu.upc.dtak.aran.core.domain.NxVocab;
 import org.apache.jena.rdf.model.Model;
 import org.apache.jena.rdf.model.Property;
 import org.apache.jena.rdf.model.Resource;
@@ -51,13 +52,13 @@ import org.jspecify.annotations.NullMarked;
 @NullMarked
 public final class WrapperVocab {
 
-    public static final String NS = "http://www.essi.upc.edu/DTIM/NextiaDI/";
+    public static final String NS = NxVocab.NS;
 
-    public static final Property DATASET_ID  = ResourceFactory.createProperty(NS + "datasetId");
+    public static final Property DATASET_ID  = ResourceFactory.createProperty(NxVocab.DATASET_ID);
     public static final Property SNAPSHOT_ID = ResourceFactory.createProperty(NS + "snapshotId");
     public static final Property FORMAT      = ResourceFactory.createProperty(NS + "format");
     public static final Property ITERATOR    = ResourceFactory.createProperty(NS + "iterator");
-    public static final Property SOURCE_REF  = ResourceFactory.createProperty(NS + "sourceRef");
+    public static final Property SOURCE_REF  = ResourceFactory.createProperty(NxVocab.SOURCE_REF);
 
     /**
      * Provenance: the dataset a source class originates from, recorded as a string
@@ -67,10 +68,10 @@ public final class WrapperVocab {
      * only at integration time) so the value is a literal id — never a graph-URI resource —
      * and so it survives the integration union unchanged.
      */
-    public static final Property PROVENANCE  = ResourceFactory.createProperty(NS + "provenance");
+    public static final Property PROVENANCE  = ResourceFactory.createProperty(NxVocab.PROVENANCE);
 
     /** SQL query (per-class) that produces tuples of the class, with columns aliased to property IRIs. */
-    public static final Property WRAPPER_SQL = ResourceFactory.createProperty(NS + "wrapperSql");
+    public static final Property WRAPPER_SQL = ResourceFactory.createProperty(NxVocab.WRAPPER_SQL);
 
     /**
      * The record shape of a source class — {@link Shape#FLAT} (one row, one column per property:

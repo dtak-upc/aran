@@ -3,6 +3,7 @@ package edu.upc.dtak.aran.core.service;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import edu.upc.dtak.aran.core.domain.IntegrationModelRepository;
 import edu.upc.dtak.aran.core.domain.ModelMapping;
+import edu.upc.dtak.aran.core.domain.NxVocab;
 import edu.upc.dtak.aran.core.domain.drift.DriftImpact;
 import edu.upc.dtak.aran.core.domain.drift.DriftImpactAnalyzer;
 import edu.upc.dtak.aran.core.domain.drift.DriftReport;
@@ -106,7 +107,7 @@ public class SchemaDriftService {
                                           StoredSchemaFingerprint.CaptureMethod via) {
         return fingerprints.save(tenant, new StoredSchemaFingerprint(
                 UUID.randomUUID(),
-                UUID.fromString(tenant.value()),
+                tenant.uuid(),
                 datasetId,
                 candidate.hash(),
                 serialize(candidate),
@@ -118,6 +119,24 @@ public class SchemaDriftService {
     /** The dataset's recent captures, newest first. */
     public List<StoredSchemaFingerprint> history(TenantContext tenant, UUID datasetId) {
         return fingerprints.history(tenant, datasetId, HISTORY_LIMIT);
+    }
+
+    /**
+     * When this snapshot of the dataset was first read into Aran: the earliest of its recent
+     * schema captures naming it. Every bootstrap records one with the snapshot it read, so this is
+     * the upload's (or the import's, or the refresh's) own time to within its bootstrap — what a
+     * preview says so a sample is not taken for today's data (J2-F29). Within the recent window
+     * only: a snapshot re-read more than {@value #HISTORY_LIMIT} times since reads as of the
+     * oldest of those, later than it was taken, never earlier.
+     */
+    public Optional<Instant> snapshotTakenAt(TenantContext tenant, UUID datasetId, @Nullable String snapshotId) {
+        if (snapshotId == null) {
+            return Optional.empty();
+        }
+        return history(tenant, datasetId).stream()
+                .filter(capture -> snapshotId.equals(capture.snapshotId()))
+                .map(StoredSchemaFingerprint::capturedAt)
+                .min(Instant::compareTo);
     }
 
     /** An IRI that moved, and where it moved to. */
@@ -150,13 +169,32 @@ public class SchemaDriftService {
      * <p>Only ever called with renames a human has confirmed. Rename detection is a proposal —
      * see {@code SchemaDiff.matchRenames} — and repointing a mapping at the wrong column is worse
      * than the dangling reference it would be fixing.
+     *
+     * <p><b>Scoped to one project's model and one dataset.</b> The repair is a request made
+     * through one project's URL about one dataset, but {@code findMappingsUnderIri} is
+     * tenant-wide and the renames are free text. Unscoped, a member of one project could rewrite
+     * another project's accepted mappings, and an honest repair rewrote every project's mappings
+     * under the same IRIs. So every {@code fromIri} must lie in the dataset's own source graph,
+     * checked before anything is written, and only mappings of the project's model are touched.
      */
-    public RepairResult repairRenames(TenantContext tenant, List<IriRename> renames) {
+    public RepairResult repairRenames(TenantContext tenant, UUID projectId, UUID datasetId,
+                                      List<IriRename> renames) {
+        String datasetPrefix = NxVocab.SOURCE_NS + datasetId + "/";
+        for (IriRename rename : renames) {
+            if (!rename.fromIri().startsWith(datasetPrefix)) {
+                throw new IllegalArgumentException("'" + rename.fromIri() + "' is not one of this "
+                        + "dataset's IRIs, so it cannot be repaired here. Nothing was changed.");
+            }
+        }
+        UUID modelId = integrationModels.getOrCreate(tenant, projectId).id();
         int rewritten = 0;
         Set<UUID> touchedModels = new LinkedHashSet<>();
 
         for (IriRename rename : renames) {
             for (ModelMapping mapping : integrationModels.findMappingsUnderIri(tenant, rename.fromIri())) {
+                if (!mapping.modelId().equals(modelId)) {
+                    continue;
+                }
                 String newSource = rewrite(mapping.sourceIri(), rename);
                 String newTarget = rewrite(mapping.targetIri(), rename);
                 if (newSource.equals(mapping.sourceIri()) && newTarget.equals(mapping.targetIri())) {
@@ -173,7 +211,7 @@ public class SchemaDriftService {
                             tenant, repaired.modelId(), repaired.id());
                 }
                 integrationModels.deleteMapping(tenant, mapping.id());
-                integrationModels.setRebuildRequired(tenant, mapping.modelId(), true);
+                integrationModels.recordModelChange(tenant, mapping.modelId(), true);
 
                 touchedModels.add(mapping.modelId());
                 rewritten++;

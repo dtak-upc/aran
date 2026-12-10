@@ -1,14 +1,11 @@
 package edu.upc.dtak.aran.core.service;
 
+import edu.upc.dtak.aran.core.domain.Dataset;
 import edu.upc.dtak.aran.core.domain.DatasetRepository;
 import edu.upc.dtak.aran.core.identity.AuthenticatedUser;
 import edu.upc.dtak.aran.core.domain.LakeClient;
 import edu.upc.dtak.aran.core.domain.TenantRole;
-import edu.upc.dtak.aran.core.fake.RecordingUsageEventRepository;
-import edu.upc.dtak.aran.core.fake.UncappedLicenses;
-import edu.upc.dtak.aran.core.operator.OperatorOrchestrator;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
-import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import org.junit.jupiter.api.DisplayName;
@@ -19,6 +16,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /**
  * T1.8: dataset deletion must run the model-side cleanup ({@code detachDataset}) BEFORE the row
@@ -37,13 +35,9 @@ class DatasetServiceDeleteTest {
     private final UUID datasetId = UUID.randomUUID();
 
     private DatasetService service() {
-        return new DatasetService(
-                datasetRepository, repositoryService, mock(LakeClient.class),
-                new OperatorOrchestrator(List.of()), mock(JobService.class),
-                new UsageService(new RecordingUsageEventRepository()),
-                UncappedLicenses.create(),
-                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(),
-                integrationModels, java.util.Optional.empty());
+        return DatasetServiceFixture.over(datasetRepository, repositoryService, mock(LakeClient.class))
+                .integrationModels(integrationModels)
+                .build();
     }
 
     @Test
@@ -51,6 +45,10 @@ class DatasetServiceDeleteTest {
     void deleteDetachesBeforeDeletingTheRow() {
         AuthenticatedUser caller =
                 new AuthenticatedUser(UUID.randomUUID(), "subject", tenantId, TenantRole.OWNER);
+        // The delete refuses a dataset that is not the URL repository's, so the row must be found
+        // under it.
+        when(datasetRepository.findById(any(TenantContext.class), eq(datasetId)))
+                .thenReturn(Optional.of(new Dataset(datasetId, repositoryId, "orders", "")));
 
         service().deleteDataset(caller, projectId, repositoryId, datasetId);
 

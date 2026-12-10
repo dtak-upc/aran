@@ -4,14 +4,15 @@ import { PromoteConfirmDialog } from './PromoteConfirmDialog';
 import { SchemaDiffList } from './SchemaDiffList';
 
 /**
- * J4-F1 / UI-OD2: a promote replaces the tenant-wide ACTIVE schema, so it is confirmed against a
- * diff and says "tenant-wide". Static markup shows the first paint — before the diff arrives —
+ * J4-F1: a promote replaces the project's ACTIVE schema, so it is confirmed against a diff and
+ * says whose schema it replaces — this project's, no other. Static markup shows the first paint — before the diff arrives —
  * which is exactly when the confirm button must not be pressable.
  */
 describe('PromoteConfirmDialog', () => {
   const render = (error: string | null = null) => renderToStaticMarkup(
     <PromoteConfirmDialog
       open
+      projectId="p1"
       draft={{ id: 'd7', versionNumber: 7 }}
       busy={false}
       error={error}
@@ -20,13 +21,15 @@ describe('PromoteConfirmDialog', () => {
     />,
   );
 
-  it('names the promote tenant-wide, in its title and on its button', () => {
+  it('names the promote as this project\'s, in its title and on its button', () => {
     const html = render();
     // Named by its visible heading (aria-labelledby), not a duplicate aria-label that could drift.
-    expect(html).toMatch(/<h2 id="[^"]+"[^>]*>Promote v7 \(tenant-wide\)<\/h2>/);
+    expect(html).toMatch(/<h2 id="[^"]+"[^>]*>Promote v7 \(this project\)<\/h2>/);
     expect(html).toContain('role="alertdialog"');
-    expect(html).toMatch(/data-testid="promote-confirm-confirm"[^>]*>Promote v7 \(tenant-wide\)</);
-    expect(html).toContain('not only this project');
+    expect(html).toMatch(/data-testid="promote-confirm-confirm"[^>]*>Promote v7 \(this project\)</);
+    expect(html).toContain('This replaces this project’s active schema');
+    expect(html).toContain('Other projects are not affected.');
+    expect(html).not.toContain('organization');
   });
 
   it('keeps confirm disabled until the diff against ACTIVE has loaded — Cancel stays usable', () => {
@@ -66,5 +69,6 @@ describe('SchemaDiffList', () => {
   it('says "no differences" rather than rendering an empty box', () => {
     const html = renderToStaticMarkup(<SchemaDiffList diff={{ addedClasses: [], removedClasses: [], changedClasses: [] }} />);
     expect(html).toContain('No differences');
+    expect(html).toContain('The comparison does not cover the copies of the data each version reads, or the enforced rules.');
   });
 });

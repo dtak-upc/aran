@@ -21,9 +21,6 @@ import org.jspecify.annotations.NullMarked;
 @NullMarked
 public interface SingerTapExtractor {
 
-    /** Parquet bytes and how many records are in them. */
-    record Extracted(byte[] parquet, long rowCount) {}
-
     /**
      * The streams this tap offers, from its own discovery output.
      *
@@ -40,5 +37,5 @@ public interface SingerTapExtractor {
      *
      * @param maxBytes ceiling on the parquet produced; over it, the extract is abandoned
      */
-    Extracted extract(SingerTapRepository repository, String stream, long maxBytes);
+    ParquetExtract extract(SingerTapRepository repository, String stream, long maxBytes);
 }

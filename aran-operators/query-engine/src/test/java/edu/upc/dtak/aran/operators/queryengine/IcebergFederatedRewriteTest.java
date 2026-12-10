@@ -1,21 +1,20 @@
 package edu.upc.dtak.aran.operators.queryengine;
 
+import edu.upc.dtak.aran.core.testing.TestProjects;
+
+import static edu.upc.dtak.aran.operators.queryengine.QueryEngineFixtures.TENANT;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import edu.upc.dtak.aran.core.domain.DataProductRepository;
 import edu.upc.dtak.aran.core.domain.DataRepository;
 import edu.upc.dtak.aran.core.domain.DataRepositoryRepository;
 import edu.upc.dtak.aran.core.domain.Dataset;
 import edu.upc.dtak.aran.core.domain.DatasetRepository;
-import edu.upc.dtak.aran.core.domain.GraphStore;
 import edu.upc.dtak.aran.core.domain.IcebergCatalogClient;
 import edu.upc.dtak.aran.core.domain.IcebergRestRepository;
-import edu.upc.dtak.aran.core.domain.IntegrationModelRepository;
 import edu.upc.dtak.aran.core.domain.LakeClient;
 import edu.upc.dtak.aran.core.operator.OperatorRequest;
 import edu.upc.dtak.aran.core.operator.OperatorResult;
@@ -38,7 +37,6 @@ import org.junit.jupiter.api.Test;
 @DisplayName("rewrite-oql over a federated Iceberg table — FEDERATED annotation, zero credential leak")
 class IcebergFederatedRewriteTest {
 
-    private static final String TENANT = "11111111-1111-1111-1111-111111111111";
     private static final String NS = "http://www.essi.upc.edu/DTIM/NextiaDI/";
     private static final String PEOPLE = NS + "integration/People";
     private static final String P_ID = NS + "integration/id";
@@ -55,11 +53,9 @@ class IcebergFederatedRewriteTest {
     private final IcebergCatalogClient icebergCatalog = mock(IcebergCatalogClient.class);
 
     private QueryEngineOperator operator() {
-        return new QueryEngineOperator(
-                mock(GraphStore.class), catalogOperator, lake, new ObjectMapper(),
-                mock(IntegrationModelRepository.class), datasetRepository, dataRepositoryRepository,
-                new SnapshotCache(lake, "", 0L), mock(DataProductRepository.class),
-                Optional.of(icebergCatalog));
+        return QueryEngineFixtures.operator().catalogOperator(catalogOperator).lake(lake)
+                .datasets(datasetRepository).repositories(dataRepositoryRepository).iceberg(icebergCatalog)
+                .build();
     }
 
     private static MappingCatalog peopleCatalog() {
@@ -73,7 +69,7 @@ class IcebergFederatedRewriteTest {
     @Test
     @DisplayName("the plan annotates the source FEDERATED and never contains either credential")
     void rewriteOqlAnnotatesFederatedWithoutLeaking() {
-        when(catalogOperator.getCatalog(any())).thenReturn(peopleCatalog());
+        when(catalogOperator.getCatalog(any(), any())).thenReturn(peopleCatalog());
         when(datasetRepository.findById(any(), eq(DS)))
                 .thenReturn(Optional.of(new Dataset(DS, REPO, "db.people", "")));
         DataRepository repo = new IcebergRestRepository(REPO, UUID.randomUUID(), UUID.randomUUID(),
@@ -81,7 +77,7 @@ class IcebergFederatedRewriteTest {
                 "MINIO", "http://localhost:9000", "AKID", SECRET, "us-east-1");
         when(dataRepositoryRepository.findById(any(), eq(REPO))).thenReturn(Optional.of(repo));
 
-        OperatorResult result = operator().execute(new OperatorRequest(TENANT, null, "rewrite-oql",
+        OperatorResult result = operator().execute(TestProjects.request(TENANT, null, "rewrite-oql",
                 Map.of("oql", "SELECT People.name FROM People")));
 
         assertThat(result.success()).as(String.valueOf(result.errorMessage())).isTrue();

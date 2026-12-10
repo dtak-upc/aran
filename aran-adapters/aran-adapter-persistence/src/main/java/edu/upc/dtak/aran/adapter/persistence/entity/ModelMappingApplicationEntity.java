@@ -12,7 +12,6 @@ import lombok.AllArgsConstructor;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
-import org.hibernate.annotations.Filter;
 
 /**
  * JPA entity for a mapping's algorithm-application state — counterpart of
@@ -23,12 +22,11 @@ import org.hibernate.annotations.Filter;
         uniqueConstraints = @UniqueConstraint(
                 name = "uq_mapping_application_mapping",
                 columnNames = {"mapping_id"}))
-@Filter(name = "tenantFilter", condition = "tenant_id = :tenantId")
 @Getter
 @Setter
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
 @AllArgsConstructor
-public class ModelMappingApplicationEntity {
+public class ModelMappingApplicationEntity implements TenantOwned {
 
     @Id
     @Column(nullable = false, updatable = false)

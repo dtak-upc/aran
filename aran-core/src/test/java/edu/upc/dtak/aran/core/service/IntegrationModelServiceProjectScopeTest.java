@@ -14,6 +14,7 @@ import edu.upc.dtak.aran.core.domain.ModelConstraint;
 import edu.upc.dtak.aran.core.domain.ModelMapping;
 import edu.upc.dtak.aran.core.fake.FakeGraphStore;
 import edu.upc.dtak.aran.core.fake.InMemoryIntegrationModelRepository;
+import edu.upc.dtak.aran.core.fake.StubOperator;
 import edu.upc.dtak.aran.core.operator.OperatorOrchestrator;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
 import java.time.Instant;
@@ -40,7 +41,8 @@ class IntegrationModelServiceProjectScopeTest {
 
     private final InMemoryIntegrationModelRepository repo = new InMemoryIntegrationModelRepository();
     private final IntegrationModelService service = new IntegrationModelService(repo,
-            new FakeGraphStore(), new OperatorOrchestrator(List.of()), new ObjectMapper(),
+            new FakeGraphStore(),
+            new OperatorOrchestrator(List.of(StubOperator.queryEngineAcceptingConstraints())), new ObjectMapper(),
             mock(DatasetRepository.class), mock(DataProductService.class));
 
     private ModelMapping mappingOfB() {
@@ -71,14 +73,14 @@ class IntegrationModelServiceProjectScopeTest {
     @Test
     @DisplayName("deciding another project's mapping through this project's URL is not-found, and"
             + " neither its status nor either model's state moves")
-    void setMappingStatusOfAnotherProject() {
+    void reviewMappingOfAnotherProject() {
         ModelMapping b = mappingOfB();
         IntegrationModel modelB = repo.getOrCreate(tenant, projectB);
-        IntegrationRun run = repo.startRun(tenant, modelB.id(), IntegrationRunMode.REBUILD, null, null);
+        IntegrationRun run = repo.startRun(tenant, modelB.id(), IntegrationRunMode.REBUILD, null, null, null);
         repo.markMappingsApplied(tenant, run.id(), UUID.randomUUID(), List.of(b.id()));
 
-        assertThatThrownBy(() -> service.setMappingStatus(tenant, projectA, b.id(),
-                ModelMapping.REJECTED))
+        assertThatThrownBy(() -> service.reviewMapping(tenant, projectA, b.id(),
+                ModelMapping.REJECTED, null, null))
                 .isInstanceOf(ResourceNotFoundException.class);
 
         assertThat(repo.load(tenant, projectB).mappings()).singleElement()
@@ -96,7 +98,8 @@ class IntegrationModelServiceProjectScopeTest {
         assertThatThrownBy(() -> service.setConstraintEnforced(tenant, projectA, b.id(), true))
                 .isInstanceOf(ResourceNotFoundException.class);
 
-        assertThat(repo.findEnforcedConstraints(tenant)).isEmpty();
+        assertThat(repo.findEnforcedConstraints(tenant, projectA)).isEmpty();
+        assertThat(repo.findEnforcedConstraints(tenant, projectB)).isEmpty();
     }
 
     @Test
@@ -121,7 +124,7 @@ class IntegrationModelServiceProjectScopeTest {
         ModelConstraint manual = constraintOfB("MANUAL");
         ModelConstraint discovered = constraintOfB("DISCOVERED");
 
-        service.setMappingStatus(tenant, projectB, b.id(), ModelMapping.REJECTED);
+        service.reviewMapping(tenant, projectB, b.id(), ModelMapping.REJECTED, null, null);
         service.setConstraintEnforced(tenant, projectB, manual.id(), true);
         assertThatThrownBy(() -> service.setConstraintEnforced(tenant, projectB, discovered.id(), true))
                 .isInstanceOf(IllegalArgumentException.class)
@@ -129,7 +132,7 @@ class IntegrationModelServiceProjectScopeTest {
 
         assertThat(repo.load(tenant, projectB).mappings()).singleElement()
                 .satisfies(m -> assertThat(m.status()).isEqualTo(ModelMapping.REJECTED));
-        assertThat(repo.findEnforcedConstraints(tenant)).extracting(ModelConstraint::id)
+        assertThat(repo.findEnforcedConstraints(tenant, projectB)).extracting(ModelConstraint::id)
                 .containsExactly(manual.id());
 
         service.deleteMapping(tenant, projectB, b.id());

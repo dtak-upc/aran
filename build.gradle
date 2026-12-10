@@ -4,9 +4,12 @@
 // ===========================================================================
 //
 //  Notes on the modern Spring Boot 4 build model:
-//   * The legacy `io.spring.dependency-management` plugin is NO LONGER used.
-//     Spring Boot 4's Gradle plugin imports the spring-boot-dependencies BOM
-//     directly via a platform() dependency (see subprojects block below).
+//   * Versions come from the spring-boot-dependencies BOM, imported as a
+//     platform() dependency on `implementation` (see subprojects block below).
+//     Two library adapters still apply the legacy `io.spring.dependency-management`
+//     plugin: aran-adapter-persistence, where it is what versions Lombok on the
+//     annotationProcessor paths (the platform on `implementation` does not reach
+//     them), and aran-adapter-iceberg.
 //   * Spring Boot 4 is fully modularised: pull in only the starters each
 //     module actually needs. This keeps the plugin-SPI modules lean.
 //
@@ -33,14 +36,14 @@ dependencyCheck {
     skipConfigurations = ['testImplementation', 'testRuntimeOnly', 'testCompileClasspath', 'testRuntimeClasspath']
     analyzers {
         assemblyEnabled = false     // no .NET assemblies here
-        nodeAuditEnabled = false    // npm audit covers aran-web separately
+        nodeAuditEnabled = false    // Java tree only; nothing in this repo runs npm audit
         nodeEnabled = false
     }
 }
 
 allprojects {
     group = 'edu.upc.dtak.aran'
-    version = '0.1.0-SNAPSHOT'
+    version = '0.1.0'
 
     repositories {
         mavenCentral()
@@ -69,6 +72,14 @@ allprojects {
         // too (S15-8). aran-core exposes it as `api`; no other module declares jena-arq. Do not
         // bump before the v0.1.0 tag (D10).
         jenaVersion = '5.2.0'
+        calciteVersion = '1.41.0'
+        // The legacy 1.x artifact names (postgresql, junit-jupiter): the Boot BOM manages only
+        // Testcontainers 2's renamed ones, so nothing aligns these but this one pin.
+        testcontainersV1Version = '1.21.4'
+        minioVersion = '8.5.17'
+        // Test-only, in aran-application (ArchitectureTest) and the persistence adapter
+        // (TenantScopedFinderTest): one pin so the two rule sets run on one ArchUnit.
+        archunitVersion = '1.5.0'
     }
 }
 
@@ -82,16 +93,25 @@ subprojects {
     }
 
     // Every module aligns dependency versions against the Spring Boot 4 BOM,
-    // even modules that are not themselves Spring Boot applications.
+    // even modules that are not themselves Spring Boot applications. BOM_COORDINATES carries the
+    // plugin's own version, so the BOM cannot drift from the plugins block above.
     dependencies {
-        implementation platform('org.springframework.boot:spring-boot-dependencies:4.0.6')
+        implementation platform(org.springframework.boot.gradle.plugin.SpringBootPlugin.BOM_COORDINATES)
         implementation 'org.slf4j:slf4j-api'
         testImplementation 'org.springframework.boot:spring-boot-starter-test'
         testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
     }
 
     tasks.named('test') {
-        useJUnitPlatform()
+        // `-PexcludeTags=docker` drops the @Tag("docker") tests, which need a Docker daemon: it is
+        // what validate.sh --offline passes. Unset in a normal build or CI, so everything runs
+        // there. Declared once here, so a module's first docker-tagged test is filtered without a
+        // block of its own.
+        useJUnitPlatform {
+            if (project.hasProperty('excludeTags')) {
+                excludeTags project.property('excludeTags').split(',')
+            }
+        }
 
         // Forward the opt-in probe properties to the test JVM. Gradle does not pass -D through by
         // default, so without this the tests that are *meant* to be driven from the command line

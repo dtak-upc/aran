@@ -94,12 +94,13 @@ test('a VIRTUAL product is READY on creation, with no refresh to run', async ({
     project: 'v37-proj', name: 'v37_virtual', accessMode: 'VIRTUAL',
     description: 'V37: expanded at read time',
   });
-  // The same OQL, the other way: the control every assertion below is paired against.
+  // The same OQL, the other way: the control every assertion below is paired against. Saved
+  // without a build: it must still be DRAFT here, and test 2 builds it at the moment it needs.
   await workbench.goto();
   await workbench.run('SELECT Paper.title, Paper.year FROM Paper');
   await products.saveCurrentQueryAsProduct({
     project: 'v37-proj', name: 'v37_materialized', accessMode: 'MATERIALIZED',
-    description: 'V37: control',
+    description: 'V37: control', build: false,
   });
 
   await products.goto('v37-proj');
@@ -113,7 +114,7 @@ test('a VIRTUAL product is READY on creation, with no refresh to run', async ({
   // sources the active schema points at.)
   await expect(products.row('v37_virtual')).toContainText('recomputed on read');
 
-  expect(await products.accessBadge('v37_materialized')).toBe('Snapshot');
+  expect(await products.accessBadge('v37_materialized')).toBe('Materialized');
   await expect(products.row('v37_materialized')).toContainText('DRAFT');
   await expect(products.row('v37_materialized')).toContainText('never');
 

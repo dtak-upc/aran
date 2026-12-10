@@ -25,3 +25,38 @@ the rest of this product.
 See aran-operators/constraint-discovery/VENDORED.md for the rules of engagement
 for that code, including the requirement that upstream fixes land in the research
 repository first so the copies do not fork.
+
+--------------------------------------------------------------------------------
+Fonts
+--------------------------------------------------------------------------------
+
+The web application (aran-web) bundles three font families, as the latin and
+latin-ext subsets of the @fontsource-variable packages:
+
+    Bricolage Grotesque   Copyright 2022 The Bricolage Grotesque Project Authors
+    Instrument Sans       Copyright 2022 The Instrument Sans Project Authors
+    JetBrains Mono        Copyright 2020 The JetBrains Mono Project Authors
+
+They are licensed under the SIL Open Font License, Version 1.1, not under the
+Apache License. The licence text is in aran-web/src/assets/fonts/OFL.txt and is
+copied into the built bundle as assets/OFL.txt.
+
+--------------------------------------------------------------------------------
+Third-party software
+--------------------------------------------------------------------------------
+
+The published images redistribute third-party software under its own licences.
+Each image lists it, with the licence and NOTICE texts the components ship, in
+/licenses beside a copy of this file and of LICENSE:
+
+    aran           /licenses/THIRD-PARTY-NOTICES.txt      (the server's jars)
+                   /licenses/THIRD-PARTY-NOTICES-web.txt  (the web bundle's npm packages)
+    aran-lake      /licenses/THIRD-PARTY-NOTICES.txt      (its Python packages)
+    aran-freyja    /licenses/THIRD-PARTY-NOTICES.txt      (its Python packages)
+
+The built web bundle carries its list as THIRD-PARTY-NOTICES.txt. The lists are
+generated: `./gradlew :aran-application:generateLicenseReport` writes the
+server's, `npm run build` in aran-web writes the bundle's, and each Python
+image's build writes its own with pip-licenses and scripts/python-notices.py.
+The only texts kept here are those of jars that carry none of their own, in
+third-party-licenses/java.

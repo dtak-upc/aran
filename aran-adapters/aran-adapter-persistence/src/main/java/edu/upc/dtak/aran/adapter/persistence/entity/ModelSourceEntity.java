@@ -11,7 +11,6 @@ import lombok.AllArgsConstructor;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
-import org.hibernate.annotations.Filter;
 
 /**
  * JPA entity for one enrolled source class of an integration model — counterpart of
@@ -22,12 +21,11 @@ import org.hibernate.annotations.Filter;
         uniqueConstraints = @UniqueConstraint(
                 name = "uq_model_source_model_dataset_class",
                 columnNames = {"model_id", "dataset_id", "class_iri"}))
-@Filter(name = "tenantFilter", condition = "tenant_id = :tenantId")
 @Getter
 @Setter
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
 @AllArgsConstructor
-public class ModelSourceEntity {
+public class ModelSourceEntity implements TenantOwned {
 
     @Id
     @Column(nullable = false, updatable = false)

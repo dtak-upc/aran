@@ -56,6 +56,9 @@ describe.skipIf(!docsPresent)('docs quote only UI labels this build renders', ()
         .filter((_, i) => i % 2 === 1)
         .filter((span) => span.includes('→') && !span.includes('\u0000'))
       for (const span of bold) {
+        // A label may itself end in an arrow (a link such as "Open its page … →"), so a span that
+        // is a whole rendered label is not split into a path.
+        if (rendered(span.replace(/\s+/g, ' ').trim(), sources)) continue
         for (const segment of span.split('→').map((s) => s.replace(/\s+/g, ' ').trim())) {
           if (!rendered(segment, sources)) missing.push(`${f.slice(DOCS.length + 1)}: "${segment}" in **${span}**`)
         }
@@ -100,7 +103,7 @@ describe.skipIf(!docsPresent)('docs quote only UI labels this build renders', ()
    */
   it('the profiling how-to cautions about the narrowing run exactly while the Profile tab narrows', () => {
     const narrows = /varcharOnly:\s*['"]true['"]/.test(sources)
-    const page = readFileSync(join(DOCS, 'how-to', 'bootstrap-and-profile-a-dataset.md'), 'utf8')
+    const page = readFileSync(join(DOCS, 'use', 'bootstrap-and-profile-a-dataset.md'), 'utf8')
     const cautions = /:::(?:caution|warning)[^\n]*\n(?:(?!:::)[\s\S])*?text columns only/.test(page)
     expect(
       cautions,

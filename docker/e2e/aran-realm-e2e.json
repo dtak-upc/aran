@@ -88,7 +88,7 @@
       "standardFlowEnabled": false,
       "directAccessGrantsEnabled": false,
       "serviceAccountsEnabled": true,
-      "secret": "dev-backend-secret-change-in-prod",
+      "secret": "${ARAN_KEYCLOAK_ADMIN_CLIENT_SECRET:dev-backend-secret-change-in-prod}",
       "protocol": "openid-connect"
     },
     {
@@ -671,6 +671,172 @@
       "realmRoles": [
         "platform-admin"
       ]
+    },
+    {
+      "id": "0000000e-2e00-0001-0000-000000000024",
+      "username": "e2e-q1",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "e2e-q1@example.com",
+      "firstName": "E2E Q1",
+      "lastName": "Runner",
+      "attributes": {
+        "tenant_id": [
+          "0000000e-2e00-0000-0000-000000000024"
+        ]
+      },
+      "credentials": [
+        {
+          "type": "password",
+          "value": "e2e",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "platform-admin"
+      ]
+    },
+    {
+      "id": "0000000e-2e00-0001-0000-000000000025",
+      "username": "e2e-q2",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "e2e-q2@example.com",
+      "firstName": "E2E Q2",
+      "lastName": "Runner",
+      "attributes": {
+        "tenant_id": [
+          "0000000e-2e00-0000-0000-000000000025"
+        ]
+      },
+      "credentials": [
+        {
+          "type": "password",
+          "value": "e2e",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "platform-admin"
+      ]
+    },
+    {
+      "id": "0000000e-2e00-0001-0000-000000000026",
+      "username": "e2e-q3",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "e2e-q3@example.com",
+      "firstName": "E2E Q3",
+      "lastName": "Runner",
+      "attributes": {
+        "tenant_id": [
+          "0000000e-2e00-0000-0000-000000000026"
+        ]
+      },
+      "credentials": [
+        {
+          "type": "password",
+          "value": "e2e",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "platform-admin"
+      ]
+    },
+    {
+      "id": "0000000e-2e00-0001-0000-000000000027",
+      "username": "e2e-q4",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "e2e-q4@example.com",
+      "firstName": "E2E Q4",
+      "lastName": "Runner",
+      "attributes": {
+        "tenant_id": [
+          "0000000e-2e00-0000-0000-000000000027"
+        ]
+      },
+      "credentials": [
+        {
+          "type": "password",
+          "value": "e2e",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "platform-admin"
+      ]
+    },
+    {
+      "id": "0000000e-2e00-0001-0000-000000000028",
+      "username": "e2e-q5",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "e2e-q5@example.com",
+      "firstName": "E2E Q5",
+      "lastName": "Runner",
+      "attributes": {
+        "tenant_id": [
+          "0000000e-2e00-0000-0000-000000000028"
+        ]
+      },
+      "credentials": [
+        {
+          "type": "password",
+          "value": "e2e",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "platform-admin"
+      ]
+    },
+    {
+      "id": "0000000e-2e00-0001-0000-000000000029",
+      "username": "e2e-pb1",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "e2e-pb1@example.com",
+      "firstName": "E2E PB1",
+      "lastName": "Runner",
+      "attributes": {
+        "tenant_id": [
+          "0000000e-2e00-0000-0000-000000000029"
+        ]
+      },
+      "credentials": [
+        {
+          "type": "password",
+          "value": "e2e",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "platform-admin"
+      ]
+    },
+    {
+      "id": "0000000e-2e00-0002-0000-000000000029",
+      "username": "e2e-pb1-member",
+      "enabled": true,
+      "emailVerified": true,
+      "email": "e2e-pb1-member@example.com",
+      "firstName": "E2E PB1",
+      "lastName": "Member",
+      "attributes": {
+        "tenant_id": [
+          "0000000e-2e00-0000-0000-000000000029"
+        ]
+      },
+      "credentials": [
+        {
+          "type": "password",
+          "value": "e2e",
+          "temporary": false
+        }
+      ],
+      "realmRoles": []
     }
   ],
   "scopeMappings": [],
@@ -687,5 +853,18 @@
   },
   "loginTheme": "aran",
   "accountTheme": "keycloak.v3",
+  "components": {
+    "org.keycloak.userprofile.UserProfileProvider": [
+      {
+        "providerId": "declarative-user-profile",
+        "subComponents": {},
+        "config": {
+          "kc.user.profile.config": [
+            "{\"attributes\":[{\"name\":\"username\",\"displayName\":\"${username}\",\"validations\":{\"length\":{\"min\":3,\"max\":255},\"username-prohibited-characters\":{},\"up-username-not-idn-homograph\":{}},\"permissions\":{\"view\":[\"admin\",\"user\"],\"edit\":[\"admin\",\"user\"]},\"multivalued\":false},{\"name\":\"email\",\"displayName\":\"${email}\",\"validations\":{\"email\":{},\"length\":{\"max\":255}},\"required\":{\"roles\":[\"user\"]},\"permissions\":{\"view\":[\"admin\",\"user\"],\"edit\":[\"admin\",\"user\"]},\"multivalued\":false},{\"name\":\"firstName\",\"displayName\":\"${firstName}\",\"validations\":{\"length\":{\"max\":255},\"person-name-prohibited-characters\":{}},\"required\":{\"roles\":[\"user\"]},\"permissions\":{\"view\":[\"admin\",\"user\"],\"edit\":[\"admin\",\"user\"]},\"multivalued\":false},{\"name\":\"lastName\",\"displayName\":\"${lastName}\",\"validations\":{\"length\":{\"max\":255},\"person-name-prohibited-characters\":{}},\"permissions\":{\"view\":[\"admin\",\"user\"],\"edit\":[\"admin\",\"user\"]},\"multivalued\":false}],\"groups\":[{\"name\":\"user-metadata\",\"displayHeader\":\"User metadata\",\"displayDescription\":\"Attributes, which refer to user metadata\"}]}"
+          ]
+        }
+      }
+    ]
+  },
   "id": "aran-e2e"
 }

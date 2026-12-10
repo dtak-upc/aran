@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { FakeXhr } from '@/test/fakeXhr'
 
 /**
  * FRONTEND-2: profiling and join discovery rode `/invoke` under `request`'s 5 s client abort,
@@ -96,14 +97,17 @@ describe('api.runOperatorJob', () => {
 })
 
 describe('the two data-sized operations the UI starts', () => {
-  it('go through the job path, not the 5 s synchronous invoke', async () => {
+  it('go through the job path, not the synchronous invoke', async () => {
     const { readFileSync } = await import('node:fs')
-    const source = (view: string) => readFileSync(new URL(`../views/${view}`, import.meta.url), 'utf8')
+    const source = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8')
 
-    expect(source('DatasetsListView.tsx')).toContain("api.runOperatorJob('profiling'")
-    expect(source('DatasetsListView.tsx')).not.toContain("invokeOperator('profiling'")
-    expect(source('AlignmentsView.tsx')).toContain("api.runOperatorJob('join-discovery'")
-    expect(source('AlignmentsView.tsx')).not.toContain("invokeOperator('join-discovery'")
+    expect(source('views/DatasetsListView.tsx')).toContain("api.runOperatorJob('profiling'")
+    expect(source('views/DatasetsListView.tsx')).not.toContain("invokeOperator('profiling'")
+    // The Align stage's discovery lives in its own hook.
+    expect(source('components/alignments/useJoinDiscovery.ts')).toContain("api.runOperatorJob('join-discovery'")
+    for (const file of ['views/AlignmentsView.tsx', 'components/alignments/useJoinDiscovery.ts']) {
+      expect(source(file)).not.toContain("invokeOperator('join-discovery'")
+    }
   })
 })
 
@@ -168,6 +172,7 @@ describe('one deadline table (UI audit J8-F3, J1-F21, J2-F10, J4-F11, J6-F6, J7-
     ['a live connection test', (a: Api) => a.testConnection('p', {} as never)],
     ['a dataset preview', (a: Api) => a.previewDatasetById('p', 'r', 'd')],
     ['a rollback', (a: Api) => a.rollbackSchemaVersion('v')],
+    ['enforcing a rule (runs it over the class)', (a: Api) => a.patchConstraint('p', 'c', true)],
   ])('%s gets the long deadline: alive at 60 s, given up at 150 s', async (_name, call) => {
     hangUntilAborted()
     const { api } = await import('./api')
@@ -183,8 +188,8 @@ describe('one deadline table (UI audit J8-F3, J1-F21, J2-F10, J4-F11, J6-F6, J7-
     hangUntilAborted()
     const { api } = await import('./api')
 
-    const catalog = track(api.queryEngineCatalog())
-    const ddl = track(api.explainQuery())
+    const catalog = track(api.queryEngineCatalog('p1'))
+    const ddl = track(api.explainQuery('p1'))
     await vi.advanceTimersByTimeAsync(15_000)
     expect(catalog.settled || ddl.settled).toBe(false)
     await vi.advanceTimersByTimeAsync(15_000)
@@ -195,7 +200,7 @@ describe('one deadline table (UI audit J8-F3, J1-F21, J2-F10, J4-F11, J6-F6, J7-
     hangUntilAborted()
     const { api } = await import('./api')
 
-    const explain = track(api.rewriteOql('SELECT A.x FROM A'))
+    const explain = track(api.rewriteOql('p1', 'SELECT A.x FROM A'))
     await vi.advanceTimersByTimeAsync(60_000)
     expect(explain.settled, 'alive at the 60 s the call had before the table').toBe(false)
     await vi.advanceTimersByTimeAsync(90_000)
@@ -203,10 +208,11 @@ describe('one deadline table (UI audit J8-F3, J1-F21, J2-F10, J4-F11, J6-F6, J7-
   })
 
   it.each<[string, (a: Api) => Promise<unknown>, number]>([
-    ['the query catalog', (a: Api) => a.queryEngineCatalog(), 30_000],
-    ['an Explain', (a: Api) => a.rewriteOql('SELECT A.x FROM A'), 150_000],
-    ['an OQL run', (a: Api) => a.runOql('SELECT A.x FROM A'), 150_000],
-    ['a SQL run', (a: Api) => a.runQuery('SELECT 1'), 150_000],
+    ['the query catalog', (a: Api) => a.queryEngineCatalog('p1'), 30_000],
+    ['an Explain', (a: Api) => a.rewriteOql('p1', 'SELECT A.x FROM A'), 150_000],
+    ['a check-oql (parse and lower only)', (a: Api) => a.checkOql('p1', 'SELECT A.x FROM A'), 30_000],
+    ['an OQL run', (a: Api) => a.runOql('p1', 'SELECT A.x FROM A'), 150_000],
+    ['a SQL run', (a: Api) => a.runQuery('p1', 'SELECT 1'), 150_000],
     ['a connection test', (a: Api) => a.testConnection('p', {} as never), 150_000],
     ['a wrapper preview', (a: Api) => a.previewWrapper('p', 'r', 'd', 'SELECT 1'), 150_000],
   ])('%s is a POST that changes nothing: its timeout reads as a read\'s, safe to retry', async (_name, call, deadline) => {
@@ -227,7 +233,7 @@ describe('one deadline table (UI audit J8-F3, J1-F21, J2-F10, J4-F11, J6-F6, J7-
     const { api } = await import('./api')
     const ctrl = new AbortController()
 
-    const outcome = track(api.runOql('SELECT A.x FROM A', { signal: ctrl.signal }))
+    const outcome = track(api.runOql('p1', 'SELECT A.x FROM A', { signal: ctrl.signal }))
     await settle()
     ctrl.abort()
     await settle()
@@ -283,11 +289,31 @@ describe('ApiError carries what support needs (J8-F4, J5-F15)', () => {
       { 'X-Correlation-ID': 'corr-422' }))
     const { api } = await import('./api')
 
-    const err = await api.runOql('SELECT A.x FROM A').catch((e: unknown) => e) as ApiErrorT
+    const err = await api.runOql('p1', 'SELECT A.x FROM A').catch((e: unknown) => e) as ApiErrorT
     expect(err.message).toBe('No active global schema — promote one first.')
     expect(err.errorCode).toBe('NO_SCHEMA')
     expect(err.correlationId).toBe('corr-422')
     expect(err.kind).toBe('invalid')
+  })
+
+  it('a licence refusal (402) reads from its structured fields; the server\'s detail stays on the problem (J7-F12)', async () => {
+    const detail = "license limit 'maxUsers' exceeded: 5 / 5"
+    fetchMock.mockResolvedValueOnce(problem(402, {
+      title: 'License limit exceeded', detail, status: 402,
+      errorCode: 'LICENSE_LIMIT_EXCEEDED', limit: 'maxUsers', currentUsage: 5, maxAllowed: 5,
+    }))
+    fetchMock.mockResolvedValueOnce(new Response('', { status: 402 }))
+    const { api } = await import('./api')
+
+    const err = await api.listProjects().catch((e: unknown) => e) as ApiErrorT
+    expect(err.kind).toBe('licence')
+    expect(err.errorCode).toBe('LICENSE_LIMIT_EXCEEDED')
+    expect(err.message).toMatch(/^Your organization has 5 of the 5 members its license allows\./)
+    expect(err.problem?.detail).toBe(detail)
+
+    const bare = await api.listProjects().catch((e: unknown) => e) as ApiErrorT
+    expect(bare.kind).toBe('licence')
+    expect(bare.message).toBe('Your organization’s license does not allow this.')
   })
 
   it('a 401 or 403 with no body reads as a sentence, not "request failed: 401"', async () => {
@@ -314,9 +340,13 @@ describe('ApiError carries what support needs (J8-F4, J5-F15)', () => {
   })
 
   it('the upload path shares the contract: kind, errorCode and correlation id', async () => {
-    fetchMock.mockResolvedValue(problem(409,
-      { title: 'Conflict', detail: "A dataset named 'acm.csv' already exists in the repository 'files'.", status: 409, errorCode: 'NAME_TAKEN' },
-      { 'X-Correlation-ID': 'corr-upload' }))
+    // Uploads go over XMLHttpRequest (progress and abort, D5), answered here by the fake.
+    FakeXhr.install()
+    FakeXhr.answer = () => ({
+      status: 409,
+      body: JSON.stringify({ title: 'Conflict', detail: "A dataset named 'acm.csv' already exists in the repository 'files'.", status: 409, errorCode: 'NAME_TAKEN' }),
+      headers: { 'X-Correlation-ID': 'corr-upload' },
+    })
     const { api } = await import('./api')
 
     const err = await api.createDatasetWithFile('p', 'r', { name: 'acm.csv', description: '' },
@@ -337,10 +367,87 @@ describe('Explain passes the planner\'s account through (J5-F12/J8-F9 pass-throu
     }), { status: 200 }))
     const { api } = await import('./api')
 
-    const res = await api.rewriteOql('SELECT A.x FROM A')
+    const res = await api.rewriteOql('p1', 'SELECT A.x FROM A')
     expect(res.planning).toBe(planning)
     expect(res.placement).toBe(placement)
     expect(res.columns).toBe(columns)
+  })
+})
+
+describe('the schema reads name their project — each project has a schema of its own', () => {
+  it('lists one project\'s versions', async () => {
+    fetchMock.mockResolvedValue(new Response('[]', { status: 200 }))
+    const { api } = await import('./api')
+    await api.listSchemaVersions('p 1')
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/schema/versions?projectId=p%201')
+  })
+
+  it('sends the project with every query-engine operation it builds', async () => {
+    fetchMock.mockImplementation(async () => new Response(JSON.stringify({ success: true, data: { catalog: '{"empty":true}', sql: '', result: '{}' } }), { status: 200 }))
+    const { api } = await import('./api')
+    await api.queryEngineCatalog('p1')
+    await api.rewriteOql('p1', 'SELECT A.x FROM A')
+    await api.runOql('p1', 'SELECT A.x FROM A').catch(() => undefined)
+    const sent = fetchMock.mock.calls.map((c) => JSON.parse(c[1].body as string) as { parameters: Record<string, string> })
+    expect(sent.map((b) => b.parameters.projectId)).toEqual(['p1', 'p1', 'p1'])
+  })
+})
+
+describe('api.checkOql — W-B1 as the editor reads it', () => {
+  it('parses the JSON-encoded columns, classes and dataset ids', async () => {
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({
+      success: true,
+      data: {
+        status: 'ok',
+        columns: JSON.stringify([{ name: 'title', typeName: 'VARCHAR', jdbcType: 12 }]),
+        classes: JSON.stringify([{ iri: 'x:IPaper', name: 'IPaper' }]),
+        datasetIds: JSON.stringify(['ds-acm', 'ds-sem']),
+      },
+    }), { status: 200 }))
+    const { api } = await import('./api')
+
+    const check = await api.checkOql('p1', 'SELECT IPaper.title FROM IPaper')
+    expect(check.columns).toEqual([{ name: 'title', typeName: 'VARCHAR', jdbcType: 12 }])
+    expect(check.classes.map((c) => c.name)).toEqual(['IPaper'])
+    expect(check.datasetIds).toEqual(['ds-acm', 'ds-sem'])
+    const sent = JSON.parse(fetchMock.mock.calls[0][1].body as string)
+    expect(sent).toEqual({ operation: 'check-oql', parameters: { projectId: 'p1', oql: 'SELECT IPaper.title FROM IPaper' } })
+  })
+
+  it("a refusal is the ApiError a Run throws: the engine's message, W-B2's detail in problem.data", async () => {
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({
+      success: false, errorCode: 'INVALID_OQL', errorMessage: "Unknown class 'Paper'. Available: IPaper",
+      data: { stage: 'plan', token: 'Paper', alternatives: '["IPaper"]' },
+    }), { status: 422 }))
+    const { api } = await import('./api')
+
+    const err = await api.checkOql('p1', 'SELECT Paper.x FROM Paper').catch((e: unknown) => e) as ApiErrorT
+    expect(err.message).toBe("Unknown class 'Paper'. Available: IPaper")
+    expect(err.errorCode).toBe('INVALID_OQL')
+    expect(err.problem?.data).toEqual({ stage: 'plan', token: 'Paper', alternatives: '["IPaper"]' })
+  })
+})
+
+describe('invokeOperator hands a 422 back as the OperatorResult it is (D1)', () => {
+  it("keeps the refusal's data — W-B2's stage, position, token and alternatives", async () => {
+    const data = { stage: 'parse', position: '44', token: 'WHERE', alternatives: '["literal"]' }
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({
+      success: false, errorCode: 'INVALID_OQL', errorMessage: 'Expected literal at position 44', data,
+    }), { status: 422 }))
+    const { api } = await import('./api')
+
+    await expect(api.invokeOperator('query-engine', { operation: 'rewrite-oql', parameters: { oql: 'SELECT A.x FROM A WHERE' } }))
+      .resolves.toEqual({ success: false, errorCode: 'INVALID_OQL', errorMessage: 'Expected literal at position 44', data })
+  })
+
+  it('a refusal with no data stays a result with none', async () => {
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({
+      success: false, errorCode: 'NO_SCHEMA', errorMessage: 'No active global schema',
+    }), { status: 422 }))
+    const { api } = await import('./api')
+
+    await expect(api.invokeOperator('query-engine', { operation: 'catalog', parameters: {} }))
+      .resolves.toEqual({ success: false, errorCode: 'NO_SCHEMA', errorMessage: 'No active global schema' })
   })
 })
 
@@ -377,14 +484,14 @@ describe('api.exportOql — the row count it reports', () => {
   it('reads X-Aran-Row-Count', async () => {
     fetchMock.mockResolvedValue(exported({ 'X-Aran-Row-Count': '50213' }))
     const { api } = await import('./api')
-    await expect(api.exportOql('SELECT A.x FROM A')).resolves.toBe(50213)
+    await expect(api.exportOql('p1', 'SELECT A.x FROM A')).resolves.toBe(50213)
   })
 
   it('is unknown, not 0, when the header is missing or garbled', async () => {
     const { api } = await import('./api')
     fetchMock.mockResolvedValue(exported({}))
-    await expect(api.exportOql('SELECT A.x FROM A')).resolves.toBeNull()
+    await expect(api.exportOql('p1', 'SELECT A.x FROM A')).resolves.toBeNull()
     fetchMock.mockResolvedValue(exported({ 'X-Aran-Row-Count': 'n/a' }))
-    await expect(api.exportOql('SELECT A.x FROM A')).resolves.toBeNull()
+    await expect(api.exportOql('p1', 'SELECT A.x FROM A')).resolves.toBeNull()
   })
 })

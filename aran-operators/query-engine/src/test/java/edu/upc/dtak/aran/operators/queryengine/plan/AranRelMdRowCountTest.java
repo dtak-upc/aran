@@ -1,6 +1,7 @@
 package edu.upc.dtak.aran.operators.queryengine.plan;
 
 import edu.upc.dtak.aran.core.domain.ColumnProfile;
+import edu.upc.dtak.aran.core.domain.ColumnProfiles;
 import edu.upc.dtak.aran.operators.queryengine.MappingCatalog;
 import org.apache.calcite.plan.RelOptCluster;
 import org.apache.calcite.rel.RelNode;
@@ -14,12 +15,12 @@ import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.tools.FrameworkConfig;
 import org.apache.calcite.tools.Frameworks;
 import org.apache.calcite.tools.RelBuilder;
+import org.apache.calcite.util.ImmutableBitSet;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.within;
@@ -59,23 +60,15 @@ class AranRelMdRowCountTest {
 
     /** As {@link #profile(String, double)}, but with an explicit NDV ({@code cardinality}). */
     private static ColumnProfile profile(String column, long cardinality, double uniqueness) {
-        return new ColumnProfile(
-                UUID.randomUUID(), UUID.randomUUID(), column, 0, "VARCHAR",
-                cardinality, null, uniqueness, 0.0,
-                0.0, 0L, 0L, 0.0, 0.0,
-                0.0, 0.0, 0.0, 0.0,
-                0, 0, 0.0,
-                0L, 0, 0, 0.0, 0.0,
-                null, null,
-                false, false,
-                List.of(), List.of());
+        return ColumnProfiles.column(column).cardinality(cardinality).uniqueness(uniqueness).build();
     }
 
     /**
      * Two single-source classes joined on {@code customerRef → id}.
      *
-     * <p>Single-source deliberately: {@link AranStatistic} refuses to declare a key once a class
-     * has more than one source, so this is the shape in which the PK–FK path is reachable today.
+     * <p>Single-source deliberately: each class is then one {@code u_} member scan whose verified
+     * key the join sees directly. A multi-source class is a UNION ALL, above which no key holds
+     * (see {@link #multiSourceClassCannotSupplyTheKey}).
      *
      * @param customerIdUnique whether the customer side's join column is a verified key
      * @param orderRefUnique   whether the order side's join column is a verified key
@@ -145,7 +138,7 @@ class AranRelMdRowCountTest {
         // The planner installs this on its own cluster; use the same wiring rather than a
         // reconstruction, so the test exercises the provider chain that actually runs.
         OqlPlanner.installKeyAwareMetadata(builder.getCluster());
-        return buildOrderCustomerJoin(builder, joinType, equi);
+        return buildOrderCustomerJoin(builder, catalog, joinType, equi);
     }
 
     /**
@@ -163,13 +156,14 @@ class AranRelMdRowCountTest {
         cluster.setMetadataQuerySupplier(() ->
                 new RelMetadataQuery(JaninoRelMetadataProvider.of(DefaultRelMetadataProvider.INSTANCE)));
         cluster.invalidateMetadataQuery();
-        return buildOrderCustomerJoin(builder, joinType, equi);
+        return buildOrderCustomerJoin(builder, catalog, joinType, equi);
     }
 
     /** Builds {@code Order ⋈ Customer} on {@code builder}'s cluster and returns its row-count estimate. */
-    private static double buildOrderCustomerJoin(RelBuilder builder, JoinRelType joinType, boolean equi) {
-        builder.scan("int_Order");
-        builder.scan("int_Customer");
+    private static double buildOrderCustomerJoin(RelBuilder builder, MappingCatalog catalog,
+                                                 JoinRelType joinType, boolean equi) {
+        scanClass(builder, catalog, ORDER_IRI);
+        scanClass(builder, catalog, CUSTOMER_IRI);
         RexNode cond = equi
                 ? builder.call(SqlStdOperatorTable.EQUALS,
                         builder.field(2, 0, O_CUST_REF), builder.field(2, 1, C_ID))
@@ -182,6 +176,17 @@ class AranRelMdRowCountTest {
         Double rc = mq.getRowCount(join);
         assertThat(rc).as("Calcite always returns an estimate").isNotNull();
         return rc;
+    }
+
+    /** Pushes a class as the planner does: its one member's scan, or a UNION ALL over its members. */
+    private static void scanClass(RelBuilder builder, MappingCatalog catalog, String classIri) {
+        MappingCatalog.IntegratedClass cls = catalog.classes().get(classIri);
+        for (MappingCatalog.SourceView source : cls.sources()) {
+            builder.scan(WrapperTable.viewName(source, cls));
+        }
+        if (cls.sources().size() > 1) {
+            builder.union(true, cls.sources().size());
+        }
     }
 
     // ── The PK–FK estimate fires ─────────────────────────────────────────────
@@ -263,7 +268,7 @@ class AranRelMdRowCountTest {
     @DisplayName("exposing a HYPOTHESIS referential constraint does not change the join estimate")
     void referentialConstraintsDoNotChangeTheEstimate() {
         // Identical classes, profiles and keys; the ONLY difference is whether the accepted join is
-        // in the catalog — i.e. whether int_Order exposes a referential constraint. The join in the
+        // in the catalog — i.e. whether Order's member exposes a referential constraint. The join in the
         // plan is built by hand either way, so any difference in the estimate would be the RI's
         // doing. There is none: the metadata chain (RowCount/DistinctRowCount/Selectivity/
         // Predicates/Default) never reads getReferentialConstraints, so a hypothesis edge is
@@ -274,11 +279,11 @@ class AranRelMdRowCountTest {
                 withJoin.classes(), List.of(), withJoin.objectProperties(), withJoin.schemaVersionId());
 
         // Premise: the with-join catalog really does expose the constraint, or this proves nothing.
-        assertThat(AranSchema.buildTableMap(withJoin).get("int_Order")
+        assertThat(AranSchema.buildTableMap(withJoin).get("u_ds_orders_Order")
                 .getStatistic().getReferentialConstraints())
                 .as("the accepted join must surface as a referential constraint")
                 .isNotEmpty();
-        assertThat(AranSchema.buildTableMap(withoutJoin).get("int_Order")
+        assertThat(AranSchema.buildTableMap(withoutJoin).get("u_ds_orders_Order")
                 .getStatistic().getReferentialConstraints())
                 .isEmpty();
 
@@ -337,15 +342,15 @@ class AranRelMdRowCountTest {
                 .isCloseTo(1000 * 50 * DEFAULT_EQUI_SELECTIVITY, within(1.0));
     }
 
-    // ── Regression guard for the multi-source gap this work exists to close ──
+    // ── A key holds per member, never above the union ────────────────────────
 
     @Test
-    @DisplayName("a multi-source class cannot supply the key, so the join falls back today")
-    void multiSourceClassStillFallsBack() {
-        // Documents the limitation option A removes: AranStatistic must refuse to declare a key
-        // once a class unions two sources, so the PK–FK path never fires for an integrated
-        // class no matter how clean each underlying wrapper is. When the union moves into the
-        // plan and joins are pushed below it, this shape becomes reachable again.
+    @DisplayName("a multi-source class cannot supply the key: the union of keyed members is not unique")
+    void multiSourceClassCannotSupplyTheKey() {
+        // Each Customer member's id is a verified key, but UNION ALL can repeat an id across the
+        // two sources, so a join above the union must not take the many-to-one path. A rule that
+        // pushes the join below the union onto the single-source branches is what makes each
+        // member's key usable.
         var orders = new MappingCatalog.IntegratedClass(ORDER_IRI, List.of(
                 new MappingCatalog.SourceView("ds_orders", "SELECT 1",
                         Map.of(O_CUST_REF, "customer_ref", O_TOTAL, "total"), 1000,
@@ -363,8 +368,21 @@ class AranRelMdRowCountTest {
                         NS + "placedBy", ORDER_IRI, CUSTOMER_IRI, O_CUST_REF, C_ID)),
                 List.of(), "v-test");
 
-        // Both wrappers have a unique id, but the class of 50 rows cannot claim it.
+        RelBuilder builder = RelBuilder.create(
+                Frameworks.newConfigBuilder().defaultSchema(AranSchema.create(catalog)).build());
+        OqlPlanner.installKeyAwareMetadata(builder.getCluster());
+        scanClass(builder, catalog, CUSTOMER_IRI);
+        RelNode customersUnion = builder.build();
+        int id = customersUnion.getRowType().getFieldNames().indexOf(C_ID);
+        assertThat(customersUnion.getCluster().getMetadataQuery()
+                .areColumnsUnique(customersUnion, ImmutableBitSet.of(id)))
+                .as("both members have a unique id, but the class of 50 rows cannot claim it")
+                .isNotEqualTo(Boolean.TRUE);
+
         assertThat(joinRowCount(catalog, JoinRelType.INNER, true))
-                .isCloseTo(1000 * 50 * DEFAULT_EQUI_SELECTIVITY, within(1.0));
+                .as("the NDV path, not the many-to-one one (the 1000 order rows): the union's id"
+                        + " NDV is its members' capped NDVs summed, 25 + 25, so"
+                        + " |O|*|C|/max(V) = 1000 * 50 / max(100, 50)")
+                .isCloseTo(1000 * 50 / 100.0, within(1.0));
     }
 }

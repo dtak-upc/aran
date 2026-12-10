@@ -1,7 +1,6 @@
 ---
 title: 'Build and test commands'
 sidebar_label: 'Build & test'
-sidebar_position: 2
 description: 'The commands for building, testing, and validating each part of the repository, including the Docker-free subset.'
 # Diátaxis mode: reference
 ---
@@ -56,13 +55,25 @@ skips it too, and says why:
 SKIPPED: browser e2e suite — RUN_E2E needs every part selected (drop the selectors)
 ```
 
+The demo-mode browser checks (`aran-web/e2e/demo`) run in both modes and need
+no Docker: the real SPA on a `VITE_DEMO` dev server, in Chromium, about a
+minute. They need a Chromium that Playwright can find. Without one, the web
+part prints one line naming what is missing and carries on. The gate never
+runs `playwright install` for you:
+
+```
+SKIPPED: demo-mode browser checks (aran-web/e2e/demo) — no Playwright Chromium at … (PLAYWRIGHT_BROWSERS_PATH=unset; npx playwright install chromium)
+```
+
 ### What the full gate runs
 
 1. `make build`: the bootable JAR, tests skipped
 2. `make test`: every Java test, Testcontainers included
 3. The query-engine perf benchmark, only when `RUN_PERF=1`. It closes
    the Java part, so it runs before the web and Python parts
-4. `aran-web`: `npm run build && npm run lint && npm test`
+4. `aran-web`: `npm run build && npm run lint && npm test`, then the
+   demo-mode browser checks, `npx playwright test -c playwright.demo.config.ts`,
+   when a Playwright Chromium is installed
 5. `ruff check .`, where one repo-root `ruff.toml` covers every Python tree
 6. `aran-lake`: `pytest` from its own venv
 7. `freyja`: `pytest freyja/tests` from the lake's venv
@@ -90,15 +101,17 @@ ruff not found — run 'make aran-lake-venv' (installs the pinned dev extras).
 ### What `--offline` runs
 
 The Java tests that need Docker carry `@Tag("docker")`: the
-`aran-application` integration tests, plus a few Garage/Postgres-backed
-operator tests. The offline run excludes that tag, so it still covers most of
-the codebase:
+`aran-application` integration tests, plus a few Garage/Postgres/Keycloak/Fuseki-backed
+adapter and operator tests. The offline run is
+`./gradlew test -PexcludeTags=docker`, which excludes that tag in every
+module, so it still covers most of the codebase:
 
 - `aran-core`
 - all three adapters
 - all six operator modules
-- `aran-application`, with `-PexcludeTags=docker`
-- the whole frontend suite
+- `aran-application`
+- the whole frontend suite, and the demo-mode browser checks when a
+  Playwright Chromium is installed
 - `ruff check .` over every Python tree
 - `freyja`'s tests, minus the `docker`-marked live-scan ones (`-m "not docker"`),
   and the sidecar contract suite
@@ -139,7 +152,7 @@ vanishing, which is the safe direction to fail.
   --tests 'edu.upc.dtak.aran.operators.queryengine.plan.AranSchemaTest'
 
 # Everything except the Docker-backed tests
-./gradlew :aran-application:test -PexcludeTags=docker
+./gradlew test -PexcludeTags=docker
 ```
 
 Use `:aran-operators:query-engine:test` as the quick baseline while working
@@ -183,10 +196,10 @@ RUN_PERF=1 ./scripts/validate.sh --offline
 make perf-federated
 ```
 
-The benchmark grid also prices the optimizer's decisions, as well as its phases: the
+The benchmark grid also prices the optimiser's decisions, as well as its phases: the
 `cbo-transpose` and `cbo-join-elimination` dimensions plan the same query over catalogs that
 differ in exactly one fact (a verified-unique key; a declared foreign key) and the report's scan
-counts show which plan the optimizer chose, next to what choosing cost. The `wrapper-cache`
+counts show which plan the optimiser chose, next to what choosing cost. The `wrapper-cache`
 dimension executes the join workload with the wrapper-output cache off, filling, and warm; the
 `placement-decision` dimension times the query-placement post-pass as its own column.
 
@@ -262,6 +275,23 @@ cd aran-mcp && .venv/bin/python -m pytest -q
 PYTHONPATH=".:aran-lake/src" aran-lake/.venv/bin/python -m pytest tests/sidecar_contract -q
 ```
 
+Aran's HTTP contract with `aran-lake` is one file,
+`tests/sidecar_contract/lake_http_contract.json`. It lists every lake route Aran
+calls, with its method, path, the headers the lake reads, the query parameters
+and request fields with their types, the status, and the response fields Aran
+reads, each with a sample. Both sides' suites read it. `LakeHttpContractTest` in
+`aran-adapter-persistence` runs the real client against a stub built from the
+file: the stub refuses a request the file does not describe and answers with
+only the listed fields. `ComponentHealthIndicatorsTest` in `aran-application`
+checks the health probe against its entry. `test_java_client_contract.py` in the
+lake's suite checks that the lake declares every listed header, query parameter
+and request field (the lake ignores a name it does not know, so a renamed one
+would otherwise go unnoticed), then sends each sample request to the real lake
+and checks the status and the listed response fields. A route, header, parameter
+or field renamed on one side fails one of the suites, so change the file and
+both sides in one commit. The lake may add a response field without touching the
+file.
+
 `make aran-lake` is not the bootstrap command: it starts the lake's
 Docker dependencies and then blocks on a `uvicorn --reload` dev server. Use
 `make aran-lake-venv` to bootstrap.
@@ -276,22 +306,38 @@ make e2e                             # ~10 minutes, owns its own stack
 RUN_E2E=1 ./scripts/validate.sh      # include it in the gate
 ```
 
-`make e2e` also bootstraps the `aran-mcp` venv (one spec drives a real MCP
-client subprocess), installs `aran-web`'s node modules if absent, and runs
-`npx playwright install --with-deps chromium`. See
-[the e2e suite](./e2e-suite.md).
+`make e2e` also creates the lake venv with freyja's dependencies (the suite
+starts both services from it), bootstraps the `aran-mcp` venv (one spec drives
+a real MCP client subprocess), installs `aran-web`'s node modules if absent,
+and runs `npx playwright install --with-deps chromium`. CI's e2e workflow runs
+the same target. See [the e2e suite](./e2e-suite.md).
 
 ## Documentation site
 
 ```bash
 cd docs-site
 npm start            # dev server
-npm run validate     # build + link check + diagram check + prose check
+npm run validate     # build + link checks + search index check + diagram check + prose check
 ```
+
+The search index check (`npm run check-search`) reads the built site. The
+search plugin writes an empty index rather than fail the build, so the check
+fails when the index leaves out any documentation page, when the build holds
+fewer than 50 of them, or when the site's scripts do not load the index file
+whose hashed name is in the build. Run it on a build made with
+`DOCS_BASE_URL` with the same variable set.
 
 The diagram check drives a real browser, because Mermaid renders
 client-side and a broken diagram is invisible to both the build and the link
 checker.
+
+The link check follows this site's own pages. `npm run check-external-links`
+asks the server of every external link in the built site whether the page is
+still there, and fails only on a dead link: an answer of 404 or 410, or a host
+name that does not resolve. A timeout, a refused connection, 401, 403, 429 or
+a 5xx is printed as "could not check" and passes, so the check also runs on a
+machine without network access. A link to a file of this repository is checked
+against the checkout, and example addresses such as `localhost` are skipped.
 
 ## Running the stack
 
@@ -306,6 +352,21 @@ make clean-all   # plus the Python venv (~640 MB)
 
 `make dev` is faster, but without the lake the backend cannot ingest, so
 there is nothing to profile or run join discovery on.
+
+Smaller targets, for one piece at a time:
+
+```bash
+make                 # same as make help: every target with its description
+make py-deps         # every Python venv: the lake's (with freyja), aran-client's, aran-mcp's
+make web-deps        # aran-web's node_modules, from the lockfile, only when missing
+make frontend        # the Vite dev server on http://localhost:5173; start infra and backend first
+make db              # psql into the development stack's PostgreSQL container
+make observability   # the OpenTelemetry collector and Prometheus, on http://localhost:9090
+```
+
+`make observability` shows nothing from Aran until the backend exports over
+OTLP: start it with `ARAN_OTLP_ENABLED=true`. Traces
+(`ARAN_TRACING_ENABLED=true`) reach only the collector's log. See [Docker Compose services](./docker-compose.md#profiles).
 
 ## When Docker is constrained
 

@@ -10,12 +10,9 @@ below a real DuckDB execution, not a string/pattern check on composed SQL.
 """
 from __future__ import annotations
 
-import json
 from uuid import uuid4
 
-import duckdb
 import httpx
-import pyarrow as pa
 import pytest
 from freyja.executors.lake import (
     LakeConfig,
@@ -26,66 +23,7 @@ from freyja.executors.lake import (
 from freyja.profiling import metrics as metrics_module
 from freyja.profiling.metrics import LAKE_STATEMENT_MAX_BYTES
 from freyja.profiling.profiler import ProfileOptions, profile_snapshot
-
-
-def _arrow_ipc_bytes(table: pa.Table) -> bytes:
-    sink = pa.BufferOutputStream()
-    with pa.ipc.new_stream(sink, table.schema) as writer:
-        writer.write_table(table)
-    return sink.getvalue().to_pybytes()
-
-
-class _FakeLake:
-    """
-    Minimal stand-in for aran-lake's ``POST /api/query``: binds a
-    ``snapshot`` view over fixed rows on a real DuckDB connection, runs
-    whatever SQL the executor sends it, and returns Arrow IPC bytes —
-    same as the real endpoint. Records every request body it saw so
-    tests can assert on the SQL actually sent over the wire.
-    """
-
-    def __init__(self, rows: list[tuple], columns: list[str]) -> None:
-        self.requests: list[dict] = []
-        self.con = duckdb.connect(":memory:")
-        col_list = ", ".join(columns)
-        values = ", ".join(
-            "(" + ", ".join(repr(v) for v in row) + ")" for row in rows
-        )
-        self.con.execute(
-            f"CREATE OR REPLACE VIEW snapshot AS "
-            f"SELECT * FROM (VALUES {values}) AS t({col_list})"
-        )
-
-    def raw_row_count(self) -> int:
-        return self.con.execute("SELECT COUNT(*) FROM snapshot").fetchone()[0]
-
-    def handler(self, request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        self.requests.append(body)
-        # The lake's own limit, enforced here because it is part of the
-        # contract freyja composes SQL against: QueryRequest.sql carries
-        # max_length=64*1024 (aran-lake/src/aran_lake/api/query.py), and
-        # pydantic answers 422 before the query ever runs. Without this the
-        # harness accepts statements production rejects — which is how
-        # S13-1 (no profiles at all above ~16 columns) went unnoticed.
-        if len(body["sql"].encode("utf-8")) > LAKE_STATEMENT_MAX_BYTES:
-            return httpx.Response(
-                422,
-                json={"detail": [{
-                    "type": "string_too_long",
-                    "loc": ["body", "sql"],
-                    "msg": "String should have at most 65536 characters",
-                }]},
-            )
-        table = self.con.execute(body["sql"]).fetch_arrow_table()
-        return httpx.Response(
-            200,
-            content=_arrow_ipc_bytes(table),
-            headers={"X-Aran-Lake-Row-Limit-Hit": "false"},
-        )
-
-    def client(self) -> httpx.Client:
-        return httpx.Client(transport=httpx.MockTransport(self.handler))
+from freyja.tests.support import FakeLake as _FakeLake
 
 
 def _executor(lake: _FakeLake, **kwargs) -> LakeQueryExecutor:
@@ -177,7 +115,7 @@ def test_wrapper_output_column_named_snapshot_is_rejected():
     """
     The exact repro reported in review: aliasing a wrapper output column to
     the bare token 'snapshot' is ordinary in this domain (e.g. a
-    snapshot-timestamp column) but would corrupt _resolve_sql's token-based
+    snapshot-timestamp column) but would corrupt substitute_wrapper's token-based
     substitution — it cannot tell that quoted column reference from the
     relation reference it's meant to redirect. Unguarded, the corrupted SQL
     still parses (a quoted identifier can contain anything) but fails to
@@ -374,3 +312,42 @@ def test_semicolon_rejection_happens_before_any_lake_call():
     with pytest.raises(WrapperSqlRejected):
         _executor(lake, wrapper_sql="SELECT 1;")
     assert lake.requests == []
+
+
+# ---- the trace Aran sent rides along on every lake read ---- #
+
+def _header_recording_executor(lake: _FakeLake, seen: list, **kwargs) -> LakeQueryExecutor:
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers)
+        return lake.handler(request)
+
+    return LakeQueryExecutor(
+        config=LakeConfig(endpoint="http://mock-lake", bearer_token="secret"),
+        tenant_id=uuid4(),
+        snapshot_id=uuid4(),
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+        **kwargs,
+    )
+
+
+def test_actor_and_correlation_id_reach_the_lake_as_headers():
+    lake = _FakeLake(rows=[(1, "a")], columns=["id", "val"])
+    seen: list = []
+    actor = uuid4()
+    executor = _header_recording_executor(lake, seen, actor_id=actor, correlation_id="corr-f")
+
+    executor.fetch_row("SELECT COUNT(*) AS n FROM snapshot")
+
+    assert seen[-1]["X-Actor-Id"] == str(actor)
+    assert seen[-1]["X-Correlation-ID"] == "corr-f"
+
+
+def test_no_trace_headers_when_aran_sent_none():
+    lake = _FakeLake(rows=[(1, "a")], columns=["id", "val"])
+    seen: list = []
+    executor = _header_recording_executor(lake, seen)
+
+    executor.fetch_row("SELECT COUNT(*) AS n FROM snapshot")
+
+    assert "X-Actor-Id" not in seen[-1]
+    assert "X-Correlation-ID" not in seen[-1]

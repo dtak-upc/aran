@@ -5,6 +5,7 @@ import edu.upc.dtak.aran.core.domain.IcebergCatalogClient;
 import edu.upc.dtak.aran.core.domain.IcebergRestRepository;
 import edu.upc.dtak.aran.core.domain.RelationalDatabaseRepository;
 import edu.upc.dtak.aran.core.domain.drift.FederatedScanExpression;
+import edu.upc.dtak.aran.core.net.OutboundAddressGuard;
 import java.util.ArrayList;
 import java.util.List;
 import org.jspecify.annotations.NullMarked;
@@ -78,10 +79,18 @@ public final class FederatedProfilingBinding {
      *       does not read, and no production path can yet enroll a federated object-storage class
      *       anyway (V35: {@code liveDescriptor} has no object-storage branch).</li>
      * </ul>
+     *
+     * @throws OutboundAddressGuard.BlockedHostException when the stored target is refused
      */
     public static @Nullable FederatedProfilingBinding forDataset(
             @Nullable DataRepository repository, String datasetName,
-            @Nullable IcebergCatalogClient icebergCatalog) {
+            @Nullable IcebergCatalogClient icebergCatalog, OutboundAddressGuard addressGuard) {
+        // freyja dials what this binding names, and the stored host may have resolved to nothing
+        // when it was saved: screen it now, before the catalog call or the binding exists.
+        if (repository instanceof RelationalDatabaseRepository
+                || repository instanceof IcebergRestRepository) {
+            addressGuard.checkRepository(repository);
+        }
         if (repository instanceof RelationalDatabaseRepository relational) {
             FederatedScan scan = FederatedScanExpression.forRepository(relational, datasetName);
             if (scan == null) {
@@ -94,24 +103,19 @@ public final class FederatedProfilingBinding {
                 throw new IllegalStateException(
                         "this build has no Iceberg catalog client on its classpath");
             }
-            String metadataLocation =
-                    icebergCatalog.loadTable(iceberg, datasetName).metadataLocation();
+            IcebergCatalogClient.IcebergTable table = icebergCatalog.loadTable(iceberg, datasetName);
+            addressGuard.checkIcebergTable(datasetName, table);
+            String metadataLocation = table.metadataLocation();
             // Same extension set as DuckDbExecutor.ensureFederationExtensions' iceberg branch:
             // iceberg_scan reads metadata/manifests/files itself over httpfs whatever the scheme.
             List<String> setup = new ArrayList<>(
                     List.of("INSTALL httpfs", "LOAD httpfs", "INSTALL iceberg", "LOAD iceberg"));
             String scope = IcebergScanExpression.s3Scope(metadataLocation);
             if (scope != null) {
-                setup.add(new DuckDbS3Config(iceberg.provider(), iceberg.endpoint(),
-                        iceberg.accessKey(), iceberg.secretKey(), iceberg.region())
-                        .createSecretSql("aran_ice_profile", scope));
-            } else if (metadataLocation.startsWith("http")
-                    && iceberg.token() != null && !iceberg.token().isBlank()) {
-                // A catalog that serves its files over HTTP (another Aran's produce surface does)
-                // authenticates file reads with the same bearer as the catalog itself — the same
-                // rule as the query resolver's.
-                setup.add(DuckDbHttpSecret.createSecretSql(
-                        "aran_ice_profile_http", iceberg.token(), null));
+                setup.add(DuckDbS3Config.from(iceberg).createSecretSql("aran_ice_profile", scope));
+            } else if (IcebergScanExpression.needsBearer(metadataLocation, iceberg.token())) {
+                setup.add(DuckDbHttpSecret.createSecretSql("aran_ice_profile_http", iceberg.token(),
+                        IcebergScanExpression.httpScope(metadataLocation)));
             }
             return new FederatedProfilingBinding(
                     IcebergScanExpression.forMetadataLocation(metadataLocation), setup);

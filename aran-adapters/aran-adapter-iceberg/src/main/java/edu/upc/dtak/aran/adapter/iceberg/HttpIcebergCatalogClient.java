@@ -10,6 +10,7 @@ import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayDeque;
@@ -21,6 +22,8 @@ import java.util.Map;
 import java.util.regex.Pattern;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * {@link IcebergCatalogClient} over plain {@code java.net.http} + Jackson — the read subset of the
@@ -45,6 +48,13 @@ import org.jspecify.annotations.Nullable;
  *
  * <p><b>Credential hygiene.</b> The bearer token rides only in the {@code Authorization} header;
  * it is never logged, and error messages carry the URL path and status but never a header.
+ *
+ * <p><b>What a caller sees of an answer.</b> Redirects are not followed: the outbound guard
+ * screened the configured URI, not wherever a {@code Location} header points, so following one
+ * would let a public host send Aran (and the catalog token) to a link-local or internal address.
+ * An error's body is not put in the exception either, because a connection test returns that
+ * message to whoever asked, and an internal service's error page is something they could not
+ * otherwise read. The body is logged at DEBUG for the operator.
  */
 @NullMarked
 public class HttpIcebergCatalogClient implements IcebergCatalogClient {
@@ -56,13 +66,19 @@ public class HttpIcebergCatalogClient implements IcebergCatalogClient {
     private static final String DEFAULT_NAMESPACE_SEPARATOR = "%1F";
     /** An advertised separator is spliced into a path verbatim, so only percent-escapes pass. */
     private static final Pattern PERCENT_ESCAPES = Pattern.compile("(%[0-9A-Fa-f]{2})+");
+    private static final Logger log = LoggerFactory.getLogger(HttpIcebergCatalogClient.class);
 
     private final ObjectMapper mapper = new ObjectMapper();
     private final HttpClient http = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(10))
-            .followRedirects(HttpClient.Redirect.NORMAL)
+            .followRedirects(HttpClient.Redirect.NEVER)
             .proxy(java.net.ProxySelector.getDefault())
             .build();
+    /**
+     * A test shortens it, to see a catalog that never answers fail fast. A field rather than a
+     * second constructor: the client above is built in the one constructor there is.
+     */
+    Duration timeout = TIMEOUT;
 
     @Override
     public Map<String, String> config(IcebergRestRepository repository) {
@@ -134,7 +150,38 @@ public class HttpIcebergCatalogClient implements IcebergCatalogClient {
             throw new IllegalStateException("catalog reported no metadata location for '"
                     + tableIdentifier + "'");
         }
-        return new IcebergTable(location, fieldsOf(metadata, tableIdentifier));
+        return new IcebergTable(location, fieldsOf(metadata, tableIdentifier),
+                directoriesOf(metadata), manifestListsOf(metadata));
+    }
+
+    // --- locations the metadata names (screened by the caller before any scan) ---
+
+    private static List<String> directoriesOf(JsonNode metadata) {
+        List<String> out = new ArrayList<>();
+        addText(out, metadata.get("location"));
+        JsonNode properties = metadata.get("properties");
+        if (properties != null && properties.isObject()) {
+            addText(out, properties.get("write.data.path"));
+            addText(out, properties.get("write.metadata.path"));
+        }
+        return out;
+    }
+
+    private static List<String> manifestListsOf(JsonNode metadata) {
+        List<String> out = new ArrayList<>();
+        JsonNode snapshots = metadata.get("snapshots");
+        if (snapshots != null && snapshots.isArray()) {
+            for (JsonNode snapshot : snapshots) {
+                addText(out, snapshot.get("manifest-list"));
+            }
+        }
+        return out;
+    }
+
+    private static void addText(List<String> out, @Nullable JsonNode value) {
+        if (value != null && value.isTextual() && !value.asText().isBlank()) {
+            out.add(value.asText());
+        }
     }
 
     // --- schema extraction --------------------------------------------------
@@ -269,6 +316,20 @@ public class HttpIcebergCatalogClient implements IcebergCatalogClient {
         return out;
     }
 
+    private static List<Class<?>> kindsOf(Throwable failure) {
+        List<Class<?>> kinds = new ArrayList<>();
+        for (Throwable t = failure; t != null && kinds.size() < 10; t = t.getCause()) {
+            kinds.add(t.getClass());
+        }
+        return kinds;
+    }
+
+    /** An HTML error page must not flood a log line. */
+    private static String bounded(@Nullable String body) {
+        String text = body == null ? "" : body;
+        return text.length() > 500 ? text.substring(0, 500) + "…" : text;
+    }
+
     private static String urlEncode(String s) {
         return URLEncoder.encode(s, StandardCharsets.UTF_8).replace("+", "%20");
     }
@@ -290,7 +351,7 @@ public class HttpIcebergCatalogClient implements IcebergCatalogClient {
         URI uri = URI.create(base + pathAndQuery);
         HttpRequest.Builder builder = HttpRequest.newBuilder()
                 .uri(uri)
-                .timeout(TIMEOUT)
+                .timeout(timeout)
                 .header("Accept", "application/json")
                 .GET();
         String token = repository.token();
@@ -301,27 +362,37 @@ public class HttpIcebergCatalogClient implements IcebergCatalogClient {
         try {
             response = http.send(builder.build(), HttpResponse.BodyHandlers.ofString());
         } catch (IOException e) {
-            throw new IllegalStateException("Iceberg catalog unreachable at " + uri.getHost()
-                    + ": " + e.getMessage(), e);
+            // The message can quote what the far end sent (a non-HTTP service's banner in an
+            // "invalid status line"), so only the exception's kind leaves this method; the cause
+            // is not attached either, since a caller may render the whole chain.
+            log.debug("Iceberg catalog call to {} failed", uri.getHost(), e);
+            throw new CatalogCallException("Iceberg catalog unreachable at " + uri.getHost()
+                    + ": " + e.getClass().getSimpleName()
+                    + " (no usable HTTP answer; Aran logs the detail at DEBUG level).", -1, kindsOf(e),
+                    kindsOf(e).stream().anyMatch(HttpTimeoutException.class::isAssignableFrom));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("interrupted while calling the Iceberg catalog");
         }
-        if (response.statusCode() / 100 != 2) {
-            // The body is the catalog's own diagnostics (never a header, never the token); bound
-            // it so an HTML error page does not flood a log line.
-            String body = response.body() == null ? "" : response.body();
-            if (body.length() > 500) {
-                body = body.substring(0, 500) + "…";
-            }
-            throw new IllegalStateException("Iceberg catalog answered HTTP "
-                    + response.statusCode() + " for " + pathAndQuery + ": " + body);
+        int status = response.statusCode();
+        if (status / 100 == 3) {
+            throw new CatalogCallException("Iceberg catalog: the endpoint answered with a redirect"
+                    + " (HTTP " + status + ") for " + pathAndQuery + ", which Aran does not follow.",
+                    status, List.of());
+        }
+        if (status / 100 != 2) {
+            log.debug("Iceberg catalog answered HTTP {} for {}: {}", status, pathAndQuery, bounded(response.body()));
+            throw new CatalogCallException("Iceberg catalog answered HTTP " + status + " for "
+                    + pathAndQuery + ". Its response is not shown here; Aran logs it at DEBUG level.",
+                    status, List.of());
         }
         try {
             return mapper.readTree(response.body());
         } catch (IOException e) {
-            throw new IllegalStateException("Iceberg catalog answered non-JSON for "
-                    + pathAndQuery + ": " + e.getMessage(), e);
+            // Jackson's message quotes the text it could not parse, which is the body again.
+            log.debug("Iceberg catalog answered non-JSON for {}: {}", pathAndQuery, bounded(response.body()));
+            throw new CatalogCallException("Iceberg catalog answered non-JSON for " + pathAndQuery + ".",
+                    status, List.of());
         }
     }
 }

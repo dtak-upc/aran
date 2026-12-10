@@ -1,9 +1,8 @@
 package edu.upc.dtak.aran.operators.queryengine;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import edu.upc.dtak.aran.core.testing.TestProjects;
+
 import edu.upc.dtak.aran.core.domain.DataProduct;
-import edu.upc.dtak.aran.core.domain.DataRepositoryRepository;
-import edu.upc.dtak.aran.core.domain.DatasetRepository;
 import edu.upc.dtak.aran.core.domain.GraphStore;
 import edu.upc.dtak.aran.core.domain.IntegrationModelRepository;
 import edu.upc.dtak.aran.core.domain.LakeClient;
@@ -13,25 +12,25 @@ import edu.upc.dtak.aran.core.domain.ProductColumn;
 import edu.upc.dtak.aran.core.operator.OperatorRequest;
 import edu.upc.dtak.aran.core.operator.OperatorResult;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
-import org.apache.jena.rdf.model.Model;
+import edu.upc.dtak.aran.core.testing.ParquetFiles;
 import org.apache.jena.rdf.model.ModelFactory;
-import org.apache.jena.rdf.model.Resource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.sql.Connection;
-import java.sql.DriverManager;
-import java.sql.ResultSet;
-import java.sql.Statement;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
+import static edu.upc.dtak.aran.core.testing.ParquetFiles.rows;
+import static edu.upc.dtak.aran.core.testing.ParquetFiles.rowsWithoutNulls;
+import static edu.upc.dtak.aran.operators.queryengine.QueryEngineFixtures.TENANT;
+import static edu.upc.dtak.aran.operators.queryengine.QueryEngineFixtures.pinSnapshot;
+import static edu.upc.dtak.aran.operators.queryengine.QueryEngineFixtures.stubLakeText;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -52,11 +51,9 @@ import static org.mockito.Mockito.when;
  */
 class VirtualProductExecutionTest {
 
-    private static final String TENANT = "11111111-1111-1111-1111-111111111111";
     private static final Instant T0 = Instant.parse("2026-01-01T10:00:00Z");
 
     private static final String NS = "http://www.essi.upc.edu/DTIM/NextiaDI/";
-    private static final String NX = NS;
     private static final String PAPER = NS + "integration/Paper";
     private static final String P_ID = NS + "integration/id";
     private static final String P_TITLE = NS + "integration/title";
@@ -72,14 +69,9 @@ class VirtualProductExecutionTest {
     private final Map<String, Path> matSnapshots = new java.util.HashMap<>();
 
     private QueryEngineOperator operator() {
-        return new QueryEngineOperator(
-                graphStore, catalogOperator, lake, new ObjectMapper(),
-                modelRepository,
-                mock(DatasetRepository.class),
-                mock(DataRepositoryRepository.class),
-                // Caching disabled: this is about execution, not caching.
-                new SnapshotCache(lake, "", 0L),
-                products);
+        // The builder's snapshot cache is disabled: this is about execution, not caching.
+        return QueryEngineFixtures.operator().graphStore(graphStore).catalogOperator(catalogOperator).lake(lake)
+                .models(modelRepository).products(products).build();
     }
 
     @AfterEach
@@ -112,22 +104,13 @@ class VirtualProductExecutionTest {
                         new MappingCatalog.SourceView("ds1", "SELECT * FROM ${SNAPSHOT}",
                                 Map.of(P_ID, "id", P_TITLE, "title", P_YEAR, "year"), 3L)))),
                 List.of(), List.of(), "v1");
-        when(catalogOperator.getCatalog(any(TenantContext.class))).thenReturn(cat);
+        when(catalogOperator.getCatalog(any(TenantContext.class), any())).thenReturn(cat);
 
-        Model m = ModelFactory.createDefaultModel();
-        Resource c = m.createResource("urn:snap:ds1");
-        m.add(c, m.createProperty(NX + "datasetId"), "ds1");
-        m.add(c, m.createProperty(NX + "snapshotId"), "snap1");
-        m.add(c, m.createProperty(NX + "format"), "json");
-        when(graphStore.query(any(TenantContext.class), anyString())).thenReturn(m);
+        when(graphStore.query(any(TenantContext.class), anyString()))
+                .thenReturn(pinSnapshot(ModelFactory.createDefaultModel(), "ds1", "snap1", "json"));
+        stubLakeText(lake, "snap1", snapshotJson);
 
-        when(lake.downloadSnapshotTo(any(), eq("snap1"), any(Path.class))).thenAnswer(inv -> {
-            Path target = inv.getArgument(2);
-            Files.writeString(target, snapshotJson);
-            return target.toAbsolutePath().toString();
-        });
-
-        when(modelRepository.findEnforcedConstraints(any(TenantContext.class))).thenReturn(enforced);
+        when(modelRepository.findEnforcedConstraints(any(TenantContext.class), any())).thenReturn(enforced);
     }
 
     private ModelConstraint enforcedConstraint(String expression) {
@@ -138,7 +121,7 @@ class VirtualProductExecutionTest {
     /** Register a READY VIRTUAL product (no snapshot) whose stored OQL is {@code oql}. */
     private DataProduct virtualProduct(String name, String oql) {
         DataProduct product = DataProduct.draft(UUID.randomUUID(), UUID.fromString(TENANT),
-                        UUID.randomUUID(), name, null, oql, UUID.randomUUID(), null, T0,
+                        TestProjects.DEFAULT, name, null, oql, UUID.randomUUID(), null, T0,
                         ProductAccessMode.VIRTUAL)
                 .virtualReady(null);
         products.add(product);
@@ -148,9 +131,9 @@ class VirtualProductExecutionTest {
     /** Register a MATERIALIZED product whose snapshot holds {@code query}'s result. */
     private DataProduct materializedProduct(String name, String query) throws Exception {
         String snapshotId = "matsnap-" + name;
-        matSnapshots.put(snapshotId, writeParquet(query));
+        matSnapshots.put(snapshotId, ParquetFiles.write("aran-virtual-fixture-", query));
         DataProduct product = DataProduct.draft(UUID.randomUUID(), UUID.fromString(TENANT),
-                        UUID.randomUUID(), name, null, "SELECT Paper.title FROM Paper",
+                        TestProjects.DEFAULT, name, null, "SELECT Paper.title FROM Paper",
                         UUID.randomUUID(), null, T0)
                 .materialized(snapshotId, 1L, null, T0);
         products.add(product);
@@ -163,7 +146,7 @@ class VirtualProductExecutionTest {
     }
 
     private OperatorResult productSql(String sql) {
-        OperatorResult result = operator().execute(new OperatorRequest(
+        OperatorResult result = operator().execute(TestProjects.request(
                 TENANT, null, "materialize-product-sql", Map.of("sql", sql)));
         if (result.success() && result.data().get("path") != null) {
             cleanup.add(Path.of(result.data().get("path")));
@@ -172,7 +155,7 @@ class VirtualProductExecutionTest {
     }
 
     private OperatorResult materializeOql(String oql) {
-        OperatorResult result = operator().execute(new OperatorRequest(
+        OperatorResult result = operator().execute(TestProjects.request(
                 TENANT, null, "materialize-oql", Map.of("oql", oql)));
         if (result.success() && result.data().get("path") != null) {
             cleanup.add(Path.of(result.data().get("path")));
@@ -202,9 +185,9 @@ class VirtualProductExecutionTest {
         assertThat(virtual.success()).as("%s", virtual.errorMessage()).isTrue();
 
         // Null-preserving, so ["d", null] and [null, "d"] are distinguishable — an exact identity.
-        assertThat(rowsPreservingNulls(Path.of(virtual.data().get("path"))))
+        assertThat(rows(Path.of(virtual.data().get("path"))))
                 .containsExactlyInAnyOrderElementsOf(
-                        rowsPreservingNulls(Path.of(direct.data().get("path"))));
+                        rows(Path.of(direct.data().get("path"))));
         assertThat(virtual.data().get("products")).isEqualTo("papers");
     }
 
@@ -221,7 +204,7 @@ class VirtualProductExecutionTest {
                 "SELECT title FROM papers WHERE year >= 2002 ORDER BY title");
 
         assertThat(result.success()).as("%s", result.errorMessage()).isTrue();
-        assertThat(rowsOf(Path.of(result.data().get("path"))))
+        assertThat(rowsWithoutNulls(Path.of(result.data().get("path"))))
                 .containsExactly(List.of("b"), List.of("c"));
     }
 
@@ -239,7 +222,7 @@ class VirtualProductExecutionTest {
         OperatorResult result = productSql("SELECT title FROM papers ORDER BY title");
 
         assertThat(result.success()).as("%s", result.errorMessage()).isTrue();
-        List<List<Object>> rows = rowsOf(Path.of(result.data().get("path")));
+        List<List<Object>> rows = rowsWithoutNulls(Path.of(result.data().get("path")));
         assertThat(rows).containsExactly(List.of("new"), List.of("newer"));
         assertThat(rows).as("the constraint-excluded 1999 row must not surface")
                 .doesNotContain(List.of("old"));
@@ -254,7 +237,7 @@ class VirtualProductExecutionTest {
         OperatorResult result = productSql("SELECT region, total FROM sales");
 
         assertThat(result.success()).as("%s", result.errorMessage()).isTrue();
-        assertThat(rowsOf(Path.of(result.data().get("path")))).containsExactly(List.of("EU", 10));
+        assertThat(rowsWithoutNulls(Path.of(result.data().get("path")))).containsExactly(List.of("EU", 10));
         // Byte-identical path: a materialized-only statement must not fetch the mapping catalog,
         // plan any OQL, or build the graph-tier view context.
         verifyNoInteractions(catalogOperator, graphStore, modelRepository);
@@ -272,7 +255,7 @@ class VirtualProductExecutionTest {
                 "SELECT current_setting('enable_external_access') AS ext FROM papers");
 
         assertThat(result.success()).as("%s", result.errorMessage()).isTrue();
-        assertThat(rowsOf(Path.of(result.data().get("path")))).containsExactly(List.of(false));
+        assertThat(rowsWithoutNulls(Path.of(result.data().get("path")))).containsExactly(List.of(false));
     }
 
     // ── optional: virtual + materialized in one connection ─────────────────────
@@ -292,7 +275,7 @@ class VirtualProductExecutionTest {
                         + " ORDER BY p.title");
 
         assertThat(result.success()).as("%s", result.errorMessage()).isTrue();
-        assertThat(rowsOf(Path.of(result.data().get("path"))))
+        assertThat(rowsWithoutNulls(Path.of(result.data().get("path"))))
                 .containsExactly(List.of("a", "first"), List.of("b", "second"));
         assertThat(result.data().get("products").split(","))
                 .containsExactlyInAnyOrder("papers", "labels");
@@ -317,7 +300,7 @@ class VirtualProductExecutionTest {
                 "SELECT region FROM sales WHERE region <> 'ghosts' ORDER BY region");
 
         assertThat(result.success()).as("%s", result.errorMessage()).isTrue();
-        assertThat(rowsOf(Path.of(result.data().get("path"))))
+        assertThat(rowsWithoutNulls(Path.of(result.data().get("path"))))
                 .containsExactly(List.of("EU"), List.of("US"));
         // The broken product was skipped, so it is not reported as a table the statement read.
         assertThat(result.data().get("products")).isEqualTo("sales");
@@ -342,62 +325,51 @@ class VirtualProductExecutionTest {
                 .containsIgnoringCase("Recreate");
     }
 
-    // ── helpers ────────────────────────────────────────────────────────────────
+    // ── stored OQL meets W-B8 ──────────────────────────────────────────────────────────────────
 
-    private static Path writeParquet(String query) throws Exception {
-        Path target = Files.createTempFile("aran-virtual-fixture-", ".parquet");
-        Files.deleteIfExists(target);
-        Class.forName("org.duckdb.DuckDBDriver");
-        try (Connection c = DriverManager.getConnection("jdbc:duckdb:");
-             Statement s = c.createStatement()) {
-            s.execute("COPY (" + query + ") TO '" + target.toAbsolutePath() + "' (FORMAT PARQUET)");
-        }
-        return target;
-    }
+    @Test
+    @DisplayName("W-B8 reaches stored OQL: a refresh refuses it as INVALID_OQL, a virtual read says the product no longer expands")
+    void storedOqlWhoseHopHasNoOtherSideIsRefusedOnRefreshAndOnRead() {
+        // Paper, Author and Org; affiliatedWith joins Author and Org, and Paper also carries an
+        // `orgId` column. A product whose OQL steps Paper -[affiliatedWith]-> Org has no Author in
+        // its path: it used to bind by name onto Paper's orgId and answer with rows.
+        String paper = NS + "integration/Paper";
+        String author = NS + "integration/Author";
+        String org = NS + "integration/Org";
+        String orgId = NS + "integration/orgId";
+        String orgKey = NS + "integration/orgKey";
+        MappingCatalog cat = new MappingCatalog(new java.util.LinkedHashMap<>(Map.of(
+                paper, new MappingCatalog.IntegratedClass(paper, List.of(new MappingCatalog.SourceView(
+                        "ds1", "SELECT * FROM ${SNAPSHOT}",
+                        Map.of(P_ID, "id", P_TITLE, "title", orgId, "org_id"), 3L))),
+                author, new MappingCatalog.IntegratedClass(author, List.of(new MappingCatalog.SourceView(
+                        "ds2", "SELECT * FROM ${SNAPSHOT}",
+                        Map.of(P_ID, "id", orgId, "org_id"), 3L))),
+                org, new MappingCatalog.IntegratedClass(org, List.of(new MappingCatalog.SourceView(
+                        "ds3", "SELECT * FROM ${SNAPSHOT}", Map.of(orgKey, "org_key"), 3L))))),
+                List.of(new MappingCatalog.JoinProperty(NS + "integration/hasAuthor", paper, author, P_ID, P_ID),
+                        new MappingCatalog.JoinProperty(NS + "integration/affiliatedWith", author, org, orgId, orgKey)),
+                List.of(), "v1");
+        when(catalogOperator.getCatalog(any(TenantContext.class), any())).thenReturn(cat);
+        when(graphStore.query(any(TenantContext.class), anyString())).thenReturn(ModelFactory.createDefaultModel());
+        when(modelRepository.findEnforcedConstraints(any(TenantContext.class), any())).thenReturn(List.of());
+        String stored = "SELECT Paper.title FROM Paper -[affiliatedWith]-> Org";
+        virtualProduct("stale", stored);
 
-    /**
-     * The rows of a parquet file with null cells preserved in position — so a row that carries a
-     * null stays distinguishable from one that dropped it. Used by the identity assertion, where an
-     * exact match (including where the nulls fall) is the whole point; {@link #rowsOf} below drops
-     * nulls, which is fine for the value-only assertions but would hide a column swap.
-     */
-    private static List<List<Object>> rowsPreservingNulls(Path parquet) throws Exception {
-        Class.forName("org.duckdb.DuckDBDriver");
-        List<List<Object>> rows = new ArrayList<>();
-        try (Connection c = DriverManager.getConnection("jdbc:duckdb:");
-             Statement s = c.createStatement();
-             ResultSet rs = s.executeQuery(
-                     "SELECT * FROM read_parquet('" + parquet.toAbsolutePath() + "')")) {
-            while (rs.next()) {
-                List<Object> row = new ArrayList<>();   // permits null cells, unlike List.of
-                for (int i = 1; i <= rs.getMetaData().getColumnCount(); i++) {
-                    row.add(rs.getObject(i));
-                }
-                rows.add(row);
-            }
-        }
-        return rows;
-    }
+        // A MATERIALIZED product's refresh is this operation: the engine's own refusal, code and text.
+        OperatorResult refresh = materializeOql(stored);
+        assertThat(refresh.success()).isFalse();
+        assertThat(refresh.errorCode()).isEqualTo("INVALID_OQL");
+        assertThat(refresh.errorMessage()).isEqualTo("Join property 'affiliatedWith' connects Author → Org,"
+                + " but 'Author' is not in the FROM path before 'Org'.");
 
-    /** The rows of a parquet file, nulls dropped, so a row reads as what it actually carries. */
-    private static List<List<Object>> rowsOf(Path parquet) throws Exception {
-        Class.forName("org.duckdb.DuckDBDriver");
-        List<List<Object>> rows = new ArrayList<>();
-        try (Connection c = DriverManager.getConnection("jdbc:duckdb:");
-             Statement s = c.createStatement();
-             ResultSet rs = s.executeQuery(
-                     "SELECT * FROM read_parquet('" + parquet.toAbsolutePath() + "')")) {
-            while (rs.next()) {
-                List<Object> row = new ArrayList<>();
-                for (int i = 1; i <= rs.getMetaData().getColumnCount(); i++) {
-                    Object value = rs.getObject(i);
-                    if (value != null) {
-                        row.add(value);
-                    }
-                }
-                rows.add(row);
-            }
-        }
-        return rows;
+        // A VIRTUAL product is planned again at the read, and the statement that selects from it fails.
+        OperatorResult read = productSql("SELECT * FROM stale");
+        assertThat(read.success()).isFalse();
+        assertThat(read.errorCode()).isEqualTo("INVALID_SQL");
+        assertThat(read.errorMessage())
+                .contains("stale")
+                .containsIgnoringCase("no longer expands")
+                .contains("is not in the FROM path before 'Org'");
     }
 }

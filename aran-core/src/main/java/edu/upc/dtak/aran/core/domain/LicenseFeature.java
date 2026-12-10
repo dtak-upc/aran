@@ -15,8 +15,10 @@ import org.jspecify.annotations.NullMarked;
  * commercial move — it should require a code change, not a config tweak.
  *
  * <ul>
- *   <li>{@link #AUDIT_LOG_EXPORT} — placeholder example of a paid feature. Replace
- *       / extend with real ones as the product grows.</li>
+ *   <li>{@link #AUDIT_LOG_EXPORT} — an owner's CSV export of the audit log
+ *       ({@code GET /api/activity/export}, enforced by {@code ActivityService#export}); until
+ *       UI audit J7-F9 it was listed on the organization page with nothing behind it. Extend with
+ *       real ones as the product grows.</li>
  * </ul>
  */
 @NullMarked

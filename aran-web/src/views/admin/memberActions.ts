@@ -19,7 +19,7 @@ export interface ConfirmCopy {
   tone: 'danger' | 'default'
 }
 
-const RECORDED = 'The change is recorded in Activity.'
+export const RECORDED = 'The change is recorded in Activity.'
 
 /** The only owner cannot be demoted — the server refuses, so the control says so first. */
 export function isOnlyOwner(user: TenantMember, users: readonly TenantMember[]): boolean {
@@ -35,6 +35,7 @@ export function roleChangeCopy(user: TenantMember, next: MemberRole, isSelf: boo
     return {
       title: `Make ${user.displayName} an owner?`,
       consequences: [
+        'They see every project in the organization and manage its members.',
         'They can add and remove members, change roles, reset passwords and revoke anyone’s API tokens.',
         'They can open Administration — Usage, Storage, Credentials, Activity and System.',
         RECORDED,
@@ -86,10 +87,9 @@ export function resetPasswordCopy(user: TenantMember): ConfirmCopy {
 /**
  * UI-OD9: what removal takes away, and what re-adding the same email later brings back.
  *
- * A project only they belong to is handed to you rather than left unreachable — visibility is
- * membership, so nobody, owners included, could open it again. Which projects those are is known
- * only after the removal (you cannot see them yet), so the confirmation says what happens to them
- * and {@link removalSummary} names them afterwards.
+ * A project only they administer is handed to you as its admin rather than left with nobody who
+ * can manage its members. Which projects those are is known only after the removal, so the
+ * confirmation says what happens to them and {@link removalSummary} names them afterwards.
  */
 export function removeMemberCopy(user: TenantMember, organization: string | null): ConfirmCopy {
   return {
@@ -97,7 +97,7 @@ export function removeMemberCopy(user: TenantMember, organization: string | null
     consequences: [
       'They lose access immediately and cannot sign in.',
       'Every API token they hold is revoked — scripts and notebooks using one stop working.',
-      'They are removed from every project. A project only they belong to is shared with you, so none becomes unreachable; nothing in any project is deleted.',
+      'They are removed from every project. A project only they administer is given to you as its admin, so every project keeps someone who manages its members; nothing in any project is deleted.',
       'Adding their email again later restores their account with a new temporary password — not their tokens or project access.',
       RECORDED,
     ],
@@ -114,7 +114,7 @@ export function removalSummary(name: string, result: RemovedTenantMember): { hea
   return {
     headline: `${name} was removed — ${tokens}.`,
     handedOver: handed.length === 0 ? null
-      : `Only ${name} could see ${listOf(handed)}, so ${handed.length === 1 ? 'it is' : 'they are'} now shared with you. Add someone to ${handed.length === 1 ? 'it' : 'each'} from Projects, or leave ${handed.length === 1 ? 'it' : 'them'} with you.`,
+      : `Only ${name} administered ${listOf(handed)}, so you are now ${handed.length === 1 ? 'its admin' : 'their admin'}. Make someone else an admin of ${handed.length === 1 ? 'it' : 'each'} from Projects, or keep ${handed.length === 1 ? 'it' : 'them'}.`,
   }
 }
 

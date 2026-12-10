@@ -1,7 +1,8 @@
 import React from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { Check } from 'lucide-react';
-import type { Orientation } from '@/lib/orientation';
+import type { Orientation, OrientationStep } from '@/lib/orientation';
+import useProjectsStore from '@/stores/projectsStore';
 
 const primaryButton =
   'self-start h-8 px-4 rounded-md bg-primary text-primary-foreground text-[12.5px] font-semibold hover:bg-primary/90 transition-colors cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary';
@@ -10,13 +11,24 @@ const primaryButton =
  * The dashboard's first-run orientation (UI audit J1-F2, J1-F3): it starts at what an empty
  * tenant can do, ticks each step off a real count, carries exactly one primary action, and stays
  * until a schema is promoted. The steps themselves are decided in `lib/orientation`.
+ *
+ * Every step done inside a project makes `projectId` — the project the person is working in, else
+ * their first — the working one before it opens its page, so the repository, dataset and
+ * Alignments pages land with it preselected (J1-F2, C5). Dbt Cloud's setup checklist and
+ * Databricks' "Get started" deep-link each step the same way.
  */
-export const GettingStarted: React.FC<{ guide: Orientation }> = ({ guide }) => {
+export const GettingStarted: React.FC<{ guide: Orientation; projectId?: string | null }> = ({ guide, projectId = null }) => {
   const navigate = useNavigate();
+  const setActiveProject = useProjectsStore((s) => s.setActiveProject);
   if (!guide.show) return null;
+
+  const follow = (step: OrientationStep) => {
+    if (step.inProject && projectId) setActiveProject(projectId);
+  };
 
   return (
     <section
+      id="tour-dashboard-setup"
       className="bg-card border border-border rounded-lg overflow-hidden shrink-0"
       data-testid="dashboard-getting-started"
       aria-labelledby="getting-started-title"
@@ -32,8 +44,11 @@ export const GettingStarted: React.FC<{ guide: Orientation }> = ({ guide }) => {
         )}
       </div>
 
+      {guide.note && (
+        <p role="note" data-testid="dashboard-getting-started-note" className="px-4 pt-3 text-xs text-foreground max-w-xl">{guide.note}</p>
+      )}
       {guide.steps.length > 0 ? (
-        <ol className="grid grid-cols-1 md:grid-cols-3 xl:grid-cols-6 gap-3 p-4">
+        <ol className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3 p-4">
           {guide.steps.map((step, i) => {
             const current = i === guide.current;
             return (
@@ -66,7 +81,10 @@ export const GettingStarted: React.FC<{ guide: Orientation }> = ({ guide }) => {
                 {current ? (
                   <button
                     type="button"
-                    onClick={() => navigate(step.link.to, { state: step.link.state })}
+                    onClick={() => {
+                      follow(step);
+                      navigate(step.link.to, { state: step.link.state });
+                    }}
                     className={primaryButton}
                   >
                     {step.link.label}
@@ -75,6 +93,7 @@ export const GettingStarted: React.FC<{ guide: Orientation }> = ({ guide }) => {
                   <Link
                     to={step.link.to}
                     state={step.link.state}
+                    onClick={() => follow(step)}
                     className="self-start text-[12px] text-primary underline underline-offset-2"
                   >
                     {step.done ? 'Review' : step.link.label}
@@ -91,11 +110,8 @@ export const GettingStarted: React.FC<{ guide: Orientation }> = ({ guide }) => {
               {guide.primary.label}
             </button>
           )}
-          {guide.note && <p className="text-xs text-muted-foreground max-w-xl">{guide.note}</p>}
         </div>
       )}
     </section>
   );
 };
-
-export default GettingStarted;

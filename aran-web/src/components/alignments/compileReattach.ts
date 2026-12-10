@@ -17,9 +17,21 @@ export function compileToReattach(
     submitting: boolean;
     settledJobIds: ReadonlySet<string>;
   },
-): { jobId: string; mode: 'rebuild' | 'incremental' } | null {
+): { jobId: string } | null {
   const job = bundle?.compileJob;
   if (!job || !bundle || bundle.model.projectId !== page.projectId) return null;
   if (page.compileJobId || page.submitting || page.settledJobIds.has(job.jobId)) return null;
-  return { jobId: job.jobId, mode: job.jobType === 'model:incremental-integrate' ? 'incremental' : 'rebuild' };
+  return { jobId: job.jobId };
+}
+
+/**
+ * The compile to watch when a Rebuild or an add was refused because one is already running: the
+ * server answers 409 `COMPILE_ALREADY_RUNNING` with that job's id, so the page follows it as a
+ * reload would, instead of showing an error for work that is under way.
+ */
+export function runningCompileOf(err: unknown): { jobId: string } | null {
+  if (typeof err !== 'object' || err === null) return null;
+  const { errorCode, problem } = err as { errorCode?: string | null; problem?: { jobId?: unknown } | null };
+  if (errorCode !== 'COMPILE_ALREADY_RUNNING' || typeof problem?.jobId !== 'string') return null;
+  return { jobId: problem.jobId };
 }

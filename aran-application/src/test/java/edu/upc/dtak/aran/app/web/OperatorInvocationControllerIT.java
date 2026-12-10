@@ -7,6 +7,8 @@ import edu.upc.dtak.aran.core.domain.UserRepository;
 import edu.upc.dtak.aran.core.domain.Membership;
 import edu.upc.dtak.aran.core.domain.TenantRepository;
 import edu.upc.dtak.aran.core.domain.TenantRole;
+import edu.upc.dtak.aran.core.operator.Operator;
+import edu.upc.dtak.aran.core.operator.OperatorOrchestrator;
 import java.time.Instant;
 import java.util.Map;
 import java.util.UUID;
@@ -18,6 +20,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.hasItem;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -38,6 +41,9 @@ class OperatorInvocationControllerIT extends BaseIntegrationTest {
 
     @Autowired
     TenantRepository tenantRepository;
+
+    @Autowired
+    OperatorOrchestrator orchestrator;
 
     private static final UUID TENANT_ID = UUID.fromString("00000000-0000-0000-0000-000000000001");
 
@@ -80,7 +86,22 @@ class OperatorInvocationControllerIT extends BaseIntegrationTest {
                     .andExpect(jsonPath("$[*].operatorId", hasItem("join-discovery")))
                     .andExpect(jsonPath("$[*].operatorId", hasItem("schema-integration")))
                     .andExpect(jsonPath("$[?(@.operatorId=='bootstrapping')].displayName").value("Bootstrapping"))
-                    .andExpect(jsonPath("$[?(@.operatorId=='bootstrapping')].operations[*].name", hasItem("bootstrap")));
+                    .andExpect(jsonPath("$[?(@.operatorId=='bootstrapping')].operations[*].name", hasItem("bootstrap")))
+                    // Only what a client may call is listed: the internal operations are not.
+                    .andExpect(jsonPath("$[?(@.operatorId=='bootstrapping')].operations[*].name",
+                            org.hamcrest.Matchers.not(hasItem("drift-check"))))
+                    .andExpect(jsonPath("$[?(@.operatorId=='schema-integration')].operations[*]").isEmpty());
+        }
+
+        @Test
+        @DisplayName("the guard over published operations sees every operator the running service has")
+        void the_publication_guard_covers_every_operator() {
+            // OperatorPublicOperationsTest builds its operators by hand; a new operator bean it
+            // does not list would escape its classification and id-parameter checks.
+            assertThat(orchestrator.activeOperators().stream()
+                            .map(Operator::getOperatorId))
+                    .containsExactlyInAnyOrderElementsOf(OperatorPublicOperationsTest.operators().stream()
+                            .map(Operator::getOperatorId).toList());
         }
 
         @Test
@@ -96,61 +117,31 @@ class OperatorInvocationControllerIT extends BaseIntegrationTest {
     class InvokeOperator {
 
         @Test
-        @DisplayName("invokes bootstrapping ping successfully")
-        void invokes_bootstrapping_ping() throws Exception {
+        @DisplayName("refuses an operation its operator does not publish, with 403, even for an owner")
+        void refuses_internal_operations() throws Exception {
+            for (String[] call : new String[][] {
+                    {"bootstrapping", "ping"}, {"join-discovery", "ping"}, {"schema-integration", "ping"},
+                    {"schema-integration", "compile"}, {"query-engine", "materialize-oql"},
+                    {"query-engine", "verify-wrapper"}}) {
+                mockMvc.perform(post("/api/operators/{operatorId}/invoke", call[0])
+                                .with(JwtTestHelper.alice(TENANT_ID))
+                                .contentType(MediaType.APPLICATION_JSON)
+                                .content("{\"operation\": \"" + call[1] + "\", \"parameters\": {}}"))
+                        .andExpect(status().isForbidden())
+                        .andExpect(jsonPath("$.detail", org.hamcrest.Matchers.containsString("internal to Aran")));
+            }
+            // A mistyped name is refused the same way, without being called internal.
             mockMvc.perform(post("/api/operators/{operatorId}/invoke", "bootstrapping")
                             .with(JwtTestHelper.alice(TENANT_ID))
                             .contentType(MediaType.APPLICATION_JSON)
-                            .content("""
-                                    {
-                                      "operation": "ping",
-                                      "parameters": {}
-                                    }
-                                    """))
-                    .andExpect(status().isOk())
-                    .andExpect(jsonPath("$.success").value(true))
-                    .andExpect(jsonPath("$.data.status").value("ok"))
-                    .andExpect(jsonPath("$.data.operator").value("bootstrapping"));
+                            .content("{\"operation\": \"bootstrapp\", \"parameters\": {}}"))
+                    .andExpect(status().isForbidden())
+                    .andExpect(jsonPath("$.detail", org.hamcrest.Matchers.containsString("is not an operation")));
         }
 
         @Test
-        @DisplayName("invokes join-discovery ping successfully")
-        void invokes_join_discovery_ping() throws Exception {
-            mockMvc.perform(post("/api/operators/{operatorId}/invoke", "join-discovery")
-                            .with(JwtTestHelper.alice(TENANT_ID))
-                            .contentType(MediaType.APPLICATION_JSON)
-                            .content("""
-                                    {
-                                      "operation": "ping",
-                                      "parameters": {}
-                                    }
-                                    """))
-                    .andExpect(status().isOk())
-                    .andExpect(jsonPath("$.success").value(true))
-                    .andExpect(jsonPath("$.data.status").value("ok"))
-                    .andExpect(jsonPath("$.data.operator").value("join-discovery"));
-        }
-
-        @Test
-        @DisplayName("returns 422 for unsupported operation")
-        void returns_422_unsupported_operation() throws Exception {
-            mockMvc.perform(post("/api/operators/{operatorId}/invoke", "bootstrapping")
-                            .with(JwtTestHelper.alice(TENANT_ID))
-                            .contentType(MediaType.APPLICATION_JSON)
-                            .content("""
-                                    {
-                                      "operation": "unknown",
-                                      "parameters": {}
-                                    }
-                                    """))
-                    .andExpect(status().is(422))
-                    .andExpect(jsonPath("$.success").value(false))
-                    .andExpect(jsonPath("$.errorCode").value("UNSUPPORTED_OPERATION"));
-        }
-
-        @Test
-        @DisplayName("returns 422 for unknown operator")
-        void returns_422_unknown_operator() throws Exception {
+        @DisplayName("returns 404 for unknown operator, as submit does")
+        void returns_404_unknown_operator() throws Exception {
             mockMvc.perform(post("/api/operators/{operatorId}/invoke", "unknown-operator")
                             .with(JwtTestHelper.alice(TENANT_ID))
                             .contentType(MediaType.APPLICATION_JSON)
@@ -160,9 +151,8 @@ class OperatorInvocationControllerIT extends BaseIntegrationTest {
                                       "parameters": {}
                                     }
                                     """))
-                    .andExpect(status().is(422))
-                    .andExpect(jsonPath("$.success").value(false))
-                    .andExpect(jsonPath("$.errorCode").value("OPERATOR_NOT_FOUND"));
+                    .andExpect(status().isNotFound())
+                    .andExpect(jsonPath("$.detail").value("No active operator with id 'unknown-operator'"));
         }
 
         @Test
@@ -174,29 +164,11 @@ class OperatorInvocationControllerIT extends BaseIntegrationTest {
                             .content("""
                                     {
                                       "operation": "run-oql",
-                                      "parameters": {}
+                                      "parameters": {"projectId": "00000000-0000-0000-0000-0000000000aa"}
                                     }
                                     """))
                     .andExpect(status().isBadRequest())
                     .andExpect(jsonPath("$.detail", org.hamcrest.Matchers.containsString("oql")));
-        }
-
-        @Test
-        @DisplayName("invokes schema-integration ping successfully")
-        void invokes_schema_integration_ping() throws Exception {
-            mockMvc.perform(post("/api/operators/{operatorId}/invoke", "schema-integration")
-                            .with(JwtTestHelper.alice(TENANT_ID))
-                            .contentType(MediaType.APPLICATION_JSON)
-                            .content("""
-                                    {
-                                      "operation": "ping",
-                                      "parameters": {}
-                                    }
-                                    """))
-                    .andExpect(status().isOk())
-                    .andExpect(jsonPath("$.success").value(true))
-                    .andExpect(jsonPath("$.data.status").value("ok"))
-                    .andExpect(jsonPath("$.data.operator").value("schema-integration"));
         }
     }
 }

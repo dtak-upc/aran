@@ -33,6 +33,7 @@ import java.util.UUID;
 public class InMemoryIntegrationModelRepository implements IntegrationModelRepository {
 
     private final Map<String, IntegrationModel> modelsByProject = new LinkedHashMap<>();
+    private final Map<UUID, Long> rebuildSeqs = new java.util.HashMap<>();
     private final List<ModelSource> sources = new ArrayList<>();
     private final List<ModelMapping> mappings = new ArrayList<>();
     private final List<ModelConstraint> constraints = new ArrayList<>();
@@ -114,6 +115,22 @@ public class InMemoryIntegrationModelRepository implements IntegrationModelRepos
                 modelId, datasetId, classIri, sql, expansionStatus, expansionReason, true));
     }
 
+    /** Like the JPA adapter: the verdict alone, never the sql or the edited flag, and no insert. */
+    @Override
+    public synchronized void updateWrapperVerdict(TenantContext tenant, UUID modelId, UUID datasetId,
+                                                  String classIri, String expansionStatus,
+                                                  String expansionReason) {
+        for (int i = 0; i < sources.size(); i++) {
+            ModelSource s = sources.get(i);
+            if (s.modelId().equals(modelId) && s.datasetId().equals(datasetId)
+                    && s.classIri().equals(classIri)) {
+                sources.set(i, new ModelSource(s.id(), s.tenantId(), modelId, datasetId, classIri,
+                        s.wrapperSql(), expansionStatus, expansionReason, s.wrapperEdited()));
+                return;
+            }
+        }
+    }
+
     /**
      * V47. The edited gate lives here, exactly as it does in the JPA adapter's own predicate:
      * a fake that re-seeded an edited row would let a test pass while the guarantee the flag
@@ -172,6 +189,21 @@ public class InMemoryIntegrationModelRepository implements IntegrationModelRepos
     }
 
     @Override
+    public synchronized void updateMappingReview(TenantContext tenant, UUID mappingId, String status,
+                                                 String label, String comment) {
+        for (int i = 0; i < mappings.size(); i++) {
+            ModelMapping m = mappings.get(i);
+            if (m.id().equals(mappingId)) {
+                mappings.set(i, new ModelMapping(m.id(), m.tenantId(), m.modelId(), m.kind(),
+                        m.sourceIri(), m.targetIri(), label != null ? label : m.label(), status,
+                        m.evidenceJson(), m.author(), comment != null ? comment : m.comment(),
+                        m.createdAt()));
+                return;
+            }
+        }
+    }
+
+    @Override
     public synchronized void deleteMapping(TenantContext tenant, UUID mappingId) {
         mappings.removeIf(m -> m.id().equals(mappingId));
     }
@@ -200,10 +232,14 @@ public class InMemoryIntegrationModelRepository implements IntegrationModelRepos
     }
 
     @Override
-    public synchronized List<ModelConstraint> findEnforcedConstraints(TenantContext tenant) {
+    public synchronized List<ModelConstraint> findEnforcedConstraints(TenantContext tenant, UUID projectId) {
         UUID tenantId = UUID.fromString(tenant.value());
+        java.util.Set<UUID> modelIds = modelsByProject.values().stream()
+                .filter(m -> m.tenantId().equals(tenantId) && m.projectId().equals(projectId))
+                .map(IntegrationModel::id)
+                .collect(java.util.stream.Collectors.toSet());
         return constraints.stream()
-                .filter(c -> c.enforced() && c.tenantId().equals(tenantId))
+                .filter(c -> c.enforced() && c.tenantId().equals(tenantId) && modelIds.contains(c.modelId()))
                 .toList();
     }
 
@@ -212,11 +248,12 @@ public class InMemoryIntegrationModelRepository implements IntegrationModelRepos
     @Override
     public synchronized IntegrationRun startRun(TenantContext tenant, UUID modelId,
                                                 IntegrationRunMode mode,
-                                                UUID baseVersionId, UUID datasetId) {
+                                                UUID baseVersionId, UUID datasetId,
+                                                Long modelRebuildSeq) {
         Instant now = Instant.now();
         IntegrationRun run = new IntegrationRun(UUID.randomUUID(), UUID.fromString(tenant.value()),
                 modelId, mode, IntegrationRunStatus.RUNNING, baseVersionId, datasetId,
-                null, null, null, null, now, now);
+                null, null, null, null, modelRebuildSeq, now, now);
         runs.add(run);
         return run;
     }
@@ -225,21 +262,31 @@ public class InMemoryIntegrationModelRepository implements IntegrationModelRepos
     public synchronized void recordDraft(TenantContext tenant, UUID runId, UUID draftVersionId) {
         replaceRun(runId, r -> new IntegrationRun(r.id(), r.tenantId(), r.modelId(), r.mode(),
                 IntegrationRunStatus.DRAFT, r.baseVersionId(), r.datasetId(), draftVersionId,
-                r.promotedVersionId(), r.errorCode(), r.errorMessage(), r.startedAt(), Instant.now()));
+                r.promotedVersionId(), r.errorCode(), r.errorMessage(), r.modelRebuildSeq(), r.startedAt(), Instant.now()));
     }
 
     @Override
     public synchronized void markRunPromoted(TenantContext tenant, UUID runId, UUID promotedVersionId) {
         replaceRun(runId, r -> new IntegrationRun(r.id(), r.tenantId(), r.modelId(), r.mode(),
                 IntegrationRunStatus.PROMOTED, r.baseVersionId(), r.datasetId(), r.draftVersionId(),
-                promotedVersionId, r.errorCode(), r.errorMessage(), r.startedAt(), Instant.now()));
+                promotedVersionId, r.errorCode(), r.errorMessage(), r.modelRebuildSeq(), r.startedAt(), Instant.now()));
     }
 
     @Override
     public synchronized void markRunFailed(TenantContext tenant, UUID runId, String code, String message) {
         replaceRun(runId, r -> new IntegrationRun(r.id(), r.tenantId(), r.modelId(), r.mode(),
                 IntegrationRunStatus.FAILED, r.baseVersionId(), r.datasetId(), r.draftVersionId(),
-                r.promotedVersionId(), code, message, r.startedAt(), Instant.now()));
+                r.promotedVersionId(), code, message, r.modelRebuildSeq(), r.startedAt(), Instant.now()));
+    }
+
+    @Override
+    public synchronized int failRunningRuns(String code, String message) {
+        List<UUID> running = runs.stream()
+                .filter(r -> r.status() == IntegrationRunStatus.RUNNING).map(IntegrationRun::id).toList();
+        running.forEach(id -> replaceRun(id, r -> new IntegrationRun(r.id(), r.tenantId(), r.modelId(),
+                r.mode(), IntegrationRunStatus.FAILED, r.baseVersionId(), r.datasetId(),
+                r.draftVersionId(), r.promotedVersionId(), code, message, r.modelRebuildSeq(), r.startedAt(), Instant.now())));
+        return running.size();
     }
 
     @Override
@@ -288,7 +335,7 @@ public class InMemoryIntegrationModelRepository implements IntegrationModelRepos
             replaceRun(run.id(), r -> new IntegrationRun(r.id(), r.tenantId(), r.modelId(), r.mode(),
                     IntegrationRunStatus.SUPERSEDED, r.baseVersionId(), r.datasetId(),
                     r.draftVersionId(), r.promotedVersionId(), r.errorCode(), r.errorMessage(),
-                    r.startedAt(), Instant.now()));
+                    r.modelRebuildSeq(), r.startedAt(), Instant.now()));
         }
     }
 
@@ -391,7 +438,26 @@ public class InMemoryIntegrationModelRepository implements IntegrationModelRepos
     }
 
     @Override
-    public synchronized void setRebuildRequired(TenantContext tenant, UUID modelId, boolean value) {
+    public synchronized void recordModelChange(TenantContext tenant, UUID modelId, boolean requireRebuild) {
+        rebuildSeqs.merge(modelId, 1L, Long::sum);
+        if (requireRebuild) {
+            setFlag(modelId, true);
+        }
+    }
+
+    @Override
+    public synchronized long modelRebuildSeq(TenantContext tenant, UUID modelId) {
+        return rebuildSeqs.getOrDefault(modelId, 0L);
+    }
+
+    @Override
+    public synchronized boolean settleRebuildRequired(TenantContext tenant, UUID modelId, Long builtAtSeq) {
+        boolean changed = builtAtSeq != null && builtAtSeq != modelRebuildSeq(tenant, modelId);
+        setFlag(modelId, changed);
+        return changed;
+    }
+
+    private void setFlag(UUID modelId, boolean value) {
         mutateModel(modelId, m -> new IntegrationModel(m.id(), m.tenantId(), m.projectId(),
                 m.createdAt(), Instant.now(), m.activeIntegrationRunId(), value));
     }

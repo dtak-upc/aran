@@ -36,12 +36,11 @@ dependencies {
     implementation 'com.fasterxml.jackson.core:jackson-databind'
     implementation 'org.springframework:spring-context'
     // Registers the client bean via auto-configuration, like aran-adapter-persistence:
-    // aran-application wires this module runtime-only for the client, and by type for
-    // the produce-side generator.
+    // aran-application depends on this module as implementation, yet takes the client from
+    // the auto-configuration and only the produce-side generator by type.
     implementation 'org.springframework.boot:spring-boot-autoconfigure'
     implementation 'org.jspecify:jspecify'
 
-    testImplementation 'org.springframework.boot:spring-boot-starter-test'
     // PyIcebergFixtureGeneratorTest writes the parquet the way a product snapshot is written.
     testImplementation "org.duckdb:duckdb_jdbc:${duckdbJdbcVersion}"
 }

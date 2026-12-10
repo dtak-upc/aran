@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { MemoryRouter } from 'react-router-dom'
+import { withQueryClient } from '@/test/withQueryClient'
 
 vi.mock('@/services/keycloak', () => ({ ensureFreshToken: async () => 'token', tokenParsed: () => undefined }))
 
@@ -14,7 +16,8 @@ vi.mock('@/services/keycloak', () => ({ ensureFreshToken: async () => 'token', t
 describe('VersionsView after a promote or rollback the page stopped waiting for', () => {
   it('has its outcome region mounted, empty, before anything happens', async () => {
     const { VersionsView } = await import('./VersionsView')
-    const html = renderToStaticMarkup(<VersionsView />)
+    // In a router: the comparison lives in the address (C1, J4-F18).
+    const html = renderToStaticMarkup(withQueryClient(<MemoryRouter><VersionsView /></MemoryRouter>))
     expect(html).toContain('<p role="status" data-testid="versions-action-status" class="sr-only"></p>')
     expect(html).not.toContain('versions-action-check')
   })
@@ -22,11 +25,11 @@ describe('VersionsView after a promote or rollback the page stopped waiting for'
   it('closes the modal and re-reads the list instead of leaving "still working" beside the button', () => {
     const source = readFileSync(new URL('./VersionsView.tsx', import.meta.url), 'utf8')
     const promote = source.slice(source.indexOf('const doPromote = async'), source.indexOf('const doRollback = async'))
-    expect(promote).toContain("if (stillRunning(err)) {\n        setPromoteTarget(null);\n        await checkAction('promote', target, newestBefore);")
+    expect(promote).toContain("if (mayStillBeRunning(err)) {\n        setPromoteTarget(null);\n        await checkAction('promote', target, newestBefore);")
     const rollback = source.slice(source.indexOf('const doRollback = async'), source.indexOf('const actionTone'))
-    expect(rollback).toContain("if (stillRunning(err)) {\n        setRollbackTarget(null);\n        await checkAction('rollback', target, newestBefore);")
+    expect(rollback).toContain("if (mayStillBeRunning(err)) {\n        setRollbackTarget(null);\n        await checkAction('rollback', target, newestBefore);")
     const check = source.slice(source.indexOf('const checkAction = async'), source.indexOf('const doPromote = async'))
-    expect(check).toContain('await api.listSchemaVersions().catch(() => null)')
+    expect(check).toContain('await api.listSchemaVersions(projectId).catch(() => null)')
     expect(check).toContain('setVersions(versionsNow)')
     expect(check).toContain('describeVersionActionTimeout(action, target, newestBefore, versionsNow)')
   })

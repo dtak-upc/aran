@@ -7,9 +7,9 @@ import { statusLabel, type SystemRow } from '@/lib/diagnostics';
  * "Operator details", for whoever runs the stack.
  */
 const DOT: Record<SystemRow['status'], string> = {
-  unknown: 'bg-neutral-500',
-  operational: 'bg-emerald-500',
-  outage: 'bg-rose-500',
+  unknown: 'bg-muted-foreground',
+  operational: 'bg-success',
+  outage: 'bg-error',
 };
 
 const BADGE: Record<SystemRow['status'], string> = {
@@ -50,5 +50,3 @@ export const DiagnosticsList: React.FC<{ systems: SystemRow[]; compact?: boolean
     </details>
   </div>
 );
-
-export default DiagnosticsList;

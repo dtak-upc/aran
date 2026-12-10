@@ -6,17 +6,17 @@
 
 ### Submit an operator invocation as a job.
 ### Same body as /invoke; answers 202 with the job id. Copy it into {{jobId}} below.
-POST {{baseUrl}}/api/operators/schema-integration/submit
+POST {{baseUrl}}/api/operators/query-engine/submit
 Authorization: Bearer {{access_token}}
 Content-Type: application/json
 Accept: application/json
 
 {
-  "operation": "ping",
+  "operation": "explain",
   "parameters": {}
 }
 
-### Read one job. Reaches SUCCEEDED with the ping payload in `result`.
+### Read one job. Reaches SUCCEEDED with the explain payload in `result`.
 ### Another tenant's job id answers 404 — indistinguishable from one that does not exist.
 @jobId = replace-with-the-jobId-from-the-submit-above
 GET {{baseUrl}}/api/jobs/{{jobId}}

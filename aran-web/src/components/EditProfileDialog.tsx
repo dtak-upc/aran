@@ -1,23 +1,20 @@
 import React, { useState, useEffect } from 'react';
 import { Settings, X } from 'lucide-react';
 import { useAuthStore } from '../stores/authStore';
-import { errorMessage } from '@/lib/errors';
 import { Dialog } from '@/components/ui/Dialog';
 
 interface EditProfileDialogProps {
   isOpen: boolean;
   onClose: () => void;
-  onSaved?: () => void;
 }
 
-export const EditProfileDialog: React.FC<EditProfileDialogProps> = ({ isOpen, onClose, onSaved }) => {
+export const EditProfileDialog: React.FC<EditProfileDialogProps> = ({ isOpen, onClose }) => {
   // Selected field by field: this dialog is mounted by IconRail on every page,
   // so a whole-store subscription re-renders it on every unrelated auth action.
   const me = useAuthStore((s) => s.me);
   const updateMe = useAuthStore((s) => s.updateMe);
   const [displayName, setDisplayName] = useState('');
   const [email, setEmail] = useState('');
-  const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
 
   useEffect(() => {
@@ -34,7 +31,7 @@ export const EditProfileDialog: React.FC<EditProfileDialogProps> = ({ isOpen, on
 
   if (!isOpen) return null;
 
-  const handleSave = async (e: React.FormEvent) => {
+  const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
     if (!displayName.trim()) {
       setError('Display Name is required');
@@ -45,16 +42,9 @@ export const EditProfileDialog: React.FC<EditProfileDialogProps> = ({ isOpen, on
       return;
     }
 
-    setSubmitting(true);
-    try {
-      updateMe({ displayName, email });
-      if (onSaved) onSaved();
-      onClose();
-    } catch (err: unknown) {
-      setError(errorMessage(err, 'Failed to update profile'));
-    } finally {
-      setSubmitting(false);
-    }
+    // Synchronous, and it cannot fail: the store keeps a browser-local override (see below).
+    updateMe({ displayName, email });
+    onClose();
   };
 
   return (
@@ -75,7 +65,7 @@ export const EditProfileDialog: React.FC<EditProfileDialogProps> = ({ isOpen, on
 
         <form onSubmit={handleSave} className="p-4 space-y-4">
           {error && (
-            <div className="p-2.5 bg-rose-500/10 border border-rose-500/30 rounded text-rose-400 text-xs font-mono">
+            <div className="p-2.5 bg-error/10 border border-error/30 rounded text-error text-xs font-mono">
               {error}
             </div>
           )}
@@ -126,15 +116,12 @@ export const EditProfileDialog: React.FC<EditProfileDialogProps> = ({ isOpen, on
             </button>
             <button
               type="submit"
-              disabled={submitting}
               className="h-9 px-4 text-xs font-mono font-semibold uppercase tracking-wider bg-primary hover:bg-transparent border border-primary text-primary-foreground hover:text-primary rounded transition-all duration-150 disabled:opacity-50"
             >
-              {submitting ? 'Saving...' : 'Save Changes'}
+              Save Changes
             </button>
           </div>
         </form>
     </Dialog>
   );
 };
-
-export default EditProfileDialog;

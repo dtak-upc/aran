@@ -131,7 +131,7 @@ class CubeServiceTest {
         productRows = new InMemoryDataProductRepository();
         graphStore = new RecordingGraphStore();
         graphStore.current = new GraphVersion(
-                ACTIVE_VERSION, TENANT_ID, 1, "ACTIVE", Instant.now(), null, null, null);
+                ACTIVE_VERSION, TENANT_ID, PROJECT_ID, 1, "ACTIVE", Instant.now(), null, null, null);
         queryEngine = new ScriptedQueryEngine();
         queryEngine.script("cube-evidence",
                 req -> OperatorResult.success(Map.of("evidence", EVIDENCE_JSON)));
@@ -143,7 +143,7 @@ class CubeServiceTest {
         products = new DataProductService(productRows, graphStore, orchestrator,
                 new JobService(new InMemoryJobRepository(), DIRECT, (jobId, snapshot) -> { }),
                 new CapturingLakeClient(), new UsageService(new RecordingUsageEventRepository()),
-                UncappedLicenses.create(), cubes);
+                UncappedLicenses.create(), cubes, new edu.upc.dtak.aran.core.fake.InMemoryWorksheetRepository());
         service = new CubeService(cubes, graphStore, orchestrator, products, MAPPER);
     }
 
@@ -374,7 +374,7 @@ class CubeServiceTest {
     @DisplayName("a cube pins an ACTIVE version — a DRAFT one is refused, as for a product")
     void rejects_a_draft_schema_version() {
         graphStore.current = new GraphVersion(
-                UUID.randomUUID(), TENANT_ID, 2, "DRAFT", Instant.now(), null, null, null);
+                UUID.randomUUID(), TENANT_ID, PROJECT_ID, 2, "DRAFT", Instant.now(), null, null, null);
 
         assertThatThrownBy(() -> create(
                 List.of(CubeMeasure.of("revenue", G + "amount", "SUM", Additivity.ADDITIVE)),
@@ -432,22 +432,15 @@ class CubeServiceTest {
     }
 
     @Test
-    @DisplayName("a star name another project already holds is refused — product tables are one tenant-wide namespace")
-    void rejects_a_star_name_held_in_another_project() {
-        // data_product is unique per project, so the old project-scoped check let this through,
-        // and ProductCatalog then served the fact table as sales_fact_<8 hex> — a name the user
-        // never typed. Case-insensitive, as the catalog is.
+    @DisplayName("a star name another project holds does not clash — each project's products are their own tables")
+    void a_star_name_held_in_another_project_is_not_a_clash() {
         UUID otherProject = UUID.randomUUID();
         products.create(TENANT, otherProject, "Sales_Fact", "hand-made", "SELECT x FROM Sales", null);
 
-        assertThatThrownBy(() -> create(
-                List.of(CubeMeasure.of("revenue", G + "amount", "SUM", Additivity.ADDITIVE)),
-                List.of(), null))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("'Sales_Fact' in another project")
-                .hasMessageContaining("table name 'sales_fact'");
-        assertThat(productRows.findByProject(TENANT, PROJECT_ID)).isEmpty();
-        assertThat(cubes.rows).isEmpty();
+        create(List.of(CubeMeasure.of("revenue", G + "amount", "SUM", Additivity.ADDITIVE)), List.of(), null);
+
+        assertThat(productRows.findByProject(TENANT, PROJECT_ID)).extracting(p -> p.name())
+                .contains("sales_fact");
     }
 
     @Test
@@ -641,17 +634,17 @@ class CubeServiceTest {
             return ModelFactory.createDefaultModel();
         }
 
-        @Override public GraphVersion replaceDraft(TenantContext tenant, Model fullGraph,
+        @Override public GraphVersion replaceDraft(TenantContext tenant, UUID projectId, Model fullGraph,
                                                    AuditedActor actor) {
             throw new UnsupportedOperationException();
         }
 
-        @Override public GraphVersion promote(TenantContext tenant, UUID draftVersionId,
+        @Override public GraphVersion promote(TenantContext tenant, UUID projectId, UUID draftVersionId,
                                               AuditedActor actor) {
             throw new UnsupportedOperationException();
         }
 
-        @Override public GraphVersion currentVersion(TenantContext tenant) {
+        @Override public GraphVersion currentVersion(TenantContext tenant, UUID projectId) {
             return current;
         }
 

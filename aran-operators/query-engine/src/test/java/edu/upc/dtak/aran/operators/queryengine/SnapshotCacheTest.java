@@ -1,16 +1,13 @@
 package edu.upc.dtak.aran.operators.queryengine;
 
 import edu.upc.dtak.aran.core.domain.LakeClient;
+import edu.upc.dtak.aran.core.testing.ParquetFiles;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.sql.Connection;
-import java.sql.DriverManager;
-import java.sql.ResultSet;
-import java.sql.Statement;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -19,6 +16,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static edu.upc.dtak.aran.core.testing.ParquetFiles.rowCount;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -74,21 +72,9 @@ class SnapshotCacheTest {
         @Override public String completeUpload(UUID t, String u, String h, long s) { throw new UnsupportedOperationException(); }
         @Override public String startImport(UUID t, UUID d, String c, String q) { throw new UnsupportedOperationException(); }
         @Override public LakeJob getLakeJob(UUID t, String j) { throw new UnsupportedOperationException(); }
-        @Override public String computeSha256(byte[] b) { throw new UnsupportedOperationException(); }
     }
 
     private static final String CSV = "id,name\n1,ada\n2,grace\n3,katherine\n";
-
-    private static long rowsIn(Path parquet) throws Exception {
-        Class.forName("org.duckdb.DuckDBDriver");
-        try (Connection c = DriverManager.getConnection("jdbc:duckdb:");
-             Statement s = c.createStatement();
-             ResultSet rs = s.executeQuery("SELECT count(*) FROM read_parquet('"
-                     + parquet.toAbsolutePath() + "')")) {
-            rs.next();
-            return rs.getLong(1);
-        }
-    }
 
     // ── the basic contract ───────────────────────────────────────────────────
 
@@ -116,7 +102,7 @@ class SnapshotCacheTest {
         Path cached = cache.get(TENANT_A, "snap-1", "CSV").orElseThrow();
 
         assertThat(cached.getFileName().toString()).endsWith(".parquet");
-        assertThat(rowsIn(cached))
+        assertThat(rowCount(cached))
                 .as("the transcode must preserve the rows, not just the bytes")
                 .isEqualTo(3);
     }
@@ -125,11 +111,7 @@ class SnapshotCacheTest {
     @DisplayName("a snapshot that is already Parquet is stored without a pointless rewrite")
     void parquetIsStoredAsIs(@TempDir Path dir) throws Exception {
         Path source = dir.resolve("src.parquet");
-        Class.forName("org.duckdb.DuckDBDriver");
-        try (Connection c = DriverManager.getConnection("jdbc:duckdb:");
-             Statement s = c.createStatement()) {
-            s.execute("COPY (SELECT * FROM range(7) t(n)) TO '" + source.toAbsolutePath() + "' (FORMAT PARQUET)");
-        }
+        ParquetFiles.writeTo(source, "SELECT * FROM range(7) t(n)");
         byte[] bytes = Files.readAllBytes(source);
 
         LakeClient lake = new FakeLake("") {
@@ -141,7 +123,7 @@ class SnapshotCacheTest {
         SnapshotCache cache = new SnapshotCache(lake, dir.toString(), 100_000_000L);
 
         Path cached = cache.get(TENANT_A, "snap-p", "PARQUET").orElseThrow();
-        assertThat(rowsIn(cached)).isEqualTo(7);
+        assertThat(rowCount(cached)).isEqualTo(7);
     }
 
     // ── the key ──────────────────────────────────────────────────────────────
@@ -171,6 +153,25 @@ class SnapshotCacheTest {
         assertThat(cached.getParent()).isEqualTo(cache.tenantRoot(TENANT_A).orElseThrow());
         assertThat(cached.getParent().getParent()).isEqualTo(dir);
         assertThat(cached.getFileName().toString()).matches("[0-9a-f]{64}\\.parquet");
+    }
+
+    @Test
+    @DisplayName("an entry transcoded under the earlier reader options is never served")
+    void entryFromTheEarlierReaderIsNotServed(@TempDir Path dir) throws Exception {
+        // Under the earlier key, a CSV transcoded with a 20 480-row type sniff: the parquet froze
+        // that guess, so serving it would keep the old column types after the reader changed.
+        Path stale = dir.resolve(TenantFileLru.tenantDirectory(TENANT_A))
+                .resolve(edu.upc.dtak.aran.core.util.Sha256.hex(TENANT_A + ":snap-1") + ".parquet");
+        Files.createDirectories(stale.getParent());
+        ParquetFiles.writeTo(stale, "SELECT * FROM range(99) t(n)");
+        FakeLake lake = new FakeLake(CSV);
+        SnapshotCache cache = new SnapshotCache(lake, dir.toString(), 100_000_000L);
+
+        Path cached = cache.get(TENANT_A, "snap-1", "CSV").orElseThrow();
+
+        assertThat(cached).isNotEqualTo(stale);
+        assertThat(rowCount(cached)).isEqualTo(3);
+        assertThat(lake.downloads).hasValue(1);
     }
 
     // ── eviction ─────────────────────────────────────────────────────────────
@@ -205,6 +206,73 @@ class SnapshotCacheTest {
         assertThat(lake.downloads.get())
                 .as("b was the least recently used, so it must have been evicted")
                 .isEqualTo(before + 1);
+    }
+
+    @Test
+    @DisplayName("a file a running query has bound is not evicted until the query ends, then the cache shrinks")
+    void leasedEntriesOutliveTheBudgetUntilRelease(@TempDir Path dir) {
+        long entry = entrySize(dir);
+        long budget = entry * 4 + entry / 2;   // room for four
+        SnapshotCache cache = new SnapshotCache(new FakeLake(CSV), dir.toString(), budget);
+
+        List<Path> bound = new java.util.ArrayList<>();
+        CacheLeases query = new CacheLeases();
+        for (String id : List.of("a", "b", "c", "d", "e", "f")) {
+            bound.add(cache.get(TENANT_A, id, "CSV", query).orElseThrow());
+        }
+        // Binding the same file again is one lease, not two.
+        cache.get(TENANT_A, "a", "CSV", query);
+
+        assertThat(bound).as("every file the query bound is still there to read").allMatch(Files::exists);
+        assertThat(cache.stats().get("bytes")).isGreaterThan(budget);
+        assertThat(cache.stats().get("leased")).isEqualTo(6L);
+
+        query.close();
+
+        assertThat(cache.stats().get("leased")).isZero();
+        assertThat(cache.stats().get("entries")).isEqualTo(4L);
+        assertThat(cache.stats().get("bytes")).isLessThanOrEqualTo(budget);
+        assertThat(bound.stream().filter(Files::exists)).hasSize(4);
+    }
+
+    @Test
+    @DisplayName("one query ending frees only its own files; another query's stay until it ends")
+    void concurrentQueriesKeepTheirOwnLeases(@TempDir Path dir) {
+        long entry = entrySize(dir);
+        long budget = entry * 4 + entry / 2;
+        SnapshotCache cache = new SnapshotCache(new FakeLake(CSV), dir.toString(), budget);
+
+        CacheLeases first = new CacheLeases();
+        CacheLeases second = new CacheLeases();
+        Path a = cache.get(TENANT_A, "a", "CSV", first).orElseThrow();
+        Path b = cache.get(TENANT_A, "b", "CSV", first).orElseThrow();
+        for (String id : List.of("c", "d", "e", "f")) {
+            cache.get(TENANT_A, id, "CSV", second);
+        }
+        // Both queries read c: it stays until the last of them ends.
+        Path c = cache.get(TENANT_A, "c", "CSV", first).orElseThrow();
+
+        second.close();
+
+        assertThat(a).as("the first query's oldest files are the LRU victims, but still in use").exists();
+        assertThat(b).exists();
+        assertThat(c).exists();
+        assertThat(cache.stats().get("bytes")).isLessThanOrEqualTo(budget);
+
+        first.close();
+        assertThat(cache.stats().get("leased")).isZero();
+        assertThat(cache.stats().get("bytes")).isLessThanOrEqualTo(budget);
+    }
+
+    @Test
+    @DisplayName("a query's workspace holds its leases and releases them when it closes")
+    void workspaceOwnsTheLeases() throws Exception {
+        Path dir;
+        try (QueryWorkspace workspace = QueryWorkspace.create()) {
+            dir = workspace.dir();
+            assertThat(QueryWorkspace.leasesFor(dir)).isNotNull();
+        }
+        assertThat(QueryWorkspace.leasesFor(dir)).isNull();
     }
 
     @Test

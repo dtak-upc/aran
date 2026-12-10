@@ -23,6 +23,15 @@ public interface ProgressReporter {
     void percent(int percent);
 
     /**
+     * Throws when the job this work runs under has already been ended from outside — past its
+     * deadline — so the work stops before a write that would act on its result (attach a copy,
+     * mark a product built). A native call cannot be interrupted, so a body can come back after
+     * its job was failed; this is where it finds out. Does nothing outside a job.
+     */
+    default void requireLive() {
+    }
+
+    /**
      * Discards progress. The default for the synchronous {@code execute(request)}
      * path, where there is no job row to write to.
      */

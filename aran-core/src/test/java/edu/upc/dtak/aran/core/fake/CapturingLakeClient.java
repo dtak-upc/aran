@@ -13,6 +13,10 @@ public class CapturingLakeClient implements LakeClient {
     public String initContentType;
     public String uploadContentType;
     public byte[] uploadedBytes;
+    /** The file an upload streamed from, when the caller used the file variant. */
+    public java.nio.file.Path uploadedFile;
+    public String completedHash;
+    public long completedSize;
     public String completedSnapshotId;
 
     @Override
@@ -28,7 +32,15 @@ public class CapturingLakeClient implements LakeClient {
     }
 
     @Override
+    public void uploadToS3(String uploadUrl, java.nio.file.Path file, String contentType) {
+        this.uploadedFile = file;
+        LakeClient.super.uploadToS3(uploadUrl, file, contentType);
+    }
+
+    @Override
     public String completeUpload(UUID tenantId, String uploadId, String contentHash, long sizeBytes) {
+        this.completedHash = contentHash;
+        this.completedSize = sizeBytes;
         this.completedSnapshotId = "snap-" + uploadId;
         return completedSnapshotId;
     }
@@ -46,11 +58,6 @@ public class CapturingLakeClient implements LakeClient {
     @Override
     public LakeJob getLakeJob(UUID tenantId, String jobId) {
         throw new UnsupportedOperationException();
-    }
-
-    @Override
-    public String computeSha256(byte[] bytes) {
-        return "sha256-fake";
     }
 
     /** Whatever a test wants the lake to report holding. Empty unless a test says otherwise. */

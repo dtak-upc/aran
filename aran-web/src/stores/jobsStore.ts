@@ -3,6 +3,7 @@ import { api } from '@/services/api'
 import type { Job } from '@/services/types'
 import { errorMessage } from '@/lib/errors'
 import { isTerminal } from '@/lib/jobs'
+import { readStoredJson, writeStored } from '@/lib/browserStorage'
 
 /**
  * The jobs this browser tab knows about — the one place a job's latest state lives on the client
@@ -48,21 +49,13 @@ const DISMISSED_KEY = 'aran.ui.dismissedJobs'
 const DISMISSED_MAX = 200
 
 function storedDismissed(): Record<string, true> {
-  try {
-    const raw = localStorage.getItem(DISMISSED_KEY)
-    const ids: unknown = raw ? JSON.parse(raw) : []
-    return Array.isArray(ids) ? Object.fromEntries(ids.map((id) => [String(id), true as const])) : {}
-  } catch {
-    return {}
-  }
+  const ids = readStoredJson(DISMISSED_KEY)
+  return Array.isArray(ids) ? Object.fromEntries(ids.map((id) => [String(id), true as const])) : {}
 }
 
 function storeDismissed(dismissed: Record<string, true>) {
-  try {
-    localStorage.setItem(DISMISSED_KEY, JSON.stringify(Object.keys(dismissed).slice(-DISMISSED_MAX)))
-  } catch {
-    // Storage can be unavailable (private mode); the in-memory value still works.
-  }
+  // Storage can be unavailable (private mode); the in-memory value still works.
+  writeStored(DISMISSED_KEY, JSON.stringify(Object.keys(dismissed).slice(-DISMISSED_MAX)))
 }
 
 /**
@@ -169,5 +162,3 @@ export const useJobsStore = create<JobsState>((set, get) => ({
     set({ dismissed })
   },
 }))
-
-export default useJobsStore

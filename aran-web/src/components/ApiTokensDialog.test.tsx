@@ -50,6 +50,11 @@ describe('TokenList', () => {
     expect(html).not.toContain('no tokens yet')
   })
 
+  it('names a scope as the scope choice does, not as "read" or "full"', () => {
+    expect(list()).toContain('>Read only<')
+    expect(list({ tokens: [{ ...TOKEN, scope: 'FULL' }] })).toContain('>Full access<')
+  })
+
   it('says "no tokens yet" only for a list that loaded empty', () => {
     expect(list({ tokens: [] })).toContain('no tokens yet')
   })
@@ -64,7 +69,7 @@ describe('TokenList', () => {
     expect(asking).toContain('data-testid="api-token-revoke-confirm-tok-1"')
     expect(asking).toContain('data-testid="api-token-revoke-cancel-tok-1"')
     expect(asking).toContain('nightly export')
-    expect(asking).toContain('read')
+    expect(asking).toContain('(Read only, last used')
     expect(asking).toMatch(/last used/)
     expect(asking).toMatch(/cannot be undone/)
   })

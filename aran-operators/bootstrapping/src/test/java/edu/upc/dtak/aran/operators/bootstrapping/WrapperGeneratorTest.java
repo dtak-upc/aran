@@ -71,7 +71,11 @@ public class WrapperGeneratorTest {
                         () -> WrapperSqlBuilder.buildForClass(m, cls.getURI(), WrapperVocab.Shape.DOCUMENT, "$[*]"))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("S4-2");
-        // …and attachPerClassWrappers swallows it as "no wrapper" rather than crashing bootstrap.
-        assertThat(WrapperGenerator.attachPerClassWrappers(m)).isZero();
+        // …and the bootstrap fails with the class's name: a class left without a wrapper could
+        // be enrolled and aligned, and then gave no rows and no error.
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> WrapperGenerator.attachPerClassWrappers(m))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("No wrapper could be built for class 'Thing'")
+                .hasMessageContaining("cannot be wrapped");
     }
 }

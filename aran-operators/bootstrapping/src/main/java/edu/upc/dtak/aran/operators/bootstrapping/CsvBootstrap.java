@@ -1,20 +1,20 @@
 package edu.upc.dtak.aran.operators.bootstrapping;
 
-import org.apache.commons.csv.CSVFormat;
-import org.apache.commons.csv.CSVParser;
+import edu.upc.dtak.aran.core.source.SnapshotFormats;
+import edu.upc.dtak.aran.core.util.DuckDbSession;
 import org.apache.jena.rdf.model.Model;
 import org.apache.jena.rdf.model.ModelFactory;
 import org.apache.jena.rdf.model.Resource;
-import org.apache.jena.vocabulary.RDF;
-import org.apache.jena.vocabulary.RDFS;
 import org.apache.jena.vocabulary.XSD;
 import org.jspecify.annotations.NullMarked;
 
-import java.io.ByteArrayInputStream;
 import java.io.IOException;
-import java.io.InputStreamReader;
-import java.io.Reader;
-import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
 
 /**
  * Bootstraps a CSV file into an RDFS-typed graph with wrapper metadata.
@@ -28,58 +28,72 @@ import java.nio.charset.StandardCharsets;
  * iterator {@code "row"} (CSV iteration is implicit — one record per row). Each
  * property carries its column name as {@code sourceRef}.
  *
- * <p>Delimiter detection mirrors the {@code DataRepositoryService} preview logic
- * (tab → semicolon → comma) so a TSV uploaded as {@code .csv} still parses.
+ * <p>The columns are the ones the query path's own reader produces: {@code DESCRIBE} over
+ * {@link SnapshotFormats#readExpression} for {@code CSV}, the format recorded on the class. The
+ * generated wrapper projects each column by its {@code sourceRef}, so a name parsed here any other
+ * way — a delimiter guessed from the first line, a header trimmed or de-quoted otherwise than the reader does — is a column the
+ * query cannot bind, and every query on the class fails.
  */
 @NullMarked
 final class CsvBootstrap {
 
+    private static final String FORMAT = "CSV";
+
     Model bootstrap(String datasetId, String datasetName, String snapshotId, byte[] bytes) throws IOException {
+        // The reader answers an empty file with one made-up column, column0, and no rows. A
+        // dataset with a column its file never held is worse than a refusal the user can read.
+        if (isBlank(bytes)) {
+            throw new IOException("The CSV file is empty: it has no header line.");
+        }
         Model model = ModelFactory.createDefaultModel();
-        char delimiter = detectDelimiter(bytes);
+        Resource cls = SourceGraphs.flatSourceClass(model, datasetId, datasetName, snapshotId,
+                FORMAT, "row");
 
-        CSVFormat format = CSVFormat.Builder.create(CSVFormat.DEFAULT)
-                .setDelimiter(delimiter)
-                .setQuote('"')
-                .setHeader()
-                .setSkipHeaderRecord(true)
-                .setIgnoreSurroundingSpaces(true)
-                .setIgnoreEmptyLines(true)
-                .setTrim(true)
-                .get();
-
-        try (Reader reader = new InputStreamReader(new ByteArrayInputStream(bytes), StandardCharsets.UTF_8);
-             CSVParser parser = CSVParser.parse(reader, format)) {
-
-            String classIri = BootstrapEngine.sourceClassIri(datasetId, datasetName);
-            Resource cls = model.createResource(classIri);
-            model.add(cls, RDF.type, RDFS.Class);
-            model.add(cls, RDFS.label, datasetName);
-            WrapperVocab.attachClassWrapper(model, cls, datasetId, snapshotId, "CSV", "row",
-                    WrapperVocab.Shape.FLAT);
-
-            for (String header : parser.getHeaderNames()) {
-                String h = header.replace("\"", "").trim();
-                if (h.isEmpty()) continue;
-                String propIri = BootstrapEngine.sourcePropertyIri(datasetId, datasetName, h);
-                Resource prop = model.createResource(propIri);
-                model.add(prop, RDF.type, RDF.Property);
-                model.add(prop, RDFS.label, h);
-                model.add(prop, RDFS.domain, cls);
-                model.add(prop, RDFS.range, XSD.xstring);
-                model.add(prop, WrapperVocab.SOURCE_REF, h);
+        Path tmp = Files.createTempFile("aran-bootstrap-csv-", SnapshotFormats.fileSuffixFor(FORMAT));
+        try {
+            Files.write(tmp, bytes);
+            String describe = "DESCRIBE SELECT * FROM "
+                    + SnapshotFormats.readExpression(FORMAT, tmp.toAbsolutePath().toString());
+            try (Connection conn = DuckDbSession.open();
+                 Statement stmt = conn.createStatement();
+                 ResultSet rs = stmt.executeQuery(describe)) {
+                while (rs.next()) {
+                    SourceGraphs.sourceProperty(model, cls, datasetId, datasetName,
+                            rs.getString("column_name"), XSD.xstring);
+                }
+            } catch (SQLException e) {
+                throw new IOException("DuckDB could not read the CSV file: " + readerReason(e, tmp), e);
             }
+        } finally {
+            Files.deleteIfExists(tmp);
         }
         return model;
     }
 
-    private static char detectDelimiter(byte[] bytes) {
-        int end = Math.min(bytes.length, 4096);
-        String head = new String(bytes, 0, end, StandardCharsets.UTF_8);
-        int newline = head.indexOf('\n');
-        String firstLine = newline >= 0 ? head.substring(0, newline) : head;
-        if (firstLine.indexOf('\t') >= 0) return '\t';
-        if (firstLine.indexOf(';') >= 0) return ';';
-        return ',';
+    /**
+     * The reader's own reason, which the user can act on, without what surrounds it: the JDBC
+     * driver's "unsuccessful or closed pending query result" line, the sniffer's option dump
+     * and the statement, both of which carry the server's temporary path.
+     */
+    static String readerReason(SQLException e, Path file) {
+        String message = String.valueOf(e.getMessage()).replace(file.toAbsolutePath().toString(), "the file");
+        StringBuilder reason = new StringBuilder();
+        for (String line : message.split("\\R")) {
+            if (line.contains("pending query result")) continue;
+            if (line.isBlank() || line.startsWith("LINE ")) {
+                if (reason.length() > 0) break;
+                continue;
+            }
+            if (reason.length() > 0) reason.append(' ');
+            reason.append(reason.length() == 0 && line.startsWith("Error: ") ? line.substring(7) : line.strip());
+        }
+        return reason.length() == 0 ? "no reason given" : reason.toString();
+    }
+
+    private static boolean isBlank(byte[] bytes) {
+        for (byte b : bytes) {
+            if (b != ' ' && b != '\t' && b != '\r' && b != '\n') return false;
+        }
+        return true;
     }
 }

@@ -112,7 +112,7 @@ def multiset_jaccard(a: ValueSample, b: ValueSample) -> float:
     """The paper's MJ, |A ∩ B| / (|A| + |B|), which is J / (1 + J) for sets.
 
     Kept on that scale (identical sets → 0.5) because it is what the truncnorm
-    prior in ``rank()`` is calibrated to.
+    prior in ``join_scoring.exact_scores`` is calibrated to.
     """
     j = jaccard(a, b)
     return j / (1.0 + j)

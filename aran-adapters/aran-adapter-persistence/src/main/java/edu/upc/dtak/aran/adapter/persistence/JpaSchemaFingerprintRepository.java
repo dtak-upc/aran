@@ -32,7 +32,7 @@ class JpaSchemaFingerprintRepository implements SchemaFingerprintRepository {
                                                         StoredSchemaFingerprint.CaptureMethod via) {
         return fingerprints
                 .findFirstByTenantIdAndDatasetIdAndCapturedViaOrderByCapturedAtDesc(
-                        tenantId(tenant), datasetId, via.name())
+                        tenant.uuid(), datasetId, via.name())
                 .map(JpaSchemaFingerprintRepository::toDomain);
     }
 
@@ -40,7 +40,7 @@ class JpaSchemaFingerprintRepository implements SchemaFingerprintRepository {
     public StoredSchemaFingerprint save(TenantContext tenant, StoredSchemaFingerprint fingerprint) {
         DatasetSchemaFingerprintEntity entity = new DatasetSchemaFingerprintEntity(
                 fingerprint.id(),
-                tenantId(tenant),
+                tenant.uuid(),
                 fingerprint.datasetId(),
                 fingerprint.hash(),
                 fingerprint.fingerprintJson(),
@@ -54,7 +54,7 @@ class JpaSchemaFingerprintRepository implements SchemaFingerprintRepository {
     public List<StoredSchemaFingerprint> history(TenantContext tenant, UUID datasetId, int limit) {
         return fingerprints
                 .findAllByTenantIdAndDatasetIdOrderByCapturedAtDesc(
-                        tenantId(tenant), datasetId, Limit.of(limit))
+                        tenant.uuid(), datasetId, Limit.of(limit))
                 .stream().map(JpaSchemaFingerprintRepository::toDomain).toList();
     }
 
@@ -64,9 +64,5 @@ class JpaSchemaFingerprintRepository implements SchemaFingerprintRepository {
                 e.getFingerprint(), e.getSnapshotId(),
                 StoredSchemaFingerprint.CaptureMethod.valueOf(e.getCapturedVia()),
                 e.getCapturedAt());
-    }
-
-    private static UUID tenantId(TenantContext tenant) {
-        return UUID.fromString(tenant.value());
     }
 }

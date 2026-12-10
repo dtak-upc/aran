@@ -3,27 +3,38 @@ import { Loader2, UserMinus, UserPlus, Users } from 'lucide-react';
 import { api } from '@/services/api';
 import { useAuthStore } from '@/stores/authStore';
 import { errorMessage } from '@/lib/errors';
-import { addCandidates, memberLines, removeThenFollowUp, type ProjectMemberLine } from '@/lib/projectMembers';
+import {
+  addCandidates, isLastAdmin, lastAdminNote, memberLines, PROJECT_ROLES, removeConsequences, removeThenFollowUp,
+  roleChangeConfirmation, roleChangedMessage, roleLabel, type ProjectMemberLine,
+} from '@/lib/projectMembers';
+import { useProjectsStore } from '@/stores/projectsStore';
+import { useProjectPermissions } from '@/hooks/useProjectPermissions';
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
-import type { Project, ProjectMember, TenantMember } from '@/services/types';
+import type { Project, ProjectMember, ProjectRole, TenantMember } from '@/services/types';
 
 /**
- * Who can see a project, and — for an owner — the controls to change it (audit J1-F4).
+ * Who can see a project and with which role, and — for a project admin or an organization owner —
+ * the controls to change it (audit J1-F4).
  *
- * A project is visible only to its members; `PUBLIC` was stored and never read, so it left the UI
- * (UI-OD3) and this section is the one way to share a project. The backend endpoints existed with
- * no UI over them: an admin could invite Ana to the organization and then had no way to let her
- * see anything. Removing someone asks first and names what it does; the project's last member
- * cannot be removed, since nobody — owners included — could reach the project afterwards.
+ * A project is visible only to its members and to the organization's owners; `PUBLIC` was stored
+ * and never read, so it left the UI (UI-OD3) and this section is the one way to share a project.
+ * Removing someone asks first and names what it does. The project's last admin can be neither
+ * removed nor demoted (the server answers 409), so the controls say so before anyone tries.
  *
  * Removing yourself ends your view of the project, so the section hands that back to its host
  * (`onSelfRemoved`) rather than reloading a list it can no longer read.
  */
-export const ProjectMembersSection: React.FC<{ project: Project; onSelfRemoved?: () => void }> = ({
-  project, onSelfRemoved,
+export const ProjectMembersSection: React.FC<{
+  project: Project;
+  onSelfRemoved?: () => void;
+  /** The organization's members as this section read them (null when unreadable), for the host to name people by. */
+  onTenantMembers?: (members: TenantMember[] | null) => void;
+}> = ({
+  project, onSelfRemoved, onTenantMembers,
 }) => {
   const me = useAuthStore((s) => s.me);
-  const canManage = useAuthStore((s) => s.activeTenant?.role === 'OWNER');
+  const canManage = useProjectPermissions(project.id).canManageMembers;
+  const reloadProjects = useProjectsStore((s) => s.load);
 
   const [projectMembers, setProjectMembers] = useState<ProjectMember[] | null>(null);
   /** Null when the organization's list could not be read — distinct from an empty one. */
@@ -32,6 +43,9 @@ export const ProjectMembersSection: React.FC<{ project: Project; onSelfRemoved?:
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [removing, setRemoving] = useState<ProjectMemberLine | null>(null);
+  const [changing, setChanging] = useState<{ line: ProjectMemberLine; role: ProjectRole } | null>(null);
+  /** What the last change did: a role select commits with one gesture, so its result is said. */
+  const [status, setStatus] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setLoadError(null);
@@ -44,9 +58,11 @@ export const ProjectMembersSection: React.FC<{ project: Project; onSelfRemoved?:
       ]);
       setProjectMembers(pm);
       setTenantMembers(tm);
+      onTenantMembers?.(tm);
     } catch (e) {
       setLoadError(errorMessage(e, 'Could not load the members of this project.'));
     }
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- the host's callback is not a reason to read again
   }, [project.id]);
 
   useEffect(() => {
@@ -54,12 +70,35 @@ export const ProjectMembersSection: React.FC<{ project: Project; onSelfRemoved?:
     void load();
   }, [load]);
 
-  const add = async (userId: string) => {
+  const add = async (userId: string, role: ProjectRole) => {
     setBusy(true);
     setActionError(null);
+    setStatus(null);
     try {
-      await api.addProjectMember(project.id, userId);
+      await api.addProjectMember(project.id, userId, role);
       await load();
+      // As for a role change: an owner who adds themself must see the role, and get the controls,
+      // they now hold, not "Not a member" until the page is reloaded.
+      if (userId === me?.userId) void reloadProjects();
+    } catch (e) {
+      setActionError(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const changeRole = async (line: ProjectMemberLine, role: ProjectRole) => {
+    setBusy(true);
+    setActionError(null);
+    setStatus(null);
+    try {
+      await api.setProjectMemberRole(project.id, line.userId, role);
+      setChanging(null);
+      setStatus(roleChangedMessage(line, role, project.name));
+      await load();
+      // Your own role is what the project list shows you as yours, and what decides which of
+      // these controls you still have.
+      if (line.isSelf) void reloadProjects();
     } catch (e) {
       setActionError(errorMessage(e));
     } finally {
@@ -95,23 +134,41 @@ export const ProjectMembersSection: React.FC<{ project: Project; onSelfRemoved?:
         canManage={canManage}
         busy={busy}
         loadError={loadError}
-        actionError={removing ? null : actionError}
+        actionError={removing || changing ? null : actionError}
         onRetry={() => void load()}
-        onAdd={(userId) => void add(userId)}
-        onRemove={(line) => { setActionError(null); setRemoving(line); }}
+        onAdd={(userId, role) => void add(userId, role)}
+        onChangeRole={(line, role) => {
+          if (roleChangeConfirmation(line, role, project.name)) {
+            setActionError(null);
+            setChanging({ line, role });
+          } else {
+            void changeRole(line, role);
+          }
+        }}
+        onRemove={(line) => { setActionError(null); setStatus(null); setRemoving(line); }}
+        status={status}
       />
+      {changing && (() => {
+        const confirmation = roleChangeConfirmation(changing.line, changing.role, project.name)!;
+        return (
+          <ConfirmDialog
+            open
+            title={confirmation.title}
+            consequences={confirmation.consequences}
+            confirmLabel={confirmation.confirmLabel}
+            busy={busy}
+            error={actionError}
+            onConfirm={() => void changeRole(changing.line, changing.role)}
+            onCancel={() => setChanging(null)}
+            testId="project-member-role"
+          />
+        );
+      })()}
       {removing && (
         <ConfirmDialog
           open
           title={`Remove ${removing.name} from ${project.name}?`}
-          consequences={[
-            removing.isSelf
-              ? 'You stop seeing this project and everything in it as soon as you confirm.'
-              : `${removing.name} stops seeing this project and everything in it immediately.`,
-            'Its datasets, alignments and products are kept; nothing in the project is deleted.',
-            'An organization owner can add them back at any time.',
-            'The change is recorded in Activity.',
-          ]}
+          consequences={removeConsequences(removing)}
           confirmLabel="Remove from project"
           busy={busy}
           error={actionError}
@@ -123,6 +180,8 @@ export const ProjectMembersSection: React.FC<{ project: Project; onSelfRemoved?:
     </>
   );
 };
+
+const LAST_ADMIN_NOTE = 'project-members-last-admin';
 
 /** The presentational half — exported for the render test. */
 export const ProjectMembersList: React.FC<{
@@ -136,11 +195,15 @@ export const ProjectMembersList: React.FC<{
   loadError: string | null;
   actionError: string | null;
   onRetry: () => void;
-  onAdd: (userId: string) => void;
+  onAdd: (userId: string, role: ProjectRole) => void;
+  onChangeRole?: (line: ProjectMemberLine, role: ProjectRole) => void;
   onRemove: (line: ProjectMemberLine) => void;
-}> = ({ projectName, lines, candidates, namesUnavailable = false, canManage, busy, loadError, actionError, onRetry, onAdd, onRemove }) => {
+  /** What the last change did, announced. */
+  status?: string | null;
+}> = ({ projectName, lines, candidates, namesUnavailable = false, canManage, busy, loadError, actionError, onRetry, onAdd, onChangeRole, onRemove, status = null }) => {
   const [selected, setSelected] = useState('');
-  const onlyMember = (lines?.length ?? 0) <= 1;
+  const [newRole, setNewRole] = useState<ProjectRole>('VIEWER');
+  const lastAdmin = lines && canManage ? lastAdminNote(lines) : null;
 
   return (
     <section className="space-y-2" aria-labelledby="project-members-heading" data-testid="project-members">
@@ -186,12 +249,32 @@ export const ProjectMembersList: React.FC<{
                 {line.email && <span className="block truncate text-[10px] text-muted-foreground">{line.email}</span>}
                 {line.known === false && <span className="block text-[10px] text-muted-foreground">no longer in the organization</span>}
               </span>
+              {canManage ? (
+                <select
+                  value={line.role}
+                  onChange={(e) => onChangeRole?.(line, e.target.value as ProjectRole)}
+                  disabled={busy || isLastAdmin(line, lines)}
+                  title={isLastAdmin(line, lines)
+                    ? 'The last admin keeps the admin role — make another member an admin first'
+                    : `Role of ${line.name}`}
+                  aria-describedby={isLastAdmin(line, lines) ? LAST_ADMIN_NOTE : undefined}
+                  aria-label={`Role of ${line.name} in ${projectName}`}
+                  className="shrink-0 h-6 rounded-md border border-border bg-background px-1 text-[11px] text-foreground disabled:opacity-60"
+                >
+                  {PROJECT_ROLES.map((r) => <option key={r.role} value={r.role}>{r.label}</option>)}
+                </select>
+              ) : (
+                <span className="shrink-0 text-[10px] font-mono uppercase tracking-wider text-muted-foreground">
+                  {roleLabel(line.role)}
+                </span>
+              )}
               {canManage && (
                 <button
                   type="button"
                   onClick={() => onRemove(line)}
-                  disabled={busy || onlyMember}
-                  title={onlyMember ? 'The last member cannot be removed — nobody could see the project afterwards' : `Remove ${line.name}`}
+                  disabled={busy || isLastAdmin(line, lines)}
+                  title={isLastAdmin(line, lines) ? 'The last admin cannot be removed — make another member an admin first' : `Remove ${line.name}`}
+                  aria-describedby={isLastAdmin(line, lines) ? LAST_ADMIN_NOTE : undefined}
                   aria-label={`Remove ${line.name} from ${projectName}`}
                   className="shrink-0 rounded border border-border p-1 text-muted-foreground hover:text-error hover:border-error/40 disabled:opacity-40 disabled:cursor-not-allowed"
                 >
@@ -203,13 +286,17 @@ export const ProjectMembersList: React.FC<{
         </ul>
       )}
 
+      {lastAdmin && (
+        <p id={LAST_ADMIN_NOTE} className="text-[10.5px] text-muted-foreground">{lastAdmin}</p>
+      )}
+
       {lines && canManage && (
         <form
           className="flex items-center gap-1.5"
           onSubmit={(e) => {
             e.preventDefault();
             if (selected) {
-              onAdd(selected);
+              onAdd(selected, newRole);
               setSelected('');
             }
           }}
@@ -229,6 +316,15 @@ export const ProjectMembersList: React.FC<{
               <option key={m.userId} value={m.userId}>{m.displayName} — {m.email}</option>
             ))}
           </select>
+          <select
+            value={newRole}
+            onChange={(e) => setNewRole(e.target.value as ProjectRole)}
+            disabled={busy || candidates.length === 0}
+            aria-label={`Role for the new member of ${projectName}`}
+            className="shrink-0 h-7 rounded-md border border-border bg-background px-1.5 text-[11px] text-foreground"
+          >
+            {PROJECT_ROLES.map((r) => <option key={r.role} value={r.role}>{r.label}</option>)}
+          </select>
           <button
             type="submit"
             disabled={busy || !selected}
@@ -240,14 +336,16 @@ export const ProjectMembersList: React.FC<{
       )}
 
       {actionError && <p role="alert" className="text-[11px] text-error">{actionError}</p>}
+      {/* Always in the accessibility tree (sr-only while empty, never display:none): a live region
+          that appears with its text is not announced by NVDA or JAWS. */}
+      <p role="status" className={status ? 'text-[11px] text-foreground' : 'sr-only'} data-testid="project-members-status">{status}</p>
 
       <p className="text-[10.5px] leading-relaxed text-muted-foreground">
+        {PROJECT_ROLES.map((r) => `${r.label}: ${r.means}.`).join(' ')}{' '}
         {canManage
-          ? 'Only members see a project. Someone new to the organization sees no project until they are added to one.'
-          : 'Only members see a project. An organization owner can change who is in it.'}
+          ? 'Only members and organization owners see a project. Someone new to the organization sees no project until they are added to one.'
+          : 'Only members and organization owners see a project. A project admin or an organization owner can change who is in it.'}
       </p>
     </section>
   );
 };
-
-export default ProjectMembersSection;

@@ -15,6 +15,8 @@
 plugins {
     id 'java'
     id 'org.springframework.boot'
+    // Third-party notices for what the bootJar ships (generateLicenseReport, below).
+    id 'com.github.jk1.dependency-license-report' version '3.1.6'
 }
 
 dependencies {
@@ -80,7 +82,9 @@ dependencies {
     implementation 'org.springframework.boot:spring-boot-starter-opentelemetry'
 
     // DevTools: hot-reload on file save in dev mode. `developmentOnly` means
-    // it is excluded from the production bootJar automatically.
+    // it is excluded from the production bootJar automatically. Its version is the root plugin's,
+    // written out: a BOM platform on `developmentOnly` (resolved alone by the Dockerfile's
+    // resolveDependencies, so it would need one) reorders the application's runtime classpath.
     developmentOnly 'org.springframework.boot:spring-boot-devtools:4.0.6'
 
     // --- Persistence (JPA / Hibernate 7). The concrete adapter lives in
@@ -90,22 +94,24 @@ dependencies {
     runtimeOnly 'org.postgresql:postgresql'
 
     // --- Dev / test ---
-    testImplementation 'org.springframework.boot:spring-boot-starter-test'
     testImplementation 'org.springframework.boot:spring-boot-starter-webmvc-test'
     testImplementation 'org.springframework.security:spring-security-test'
     testImplementation 'org.springframework.boot:spring-boot-testcontainers'
-    //testImplementation 'org.testcontainers:postgresql'
-    //testImplementation 'org.testcontainers:junit-jupiter'
-    testImplementation 'org.testcontainers:postgresql:1.21.4'
-    testImplementation 'org.testcontainers:junit-jupiter:1.21.4'
+    testImplementation "org.testcontainers:postgresql:${testcontainersV1Version}"
+    testImplementation "org.testcontainers:junit-jupiter:${testcontainersV1Version}"
     // ArchitectureTest. Here rather than in aran-core because this is the one module whose test
     // classpath holds every other module — the operators and adapters arrive runtimeOnly — so
     // it is the only place a rule about how modules depend on each other can see both ends.
-    testImplementation('com.tngtech.archunit:archunit:1.5.0') {
+    testImplementation("com.tngtech.archunit:archunit:${archunitVersion}") {
         // It asks for slf4j-api 2.0.18, a patch above the Boot BOM's; conflict resolution would
         // move this module's whole test classpath off the version the bootJar ships.
         exclude group: 'org.slf4j', module: 'slf4j-api'
     }
+
+    // aran-core's test fixtures: the in-memory GraphStore every integration-test context and the
+    // Docker-free end-to-end tests run on, and the repository-root lookup, both shared with the
+    // operator modules' tests. ArchitectureTest leaves the fixtures jar out of what it analyses.
+    testImplementation testFixtures(project(':aran-core'))
 
     // The operator modules are runtimeOnly above, which is all the running app needs (they
     // register themselves as beans). The cross-operator end-to-end test drives them directly —
@@ -115,10 +121,14 @@ dependencies {
     testImplementation project(':aran-operators:bootstrapping')
     testImplementation project(':aran-operators:schema-integration')
     testImplementation project(':aran-operators:query-engine')
+    // OperatorPublicOperationsTest reads every operator's manifest and public operations.
+    testImplementation project(':aran-operators:join-discovery')
+    testImplementation project(':aran-operators:profiling')
+    testImplementation project(':aran-operators:constraint-discovery')
     testImplementation "org.duckdb:duckdb_jdbc:${duckdbJdbcVersion}"
     // PlanExecutor hands back Calcite RelNodes; the test names that type to drive the
     // planner the way QueryEngineOperator does.
-    testImplementation 'org.apache.calcite:calcite-core:1.41.0'
+    testImplementation "org.apache.calcite:calcite-core:${calciteVersion}"
     // The live Iceberg ITs play the OTHER side of both protocols with the reference client —
     // RESTCatalog writing tables into a real catalog (consume), RESTCatalog reading Aran's own
     // (produce). Test-only: main code still reaches iceberg-core solely through the adapter.
@@ -139,18 +149,17 @@ tasks.named('bootRun') {
 }
 
 test {
+    // The integration tests keep several Spring contexts cached at once (each @Import or
+    // property set is its own), and Gradle's default of 512 MB ran out while one more was
+    // loading: eight tests of one class failed with "Java heap space" under another name.
+    maxHeapSize = '1g'
+    // ComponentHealthIndicatorsTest reads the lake's health route from the lake's HTTP contract,
+    // outside this module. Undeclared, an edit to the contract alone leaves this task up to date.
+    inputs.file(rootProject.file('tests/sidecar_contract/lake_http_contract.json'))
+            .withPropertyName('lakeHttpContract')
+            .withPathSensitivity(PathSensitivity.RELATIVE)
     dependsOn ':aran-adapters:aran-adapter-persistence:seedClasspath'
     classpath += files(seedClasspath)
-    useJUnitPlatform {
-        // `-PexcludeTags=docker` drops the Testcontainers-backed integration tests, which is
-        // what validate.sh --offline uses to run this module's remaining tests without a
-        // Docker daemon. Unset in a normal build, so CI still runs everything.
-        if (project.hasProperty('excludeTags')) {
-            excludeTags project.property('excludeTags').split(',')
-        }
-    }
-    // Declare the OpenAPI JSON as an output so Gradle's build cache knows about it
-    outputs.file(layout.buildDirectory.file("openapi.json"))
     // PublishedImagesTest reads these; declared so an edit to one reruns it instead of leaving
     // the task UP-TO-DATE on a result about the old text.
     inputs.files(rootProject.files('build.gradle', 'compose.standalone.yml', '.github/workflows/ci.yml'))
@@ -169,7 +178,7 @@ test {
     inputs.dir(rootProject.file('demo/seminar'))
             .withPropertyName('seminarFixtures')
             .withPathSensitivity(PathSensitivity.RELATIVE)
-    inputs.file(rootProject.file('docs-site/docs/getting-started/walkthrough.md'))
+    inputs.file(rootProject.file('docs-site/docs/start-here/walkthrough.md'))
             .withPropertyName('walkthroughPage')
             .withPathSensitivity(PathSensitivity.RELATIVE)
 }
@@ -200,5 +209,78 @@ springBoot {
                         .getOrElse('unknown')
             ]
         }
+    }
+}
+
+/**
+ * `./gradlew :aran-application:generateLicenseReport` writes
+ * build/reports/dependency-license/THIRD-PARTY-NOTICES.txt: every third-party jar bootJar packs,
+ * with its licence as its POM (or a parent POM) declares it, followed by the text of the LICENSE
+ * and NOTICE files the jar itself carries. Apache-2.0 asks a redistributor to pass those
+ * NOTICE texts on, and the product image does (the Dockerfile runs this task and copies the file
+ * to /licenses). Not wired into build or test: it resolves every POM, and nothing else needs it.
+ */
+configurations {
+    // bootJar packs the spring-boot-jarmode-tools jar, and only that jar, from outside any
+    // classpath configuration.
+    licenseReportBootTools { transitive = false }
+}
+dependencies {
+    def bootVersion = org.springframework.boot.gradle.plugin.SpringBootPlugin.BOM_COORDINATES.split(':')[2]
+    licenseReportBootTools "org.springframework.boot:spring-boot-jarmode-tools:${bootVersion}"
+}
+licenseReport {
+    // productionRuntimeClasspath is what bootJar packs: runtimeClasspath would add the
+    // developmentOnly jars (devtools) that never reach app.jar.
+    configurations = ['productionRuntimeClasspath', 'licenseReportBootTools']
+    // BOMs carry versions, not code, so nothing of theirs is redistributed.
+    excludes = ['com.fasterxml.jackson:jackson-bom', 'tools.jackson:jackson-bom',
+                'org.springframework.boot:spring-boot-dependencies']
+    // The application's own modules are covered by the project's LICENSE and NOTICE.
+    excludeOwnGroup = true
+    renderers = [new com.github.jk1.license.render.TextReportRenderer('THIRD-PARTY-NOTICES.txt')]
+}
+tasks.named('generateLicenseReport') {
+    // The plugin reads the Project while it runs; without this a build with the configuration
+    // cache turned on stores a broken entry for the task instead of saying why.
+    notCompatibleWithConfigurationCache('the licence report plugin reads the Project at execution time')
+    // Some jars carry no licence text of their own, only a POM link to one, and an MIT or BSD
+    // licence asks for its copyright notice to travel with the binary. Those texts are checked in
+    // under third-party-licenses/java, each naming the jars it covers on an `Applies to:` line,
+    // and appended here. A jar under any licence but Apache-2.0 (whose text is the project's own
+    // LICENSE, shipped beside this file) with no text of its own and none checked in fails the
+    // task, so a new dependency of that kind cannot ship without its notice.
+    def textsDir = rootProject.file('third-party-licenses/java')
+    def report = layout.buildDirectory.file('reports/dependency-license/THIRD-PARTY-NOTICES.txt')
+    inputs.dir(textsDir)
+    doLast {
+        def supplied = new TreeMap<String, String>()
+        textsDir.listFiles().findAll { it.name.endsWith('.txt') }.sort { it.name }.each { f ->
+            def text = f.getText('UTF-8')
+            def applies = (text =~ /(?m)^Applies to: (.*)$/)
+            if (!applies.find()) {
+                throw new GradleException("${f} has no 'Applies to:' line naming the jars it covers")
+            }
+            applies.group(1).split(',')*.trim().each { supplied[it] = text }
+        }
+        def file = report.get().asFile
+        def missing = file.getText('UTF-8').split(/(?m)^(?=\d+\. Group: )/).findResults { entry ->
+            def head = (entry =~ /^\d+\. Group: (\S+)  Name: (\S+)  Version: (\S+)/)
+            if (!head.find()) return null
+            def coordinate = "${head.group(1)}:${head.group(2)}".toString()
+            def licences = (entry =~ /(?m)^(?:POM|Manifest) License: (.*)$/).collect { it[1].toLowerCase() }
+            def carriesText = entry.contains('Embedded license')
+            def apache = licences.any { it.contains('apache') }
+            (carriesText || apache || supplied.containsKey(coordinate)) ? null : "${coordinate}:${head.group(3)}"
+        }
+        if (missing) {
+            throw new GradleException('These jars carry no licence text and none is checked in under ' +
+                    "third-party-licenses/java: ${missing.join(', ')}. Add the upstream LICENSE " +
+                    "of each, at the released version, with an 'Applies to: group:name' line.")
+        }
+        def section = new StringBuilder('\n' + '=' * 80 + '\n')
+        section << 'Licence texts for the jars above that do not carry their own\n' << '=' * 80 << '\n'
+        new LinkedHashSet<String>(supplied.values()).each { section << '\n' << it << '\n' << '-' * 80 << '\n' }
+        file << section.toString()
     }
 }

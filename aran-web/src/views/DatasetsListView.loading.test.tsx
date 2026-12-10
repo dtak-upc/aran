@@ -2,6 +2,7 @@ import { beforeAll, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { MemoryRouter } from 'react-router-dom'
+import { withQueryClient } from '@/test/withQueryClient'
 
 vi.mock('@/services/keycloak', () => ({ ensureFreshToken: async () => 'token', tokenParsed: () => undefined }))
 
@@ -21,11 +22,9 @@ beforeAll(() => {
 describe('DatasetsListView before its data has loaded', () => {
   it('renders Register disabled and makes no "No datasets found" claim', async () => {
     const { DatasetsListView } = await import('./DatasetsListView')
-    const html = renderToStaticMarkup(
-      <MemoryRouter initialEntries={['/datasets']}>
+    const html = renderToStaticMarkup(withQueryClient(<MemoryRouter initialEntries={['/datasets']}>
         <DatasetsListView />
-      </MemoryRouter>,
-    )
+      </MemoryRouter>))
 
     const button = html.match(/<button[^>]*data-testid="datasets-register-button"[^>]*>/)?.[0] ?? ''
     expect(button, 'the Register button is rendered').not.toBe('')
@@ -37,46 +36,32 @@ describe('DatasetsListView before its data has loaded', () => {
 
   it('a deep link says nothing about the dataset until the list has answered', async () => {
     const { DatasetsListView } = await import('./DatasetsListView')
-    const html = renderToStaticMarkup(
-      <MemoryRouter initialEntries={['/datasets/00000000-0000-0000-0000-000000000000']}>
+    const html = renderToStaticMarkup(withQueryClient(<MemoryRouter initialEntries={['/datasets/00000000-0000-0000-0000-000000000000']}>
         <DatasetsListView />
-      </MemoryRouter>,
-    )
+      </MemoryRouter>))
     expect(html).not.toContain('Dataset not found')
   })
 })
 
 /**
- * Review of UA2 (MAJOR): after a partial load with no rows, the list still offered "No datasets
- * found — Register Dataset" under the "this list is incomplete" banner. ListEmptyBody decides
- * (ListEmptyBody.test.tsx, listLoads.test.ts); without a DOM the effect-driven state cannot be
- * rendered here, so this pins the wiring: the onboarding state is ListEmptyBody's child, and
- * the claim it is given counts the failed sources.
+ * Review of UA2 (MAJOR), J2-F22: a list that did not load offered "No datasets found — Register
+ * Dataset". ListEmptyBody decides (ListEmptyBody.test.tsx, listLoads.test.ts); without a DOM the
+ * effect-driven state cannot be rendered here, so this pins the wiring: the onboarding state is
+ * ListEmptyBody's child, and the claim it is given is the list's own load state.
  */
 describe('DatasetsListView empty state', () => {
-  it('is rendered through ListEmptyBody, whose claim counts the sources that failed', () => {
+  it('is rendered through ListEmptyBody, whose claim is the list\'s load state', () => {
     const source = readFileSync(new URL('./DatasetsListView.tsx', import.meta.url), 'utf8')
     const body = source.slice(source.indexOf('<ListEmptyBody'), source.indexOf('</ListEmptyBody>'))
-    expect(body).toContain('claim={emptyListClaim({ loading, error, failures: loadFailures, loaded: datasets.length })}')
+    expect(body).toContain('claim={emptyListClaim({ loading, error, loaded: datasets.length })}')
     expect(body).toContain('No datasets found')
-    expect(body).toContain('Register Dataset')
+    expect(body).toContain('Add datasets')
   })
 })
 
-describe('the dataset wizard\'s project step', () => {
-  const source = () => readFileSync(new URL('./DatasetsListView.tsx', import.meta.url), 'utf8')
-
-  it('decides "no repository" through projectRepositoryClaim, so an unread project is not called empty', () => {
-    expect(source()).toContain('projectRepositoryClaim(activeProjectId, repositories, unreadProjectIds)')
-    expect(source()).toContain('testId="datasets-project-repositories-unread"')
-  })
-
-  it('"Register a repository in it first" makes that project the working one before leaving (J1-F9)', () => {
-    const s = source()
-    const link = s.slice(s.lastIndexOf('<Link', s.indexOf('Register a repository in it first')), s.indexOf('Register a repository in it first'))
-    expect(link).toContain('onClick={() => setStoreActiveProject(activeProjectId)}')
-  })
-})
+// The register sheet's project step — "no repository" vs "could not be read", and the link that
+// makes the project the working one — is rendered and asserted in components/addDatasets.dom.test.tsx
+// (C3): the two-step chooser these source pins read is gone.
 
 describe('the wrapper editor', () => {
   it('is told it is seeded only when the seed matches the selection on screen (J8-F13)', () => {
@@ -106,7 +91,10 @@ describe('the wrapper editor', () => {
   // the SQL it ran, so a re-seeded editor never sits beside the rows of a discarded edit.
   it('shows a preview only for the selection and the SQL it was run on', () => {
     const source = readFileSync(new URL('./DatasetsListView.tsx', import.meta.url), 'utf8')
-    expect(source).toContain('setWrapperPreview({ selection, sql, data: res });')
+    // C1 (J4-F13): Validate's findings ride on the same keyed result as its rows — and the DOM
+    // test `wrapperValidate.dom.test.tsx` watches an edit drop them.
+    expect(source).toContain('setWrapperPreview({\n      selection,\n      sql,\n')
     expect(source).toContain('wrapperPreviewData={wrapperPreview !== null && wrapperPreview.selection === wrapperSelection && wrapperPreview.sql === wrapperText ? wrapperPreview.data : null}')
+    expect(source).toContain('wrapperValidation={wrapperPreview !== null && wrapperPreview.selection === wrapperSelection && wrapperPreview.sql === wrapperText ? wrapperPreview.validation : null}')
   })
 })

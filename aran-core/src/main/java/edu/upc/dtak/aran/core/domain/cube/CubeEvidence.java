@@ -168,9 +168,10 @@ public record CubeEvidence(List<EvidenceClass> classes, List<EvidenceEdge> edges
 
         List<EvidenceEdge> edges = new ArrayList<>();
         // The blank-propertyIri drop is a decision, not tolerance of sloppy input:
-        // QueryEngineOperator.cubeEvidence deliberately emits propertyIri:"" for a DECLARED FK
-        // with no accepted join behind it (empty rather than invented), and such an edge has no
-        // OQL join step to traverse, so it could never become a dimension. Both sides are tested.
+        // query-engine's CatalogEvidence.cubeEvidence deliberately emits propertyIri:"" for a
+        // DECLARED FK with no accepted join behind it (empty rather than invented), and such an
+        // edge has no OQL join step to traverse, so it could never become a dimension. Both sides
+        // are tested.
         for (JsonNode node : root.path("edges")) {
             String propertyIri = text(node, "propertyIri");
             String left = text(node, "leftClassIri");

@@ -1,7 +1,6 @@
 ---
 title: 'Writing style'
 sidebar_label: 'Writing style'
-sidebar_position: 7
 description: 'The rules the documentation follows: plain prose, one term per concept, concrete claims, and the patterns the docs gate rejects.'
 # Diátaxis mode: reference
 ---
@@ -41,11 +40,18 @@ terms stay exactly as the glossary spells them.
 derives a schema."
 
 **Say a limit once, where it matters.** Put what is tested and what is not on the
-[status page](../overview/status.md). On another page, add one sentence only where
+[status page](../reference/status.md). On another page, add one sentence only where
 the limit changes what the reader does next, and link to the status page.
 
 **British spelling** (organisation, optimiser, materialise). Code identifiers keep
 their own spelling, for example `materialize-oql`.
+
+**Quote a UI label exactly as the UI spells it**, in bold, even where the UI
+uses another spelling: **Organization**, **Enroll in model**. Never put the
+prose spelling and the UI spelling of the same word side by side. "Click
+**Enroll** beside it to enrol it" reads as two different actions.
+Name the stage, then describe the action in other words: "In the **Enroll**
+stage, use the button beside the dataset."
 
 ## Patterns the docs gate rejects
 
@@ -59,6 +65,7 @@ their own spelling, for example `materialize-oql`.
 | "seamless", "robust", "powerful", "cutting-edge", "leverage", "delve", "crucial", "comprehensive", "game-changer" | Marketing vocabulary with no content. | Say what it does. |
 | "It's worth noting", "Importantly,", "Notably," | Filler before the point. | Make the point. |
 | A closing slogan of the form "X integrates A, and Aran integrates B" | Rhetoric in place of a claim. | End on the last fact. |
+| An admonition title after a space, as in `:::note Title` | The site reads a title only in brackets. The other form builds, and the page shows the block as plain text with its `:::` marks. | `:::note[Title]` |
 
 The gate cannot catch every habit. In review, also look for bolded lead-ins on
 every bullet, headings that only announce ("Overview", "Summary"), triplets used for

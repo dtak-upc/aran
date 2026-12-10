@@ -21,8 +21,8 @@ import org.jspecify.annotations.Nullable;
  * </ul>
  *
  * <p>The web layer binds this once per request (see the application module's
- * tenant resolution filter); plugins never touch it directly — they receive
- * the tenant id explicitly on {@code PluginRequest}.
+ * tenant resolution filter); operators never touch it directly — they receive
+ * the tenant id explicitly on {@code OperatorRequest.tenantId}.
  */
 @NullMarked
 public final class TenantContextHolder {

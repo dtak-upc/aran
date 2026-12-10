@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { probeBackendHealth } from './backendHealth'
+import { probeBackendHealth, probeIdentity } from './backendHealth'
 
 /**
  * The standalone OFFLINE indicator: the top bar and the offline screen read `/actuator/health`
@@ -63,5 +63,42 @@ describe('probeBackendHealth', () => {
     await probeBackendHealth(controller.signal)
 
     expect(fetchMock.mock.calls[0][1]).toEqual({ signal: controller.signal })
+  })
+})
+
+describe('probeIdentity', () => {
+  it('asks the discovery document of the realm and address the sign-in client uses', async () => {
+    // A probe of a fixed same-origin realm answered 404 on every stack whose realm or sign-in
+    // address was not the default, and the top bar read OFFLINE while everyone worked.
+    vi.stubEnv('VITE_KEYCLOAK_URL', 'http://localhost:8180/')
+    vi.stubEnv('VITE_KEYCLOAK_REALM', 'aran-e2e')
+    vi.resetModules()
+    try {
+      const { probeIdentity: probe } = await import('./backendHealth')
+      fetchMock.mockResolvedValue(answer(200, { issuer: 'x' }))
+
+      expect(await probe()).toBe('operational')
+      expect(fetchMock.mock.calls[0][0]).toBe('http://localhost:8180/realms/aran-e2e/.well-known/openid-configuration')
+    } finally {
+      vi.unstubAllEnvs()
+      vi.resetModules()
+    }
+  })
+
+  it('reports a non-2xx answer or an unreachable sign-in service as an outage instead of throwing', async () => {
+    fetchMock.mockResolvedValueOnce(answer(503, {}))
+    expect(await probeIdentity()).toBe('outage')
+    fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'))
+    expect(await probeIdentity()).toBe('outage')
+  })
+
+  it('stays silent when its caller aborted, as the backend probe does', async () => {
+    const controller = new AbortController()
+    controller.abort()
+    fetchMock.mockRejectedValue(new DOMException('aborted', 'AbortError'))
+
+    expect(await probeIdentity(controller.signal)).toBe('outage')
+    expect(fetchMock.mock.calls[0][1]).toEqual({ signal: controller.signal })
+    expect(console.warn).not.toHaveBeenCalled()
   })
 })

@@ -15,13 +15,13 @@ function render(left: SchemaNode | null, right: SchemaNode | null) {
       relationshipDirection="forward" setRelationshipDirection={() => {}}
       leftDatasetId="a" rightDatasetId="b" leftGraphLoading={false} rightGraphLoading={false}
       suggesting={false} suggestionError={null} addMappingError={null}
-      discoveryCandidates={[]} discoveryError={null} discovering={false}
+      discoveryCandidateCount={0} discoveryError={null} discovering={false}
       onAddAlignment={() => {}} onSuggest={() => {}} onOpenDiscovery={() => {}} onRunDiscovery={() => {}}
     />,
   )
 }
 
-const ADD_DISABLED = /<button[^>]*disabled=""[^>]*>(?:(?!<\/button>).)*Add Correspondence/s
+const ADD_DISABLED = /<button[^>]*disabled=""[^>]*>(?:(?!<\/button>).)*Add Alignment/s
 
 describe('AlignmentCreator offers only the kinds a pair admits (J4-F6)', () => {
   it('refuses a class paired with a property: Add disabled, the reason said as an alert', () => {

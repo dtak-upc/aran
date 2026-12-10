@@ -1,10 +1,10 @@
 """
-PROFILE operator — optional FastAPI sidecar.
+FREYJA's HTTP sidecar — how Aran calls it.
 
-Deploy this if Aran cannot import FREYJA in-process and prefers to
-call it over HTTP. The library entrypoint
-(``operator.profile_operator.execute_profile``) is the canonical
-surface; this file is a ~50-line wrapper around it.
+Three operators under ``/operators``, each a thin layer over library
+code: ``/profile`` over ``operator.profile_operator.execute_profile``,
+and ``/distance`` and ``/rank``, which Aran's join discovery calls, over
+``profiling.join_scoring``. ``/healthz`` stays open for probes.
 
 Three deliberate choices:
 
@@ -12,14 +12,13 @@ Three deliberate choices:
    startup and shared across all requests (keep-alive to the lake).
    Closed on shutdown.
 
-2. **No model loading here.** This sidecar exposes only PROFILE.
-   Distance and ranking endpoints would each be similar 10-line
-   wrappers around their library functions; omitted for clarity.
+2. **The join-ranking model loads once, at startup, and is optional.**
+   ``models/model.pkl`` backs ``/rank``'s ``ml`` method. Without it the
+   sidecar serves everything else, ``/rank`` answers 503 for that method,
+   and ``/healthz`` reports the sidecar degraded.
 
 3. **No file paths anywhere.** The API takes UUIDs and returns
-   structured data. If you find yourself adding a ``path`` field,
-   you're using the wrong sidecar — that's the research API
-   (``app/api/*`` in the old code).
+   structured data; nothing accepts or returns a filesystem path.
 """
 from __future__ import annotations
 
@@ -33,11 +32,10 @@ from typing import Any
 import httpx
 import joblib
 import joblib.numpy_pickle
-import Levenshtein
-import pandas as pd
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 
+from freyja.api import correlation
 from freyja.api.security import require_bearer, resolve_caller_secrets
 from freyja.executors.lake import LakeConfig
 from freyja.models.schemas import (
@@ -59,7 +57,7 @@ from freyja.operator.profile_operator import (
     SnapshotNotFoundError,
     execute_profile,
 )
-from freyja.profiling import value_sketch
+from freyja.profiling import join_scoring
 from freyja.profiling.profiler import ProfileOptions
 
 logger = logging.getLogger(__name__)
@@ -110,18 +108,6 @@ def get_optional_model(http_request: Request) -> Any | None:
     return getattr(http_request.app.state, "model", None)
 
 
-def compute_levenshtein(a, b) -> int:
-    """Calculate Levenshtein distance between two values."""
-    if a is None and b is None:
-        return 0
-    if a is None:
-        return len(str(b))
-    if b is None:
-        return len(str(a))
-    return Levenshtein.distance(str(a), str(b))
-
-
-
 # ---- lifespan: shared HTTP client to the lake ---- #
 
 @asynccontextmanager
@@ -140,6 +126,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.lake_config = cfg
     app.state.http = client
     app.state.model = _load_model()
+    uninstall_log_record_factory = correlation.install_log_record_factory()
     logger.info(
         "FREYJA sidecar ready — lake=%s, join-discovery model=%s",
         cfg.endpoint,
@@ -148,10 +135,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        uninstall_log_record_factory()
         client.close()
 
 
 app = FastAPI(title="FREYJA — PROFILE operator", lifespan=lifespan)
+app.add_middleware(correlation.CorrelationIdMiddleware)
 
 
 # Auth is declared on the ROUTER, not on each endpoint, so an endpoint added later
@@ -190,6 +179,7 @@ def profile(request: ProfileRequest) -> ProfileResponse:
             options=options,
             lake_config=app.state.lake_config,
             actor_id=request.actor_id,
+            correlation_id=correlation.current(),
             shared_http_client=app.state.http,
             wrapper_sql=request.wrapper_sql,
             scan_expression=(
@@ -239,79 +229,27 @@ def profile(request: ProfileRequest) -> ProfileResponse:
             for c in result.columns
         ],
         errors=result.errors,
+        excluded=result.excluded,
         elapsed_seconds=round(elapsed, 4),
     )
 
 
 @router.post("/distance", response_model=DistancesResponse)
 def distance(request: DistancesRequest) -> DistancesResponse:
-    from freyja.profiling.metrics import DISTANCE_PATTERNS
-
     query = request.query
     distances = []
     unsampled: set[str] = set()
 
     for c in request.candidates:
-        metric_distances = {}
-        for col_name, pattern in DISTANCE_PATTERNS.items():
-            q_val = query.metrics.get(col_name)
-            c_val = c.metrics.get(col_name)
-
-            if pattern == "substraction":
-                if q_val is None or c_val is None:
-                    dist_val = 0.0
-                else:
-                    try:
-                        dist_val = float(q_val) - float(c_val)
-                    except (ValueError, TypeError):
-                        dist_val = 0.0
-            elif pattern == "containment":
-                if q_val and c_val:
-                    q_set = set(q_val)
-                    c_set = set(c_val)
-                    union = len(q_set | c_set)
-                    dist_val = len(q_set & c_set) / union if union > 0 else 0.0
-                else:
-                    dist_val = 0.0
-            elif pattern == "levenshtein":
-                dist_val = float(compute_levenshtein(q_val, c_val))
-            else:
-                dist_val = 0.0
-
-            metric_distances[col_name] = dist_val
-
-        name_dist = float(compute_levenshtein(query.column_name, c.column_name))
-
-        q_card = float(query.metrics.get("cardinality") or 0.0)
-        c_card = float(c.metrics.get("cardinality") or 0.0)
-
-        # MJ over each column's bottom-k value-hash sample (value_sketch), never over its
-        # top-10 list: the top-10 is chosen by frequency, so a unique key's is its
-        # lexicographic prefix — shared by every other surrogate key — and a foreign key's
-        # rarely meets it. Scoring from those lists ranked an unrelated 1..300 serial column
-        # above the real foreign key of a 1..1000 key (S13-2's closing review). A pair
-        # without a sample on both sides is left UNSCORED — no exact_mj — rather than scored
-        # from the top-10 again: rank() then gives it 0, and discovery drops a zero.
-        q_sample = value_sketch.sample_of(query.metrics)
-        c_sample = value_sketch.sample_of(c.metrics)
-        if q_sample is not None and c_sample is not None:
-            metric_distances["exact_mj"] = value_sketch.multiset_jaccard(q_sample, c_sample)
-        else:
-            unsampled.update(
-                col.column_name for col, sample in ((query, q_sample), (c, c_sample))
-                if sample is None
-            )
-
-        max_card = max(q_card, c_card)
-        exact_k = min(q_card, c_card) / max_card if max_card > 0 else 0.0
-
-        metric_distances["exact_k"] = exact_k
-
+        metric_distances, unsampled_here = join_scoring.metric_distances(query, c)
+        unsampled.update(unsampled_here)
         distances.append(DistanceRow(
             candidate_column=c.column_name,
             candidate_index=c.column_index,
             metric_distances=metric_distances,
-            name_distance=name_dist
+            name_distance=float(
+                join_scoring.compute_levenshtein(query.column_name, c.column_name)
+            ),
         ))
 
     if unsampled:
@@ -333,33 +271,10 @@ def rank(
     request: RankingRequest,
     model: Any | None = Depends(get_optional_model),
 ) -> RankingResponse:
-    candidates = []
-
     if request.method == "exact":
-        from scipy.stats import truncnorm
-
-        strictness = request.strictness
-        mu_v = [0.44 + 0.25 * strictness, 0.0 + 0.25 * strictness]
-        sigma_v = [0.19, 0.28]
-
-        a1, b1 = (-mu_v[0]) / sigma_v[0], (1.0 - mu_v[0]) / sigma_v[0]
-        a2, b2 = (-mu_v[1]) / sigma_v[1], (1.0 - mu_v[1]) / sigma_v[1]
-
-        MJmodel = truncnorm(a1, b1, scale=sigma_v[0], loc=mu_v[0])
-        Kmodel = truncnorm(a2, b2, scale=sigma_v[1], loc=mu_v[1])
-
-        for d in request.distances:
-            # An unscored pair (/distance found no value sample on one side) has no exact_mj;
-            # the MJ prior's CDF at 0 is 0, so it scores 0 and discovery drops it.
-            mj = d.metric_distances.get("exact_mj", 0.0)
-            k = d.metric_distances.get("exact_k", 0.0)
-
-            score = float(MJmodel.cdf(mj) * Kmodel.cdf(k))
-            candidates.append({
-                "candidate_column": d.candidate_column,
-                "candidate_index": d.candidate_index,
-                "score": score
-            })
+        scores = join_scoring.exact_scores(
+            (d.metric_distances for d in request.distances), request.strictness,
+        )
     else:
         if model is None:
             # 503, not 500: the caller did nothing wrong — the sidecar is not able to serve
@@ -369,61 +284,31 @@ def rank(
                 detail="Gradient Boosting model is not loaded in sidecar",
             )
 
-        rows = []
-        for d in request.distances:
-            row = {
-                "name_dist": d.name_distance,
-                **d.metric_distances
-            }
-            rows.append(row)
-
-        df = pd.DataFrame(rows)
-
-        features = [
-            'name_dist', 'frequency_max', 'uniqueness', 'first_word', 'frequency_4qo',
-            'freq_word_containment', 'len_avg_word', 'words_cnt_max', 'frequency_6qo',
-            'len_max_word', 'frequency_min', 'frequency_3qo', 'is_empty', 'frequency_iqr',
-            'entropy', 'val_pct_std', 'words_cnt_min', 'cardinality', 'words_cnt_sd',
-            'val_pct_max', 'len_min_word', 'words_cnt_avg'
-        ]
-
-        for f in features:
-            if f not in df.columns:
-                df[f] = 0.0
-
-        df = df[features]
-
-        distances_numeric = df.apply(pd.to_numeric, errors='coerce')
-        distances_numeric = distances_numeric.fillna(0.0)
-
+        features = join_scoring.feature_frame(request.distances)
         try:
-            predicted_scores = model.predict(distances_numeric)
+            predicted_scores = model.predict(features)
         except Exception as e:
             logger.exception("Failed to run model prediction: %s", e)
             raise HTTPException(status_code=500, detail=f"Model prediction failed: {e}") from e
+        # By position, one per request row: a surplus prediction is ignored and a missing one
+        # fails here, so the zip below never meets a length mismatch.
+        scores = [float(predicted_scores[i]) for i in range(len(request.distances))]
 
-        for i, d in enumerate(request.distances):
-            score = float(predicted_scores[i])
-            candidates.append({
-                "candidate_column": d.candidate_column,
-                "candidate_index": d.candidate_index,
-                "score": score
-            })
-
-    candidates.sort(key=lambda x: x["score"], reverse=True)
-
-    ranked_candidates = []
-    for rank_idx, cand in enumerate(candidates, 1):
-        ranked_candidates.append(RankedCandidate(
-            candidate_column=cand["candidate_column"],
-            candidate_index=cand["candidate_index"],
-            score=cand["score"],
-            rank=rank_idx
-        ))
-
+    # Stable: pairs with equal scores keep their request order.
+    ranked = sorted(
+        zip(request.distances, scores, strict=True), key=lambda pair: pair[1], reverse=True,
+    )
     return RankingResponse(
         tenant_id=request.tenant_id,
-        ranking=ranked_candidates
+        ranking=[
+            RankedCandidate(
+                candidate_column=d.candidate_column,
+                candidate_index=d.candidate_index,
+                score=score,
+                rank=rank_idx,
+            )
+            for rank_idx, (d, score) in enumerate(ranked, 1)
+        ],
     )
 
 

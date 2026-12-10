@@ -86,3 +86,18 @@ describe('CompilePanel with a promote that is not confirmed', () => {
     expect(source).toContain('onRecheckPromote={() => void handleRecheckPromote()}')
   })
 })
+
+describe('CompilePanel after a promote whose model changed while its draft was built', () => {
+  it('says the promote landed and that the later changes are not live', async () => {
+    const html = await render({ promoted: true, rebuildRequired: true, laterModelChanges: true })
+    expect(html).toContain(
+      'Promoted. The model changed after this draft was built. Those changes are not live: rebuild to include them.')
+    // One message, not this one and the generic "material changed" banner beside it.
+    expect(html).not.toContain('Integrated material changed since the last promotion')
+  })
+
+  it('says nothing of the kind after an ordinary promote', async () => {
+    const html = await render({ promoted: true })
+    expect(html).not.toContain('promote-later-changes')
+  })
+})

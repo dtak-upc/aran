@@ -9,8 +9,9 @@ plugins {
 
 dependencies {
     implementation project(':aran-core')
+    // ColumnProfiles, the profile builder the tests share with the other modules.
+    testImplementation testFixtures(project(':aran-core'))
     implementation 'org.jspecify:jspecify'
     implementation 'com.fasterxml.jackson.core:jackson-databind'
     implementation 'org.springframework:spring-context'
-    implementation 'org.slf4j:slf4j-api'
 }

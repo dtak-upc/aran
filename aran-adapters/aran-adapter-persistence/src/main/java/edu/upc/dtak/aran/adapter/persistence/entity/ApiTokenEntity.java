@@ -14,24 +14,22 @@ import lombok.AllArgsConstructor;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
-import org.hibernate.annotations.Filter;
 
 /**
  * JPA entity for an API token (V21) — counterpart of
  * {@code edu.upc.dtak.aran.core.domain.ApiToken}.
  *
- * <p>Carries the {@code tenantFilter} like every other tenant-scoped entity, but note that
- * authentication looks a token up by hash <em>before</em> a tenant context exists, so that one
- * query is deliberately unfiltered — see {@code ApiTokenRepository.findByTokenHash}.
+ * <p>Tenant-scoped like every entity with a {@code tenant_id}, but note that authentication looks
+ * a token up by hash <em>before</em> a tenant context exists, so that one query deliberately names
+ * no tenant — see {@code ApiTokenRepository.findByTokenHash}.
  */
 @Entity
 @Table(name = "api_token")
-@Filter(name = "tenantFilter", condition = "tenant_id = :tenantId")
 @Getter
 @Setter
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
 @AllArgsConstructor
-public class ApiTokenEntity {
+public class ApiTokenEntity implements TenantOwned {
 
     @Id
     @Column(nullable = false, updatable = false)

@@ -77,3 +77,47 @@ def test_profile_snapshot_with_data():
     assert col_prof.metrics["cardinality"] == 10
     assert col_prof.metrics["frequency_avg"] == 10.0
     assert col_prof.metrics["val_pct_max"] == 0.2  # 20 / 100
+
+
+def _scalars(i: int, non_null: int, cardinality: int) -> dict:
+    return {
+        f"c{i}__non_null": non_null,
+        f"c{i}__cardinality": cardinality,
+        f"c{i}__entropy": 0,
+        f"c{i}__first_word": None,
+        f"c{i}__last_word": None,
+        f"c{i}__len_max_word": 0,
+        f"c{i}__len_min_word": 0,
+        f"c{i}__len_avg_word": 0,
+        f"c{i}__number_words": 0,
+        f"c{i}__words_cnt_max": 0,
+        f"c{i}__words_cnt_min": 0,
+        f"c{i}__words_cnt_avg": 0,
+        f"c{i}__words_cnt_sd": 0,
+    }
+
+
+def test_an_all_null_column_is_reported_as_excluded_never_silently_dropped():
+    """J3-F10: an all-NULL column has no distribution to measure, so it carries no profile, but the
+    run names it, so a reader looking for the column learns why it is not there."""
+    executor = MagicMock()
+    executor.fetch_columns.return_value = [("full_name", "VARCHAR"), ("fax", "VARCHAR")]
+
+    def mock_fetch_row(sql):
+        if "COUNT(*) AS row_count" in sql:
+            return {"row_count": 50, **_scalars(0, 50, 40), **_scalars(1, 0, 0)}
+        return {
+            "freq_avg": 1.25, "freq_min": 1, "freq_max": 3, "freq_sd": 0.5, "freq_iqr": 1,
+            "freq_skew": 0.0, "freq_kurt": 0.0, "freq_q": [1, 1, 1, 1, 2, 2, 3],
+            "common_values": ["ada"],
+        }
+
+    executor.fetch_row.side_effect = mock_fetch_row
+
+    result = profile_snapshot(executor, ProfileOptions(max_concurrent_column_queries=1))
+
+    assert [c.column_name for c in result.columns] == ["full_name"]
+    assert list(result.excluded) == ["fax"]
+    assert "NULL" in result.excluded["fax"]
+    assert result.errors == {}
+    assert result.to_dict()["excluded"] == result.excluded

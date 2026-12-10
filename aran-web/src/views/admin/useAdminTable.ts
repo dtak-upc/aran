@@ -1,13 +1,13 @@
 import { useMemo, useState } from 'react'
+import type { TableSort } from '@/lib/tableSort'
 
 /**
  * Search and sorting, shared by every admin table.
  *
- * A hook rather than one generic `<AdminTable>`: the tables differ in ways a generic component
- * would have to grow escape hatches for — the unattributed usage row is styled apart, revoked
- * tokens are struck through, a degraded component is tinted — and a table component with a
- * `rowClassName` prop, a `renderCell` prop and a `colSpan` prop has stopped saving anyone
- * anything. What actually repeats is the *behaviour*, so that is what is extracted.
+ * The rows render in the design system's `Table`, which takes the order this hook gives without
+ * reordering it (`tableSortProps`): the admin sorters collate by locale, keep a pinned row last
+ * and start a date or a figure at its natural direction, none of which the Table's own comparator
+ * does.
  *
  * The presentational half lives in `adminTable.tsx`; they are separate files because Fast Refresh
  * only works on modules that export components alone.
@@ -81,6 +81,36 @@ export function sortRows<T>(
   const tail = pinLast ? rows.filter(pinLast) : []
   if (sorter) body.sort((a, b) => sorter.compare(a, b, direction))
   return [...body, ...tail]
+}
+
+/**
+ * An admin table's least width: narrower, its columns compress into unreadable slivers, so the
+ * table scrolls sideways inside its own box instead and the page never does.
+ */
+export const ADMIN_TABLE_WIDTH = 'min-w-[720px]'
+
+/**
+ * This state's order, handed to a `Table` that shows it without reordering (`presorted`): its
+ * headings say the order and a press asks for the next, but the rows stay this hook's to order —
+ * the sorters collate by locale and keep `pinLast` rows last, and a press on a new column takes
+ * that column's natural direction here, not the Table's ascending.
+ */
+export function tableSortProps<T>(state: AdminTableState<T>) {
+  const sort: TableSort = { key: state.sort, dir: state.direction === 'ascending' ? 'asc' : 'desc' }
+  return {
+    presorted: true,
+    sort,
+    onSortChange: (next: TableSort | null) => {
+      if (next) state.setSort(next.key)
+    },
+    // A press's next order is this hook's, so the heading says it: a screen reader hears "Joined,
+    // sorted descending — click to sort ascending" rather than the label alone.
+    sortTitle: (column: { key: string; label: string }) => {
+      if (column.key !== state.sort) return `Sort by ${column.label}`
+      const next = state.direction === 'ascending' ? 'descending' : 'ascending'
+      return `Sorted ${state.direction} — click to sort ${next}`
+    },
+  }
 }
 
 export function useAdminTable<T>(

@@ -1,10 +1,18 @@
 package edu.upc.dtak.aran.operators.queryengine.plan;
 
 import edu.upc.dtak.aran.core.domain.ColumnProfile;
+import edu.upc.dtak.aran.core.domain.ColumnProfiles;
 import edu.upc.dtak.aran.operators.queryengine.MappingCatalog;
+import org.apache.calcite.plan.RelOptTable;
+import org.apache.calcite.rel.core.TableScan;
+import org.apache.calcite.schema.SchemaPlus;
 import org.apache.calcite.schema.Statistic;
 import org.apache.calcite.schema.Table;
+import org.apache.calcite.tools.FrameworkConfig;
+import org.apache.calcite.tools.Frameworks;
+import org.apache.calcite.tools.RelBuilder;
 import org.apache.calcite.util.ImmutableBitSet;
+import org.apache.calcite.util.mapping.IntPair;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -16,11 +24,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * Per-wrapper statistics reaching Calcite.
  *
- * <p>The motivating defect: {@link AranStatistic} must refuse to declare any key once a
- * class has more than one source, because UNION ALL can introduce duplicates across
- * sources. That switches key-aware join estimation off for exactly the classes integration
- * produces. A wrapper is single-source by construction, so its keys stay valid — these
- * tests pin that difference.
+ * <p>The motivating defect: a statistic for a whole integrated class must refuse to declare
+ * any key once the class has more than one source, because UNION ALL can introduce
+ * duplicates across sources. That switches key-aware join estimation off for exactly the
+ * classes integration produces. A wrapper is single-source by construction, so its keys stay
+ * valid — these tests pin that, and that a plan reads the members rather than the class.
  */
 class WrapperStatisticTest {
 
@@ -35,16 +43,13 @@ class WrapperStatisticTest {
      * other metric is irrelevant here and left at zero.
      */
     private static ColumnProfile profile(String column, double uniqueness, long cardinality) {
-        return new ColumnProfile(
-                java.util.UUID.randomUUID(), java.util.UUID.randomUUID(), column, 0, "VARCHAR",
-                cardinality, null, uniqueness, 0.0,
-                0.0, 0L, 0L, 0.0, 0.0,
-                0.0, 0.0, 0.0, 0.0,
-                0, 0, 0.0,
-                0L, 0, 0, 0.0, 0.0,
-                null, null,
-                false, false,
-                List.of(), List.of());
+        return ColumnProfiles.column(column).cardinality(cardinality).uniqueness(uniqueness).build();
+    }
+
+    /** A profile the federated compile tail persisted: exact at profile time, decaying after. */
+    private static ColumnProfile federatedLiveProfile(String column, double uniqueness, long cardinality) {
+        return ColumnProfiles.column(column).cardinality(cardinality).uniqueness(uniqueness)
+                .federatedLive(PAPER).build();
     }
 
     /**
@@ -54,17 +59,8 @@ class WrapperStatisticTest {
      * as key evidence regardless of how high it reads.
      */
     private static ColumnProfile harvestedProfile(String column, double uniqueness, long cardinality) {
-        return new ColumnProfile(
-                java.util.UUID.randomUUID(), java.util.UUID.randomUUID(), column, 0, "UNKNOWN",
-                cardinality, null, uniqueness, 0.0,
-                0.0, 0L, 0L, 0.0, 0.0,
-                0.0, 0.0, 0.0, 0.0,
-                0, 0, 0.0,
-                0L, 0, 0, 0.0, 0.0,
-                null, null,
-                false, false,
-                List.of(), List.of(),
-                "HARVESTED", null);
+        return ColumnProfiles.column(column).sourceType("UNKNOWN")
+                .cardinality(cardinality).uniqueness(uniqueness).harvested().build();
     }
 
     private static MappingCatalog.SourceView wrapper(String datasetId, long rowCount,
@@ -99,24 +95,13 @@ class WrapperStatisticTest {
     }
 
     @Test
-    @DisplayName("the integrated class still reports the summed total, so existing plans are unaffected")
-    void integratedClassStillSums() {
-        var cls = classOf(wrapper("a", 100, List.of()), wrapper("b", 900_000, List.of()));
-
-        Map<String, Table> tables = AranSchema.buildTableMap(
-                new MappingCatalog(Map.of(PAPER, cls), List.of(), List.of(), "v1"));
-
-        assertThat(tables.get("int_Paper").getStatistic().getRowCount()).isEqualTo(900_100.0);
-    }
-
-    @Test
     @DisplayName("an unprofiled wrapper reports unknown rather than zero")
     void unprofiledWrapperIsUnknown() {
         var sv = wrapper("ds", 0, List.of());
         assertThat(new WrapperTable(sv, classOf(sv)).getStatistic().getRowCount()).isNull();
     }
 
-    // ── The key that AranStatistic has to give up ────────────────────────────
+    // ── The key a whole-class statistic would have to give up ────────────────
 
     @Test
     @DisplayName("a wrapper declares its unique column as a key even when the class has two sources")
@@ -133,12 +118,6 @@ class WrapperStatisticTest {
         assertThat(wrapperStat.isKey(ImmutableBitSet.of(0))).isTrue();
         assertThat(wrapperStat.isKey(ImmutableBitSet.of(1))).isFalse();
         assertThat(wrapperStat.getKeys()).containsExactly(ImmutableBitSet.of(0));
-
-        // The integrated class above the union cannot, and must not, claim the same key.
-        Statistic intStat = tables.get("int_Paper").getStatistic();
-        assertThat(intStat.isKey(ImmutableBitSet.of(0)))
-                .as("UNION ALL can duplicate across sources, so the class must not declare a key")
-                .isFalse();
     }
 
     @Test
@@ -246,6 +225,33 @@ class WrapperStatisticTest {
         assertThat(stat.isKey(ImmutableBitSet.of(0))).isFalse();
     }
 
+    @Test
+    @DisplayName("a FEDERATED_LIVE profile at key-like uniqueness is NOT a key — profile-time truth decays on a live source")
+    void federatedLiveAtKeyLikeUniquenessIsNotAKey() {
+        // The live-suite profile measured uniqueness 1.0 exactly, but it describes the source at
+        // profile time; the source keeps committing afterwards, and join elimination licensed by a
+        // stale key returns wrong rows. Same posture as HARVESTED.
+        var sv = wrapper("ds", 100, List.of(federatedLiveProfile("id", 1.0, 100)));
+        Statistic stat = new WrapperTable(sv, classOf(sv)).getStatistic();
+
+        assertThat(stat.getKeys()).as("FEDERATED_LIVE must never surface as a key").isEmpty();
+        assertThat(stat.isKey(ImmutableBitSet.of(0))).isFalse();
+    }
+
+    @Test
+    @DisplayName("every singleton key getKeys() reports also satisfies isKey()")
+    void getKeysAgreesWithIsKeyOnSameOrdinals() {
+        var sv = wrapper("ds", 100, List.of(profile("id", 1.0, 100), profile("title", 0.4, 40)));
+        Statistic stat = new WrapperTable(sv, classOf(sv)).getStatistic();
+
+        assertThat(stat.getKeys()).isNotEmpty();
+        for (ImmutableBitSet key : stat.getKeys()) {
+            assertThat(stat.isKey(key))
+                    .as("getKeys ordinal %s must agree with isKey", key)
+                    .isTrue();
+        }
+    }
+
     // ── Naming must match the DDL, or RelToSql emits views that do not exist ──
 
     @Test
@@ -309,12 +315,19 @@ class WrapperStatisticTest {
 
     private static final String ORDER = NS + "Order";
     private static final String CUSTOMER = NS + "Customer";
-    private static final String O_REF = NS + "custRef";
-    private static final String C_ID = NS + "id";
+    private static final String O_REF = NS + "custRef";  // sorts after "amount" → ordinal 1
+    private static final String O_AMT = NS + "amount";   // ordinal 0
+    private static final String C_ID = NS + "id";        // sorts before "name" → ordinal 0
+    private static final String C_NAME = NS + "name";    // ordinal 1
 
     private static MappingCatalog.IntegratedClass order(String datasetId) {
         return new MappingCatalog.IntegratedClass(ORDER, List.of(
-                new MappingCatalog.SourceView(datasetId, "SELECT 1", Map.of(O_REF, "cref"))));
+                new MappingCatalog.SourceView(datasetId, "SELECT 1", Map.of(O_REF, "cref", O_AMT, "amt"))));
+    }
+
+    private static MappingCatalog.IntegratedClass singleSourceCustomer() {
+        return new MappingCatalog.IntegratedClass(CUSTOMER, List.of(
+                new MappingCatalog.SourceView("dsc", "SELECT 1", Map.of(C_ID, "cid", C_NAME, "cname"))));
     }
 
     private static MappingCatalog orderCustomer(MappingCatalog.IntegratedClass customer) {
@@ -358,9 +371,83 @@ class WrapperStatisticTest {
         assertThat(tables.get("u_dso_Order").getStatistic().getReferentialConstraints())
                 .as("no single union member is a sound referent")
                 .isEmpty();
-        assertThat(tables.get("int_Order").getStatistic().getReferentialConstraints())
-                .as("the integrated class still exposes it — int_Customer is the full class view")
-                .hasSize(1);
+    }
+
+    @Test
+    @DisplayName("the constraint pairs the referencing key's ordinal with the referenced key's")
+    void constraintPairsTheKeyOrdinals() {
+        Map<String, Table> tables = AranSchema.buildTableMap(orderCustomer(singleSourceCustomer()));
+
+        assertThat(tables.get("u_dso_Order").getStatistic().getReferentialConstraints())
+                .singleElement()
+                .satisfies(c -> assertThat(c.getColumnPairs())
+                        .as("custRef is ordinal 1 in Order; id is ordinal 0 in Customer")
+                        .containsExactly(IntPair.of(1, 0)));
+    }
+
+    @Test
+    @DisplayName("the referenced (PK) side carries no constraint — the edge is directional")
+    void referencedSideHasNoConstraint() {
+        Map<String, Table> tables = AranSchema.buildTableMap(orderCustomer(singleSourceCustomer()));
+        assertThat(tables.get("u_dsc_Customer").getStatistic().getReferentialConstraints()).isEmpty();
+    }
+
+    @Test
+    @DisplayName("no accepted join → no referential constraint on the member")
+    void noRiWithoutJoins() {
+        var catalog = new MappingCatalog(
+                Map.of(ORDER, order("dso"), CUSTOMER, singleSourceCustomer()), List.of(), List.of(), "v1");
+        assertThat(AranSchema.buildTableMap(catalog).get("u_dso_Order")
+                .getStatistic().getReferentialConstraints()).isEmpty();
+    }
+
+    @Test
+    @DisplayName("the RI's source qualified name equals the RelOptTable's own qualified name")
+    void riSourceNameMatchesRelOptTableQualifiedName() {
+        // AranJoinRemoveRule matches an RI against the scanned table. The RI carries a
+        // single-element registration name; this proves that equals what Calcite reports for the
+        // table, so the match is sound rather than a lucky guess about root-schema prefixing.
+        RelOptTable table = scannedTable(orderCustomer(singleSourceCustomer()), "u_dso_Order");
+
+        assertThat(table.getReferentialConstraints())
+                .singleElement()
+                .satisfies(c -> assertThat(c.getSourceQualifiedName())
+                        .isEqualTo(table.getQualifiedName()));
+    }
+
+    @Test
+    @DisplayName("the tier survives Calcite's RelOptTable pass-through — the exact path AranJoinRemoveRule recovers it on")
+    void tierSurvivesTheRelOptTableScanPath() {
+        // The crux invariant AranJoinRemoveRule depends on: it recovers the tier via
+        // scan.getTable().getReferentialConstraints() → TieredReferentialConstraint.tierOf(c), NOT
+        // the direct statistic call every other tier test uses. This pins that the tier-carrying
+        // instance survives Calcite's RelOptTable pass-through (RelOptTableImpl delegates straight to
+        // the statistic) rather than being reconstructed into a plain RelReferentialConstraintImpl.
+        //
+        // The `isInstanceOf` assertion is the load-bearing one. tierOf() fail-safes any untagged
+        // constraint to HYPOTHESIS, so asserting tierOf == HYPOTHESIS alone could NOT tell "the tier
+        // survived" from "the tier was lost and defaulted" — both yield HYPOTHESIS. A Calcite bump
+        // that reconstructs constraints would break the instanceof check here, catching a silent
+        // downgrade that would otherwise just stop all future DECLARED-tier elimination from firing.
+        RelOptTable table = scannedTable(orderCustomer(singleSourceCustomer()), "u_dso_Order");
+
+        assertThat(table.getReferentialConstraints())
+                .singleElement()
+                .satisfies(c -> {
+                    assertThat(c)
+                            .as("the tier-carrying subtype must survive the pass-through intact,"
+                                    + " not downgrade to a plain RelReferentialConstraintImpl")
+                            .isInstanceOf(TieredReferentialConstraint.class);
+                    assertThat(TieredReferentialConstraint.tierOf(c))
+                            .as("recovered on the real table path AranJoinRemoveRule uses")
+                            .isEqualTo(MappingCatalog.Tier.HYPOTHESIS);
+                });
+    }
+
+    private static RelOptTable scannedTable(MappingCatalog catalog, String name) {
+        SchemaPlus schema = AranSchema.create(catalog);
+        FrameworkConfig config = Frameworks.newConfigBuilder().defaultSchema(schema).build();
+        return ((TableScan) RelBuilder.create(config).scan(name).build()).getTable();
     }
 
     @Test

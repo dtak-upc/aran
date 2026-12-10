@@ -89,11 +89,17 @@ class HttpIcebergCatalogClientTest {
                     {"metadata-location":"s3://lake/db/users/metadata/00007.metadata.json",
                      "metadata":{
                        "format-version":2,
+                       "location":"s3://lake/db/users",
+                       "properties":{"write.data.path":"s3://lake/db/users/data-v2",
+                                     "write.metadata.path":"s3://lake/db/users/meta-v2",
+                                     "owner":"alice"},
                        "current-schema-id":1,
                        "current-snapshot-id":77,
                        "snapshots":[
-                         {"snapshot-id":42,"summary":{"operation":"append","total-records":"1"}},
-                         {"snapshot-id":77,"summary":{"operation":"append","total-records":"44000000"}}],
+                         {"snapshot-id":42,"summary":{"operation":"append","total-records":"1"},
+                          "manifest-list":"s3://lake/db/users/metadata/snap-42.avro"},
+                         {"snapshot-id":77,"summary":{"operation":"append","total-records":"44000000"},
+                          "manifest-list":"s3://lake/db/users/metadata/snap-77.avro"}],
                        "schemas":[
                          {"schema-id":0,"type":"struct","fields":[
                            {"id":1,"name":"stale","required":false,"type":"string"}]},
@@ -166,6 +172,11 @@ class HttpIcebergCatalogClientTest {
         return new IcebergRestRepository(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),
                 "lakehouse", "", baseUri, "prod-wh", token,
                 "S3", "", "", "", "");
+    }
+
+    private static IcebergRestRepository repoAt(String catalogUri) {
+        return new IcebergRestRepository(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),
+                "lakehouse", "", catalogUri, "", "tok", "S3", "", "", "", "");
     }
 
     private final HttpIcebergCatalogClient client = new HttpIcebergCatalogClient();
@@ -246,12 +257,161 @@ class HttpIcebergCatalogClientTest {
     }
 
     @Test
-    @DisplayName("a catalog error surfaces status and body — never the Authorization header")
-    void errorsCarryDiagnosticsNotCredentials() {
+    @DisplayName("loadTable names every location the metadata gives: the table's directories and each manifest list")
+    void loadTableNamesTheMetadatasLocations() {
+        IcebergCatalogClient.IcebergTable table = client.loadTable(repo("tok"), "db.users");
+
+        assertThat(table.directories()).containsExactly("s3://lake/db/users",
+                "s3://lake/db/users/data-v2", "s3://lake/db/users/meta-v2");
+        assertThat(table.manifestLists()).containsExactly(
+                "s3://lake/db/users/metadata/snap-42.avro", "s3://lake/db/users/metadata/snap-77.avro");
+    }
+
+    @Test
+    @DisplayName("a catalog error surfaces its status and path, never its body or the Authorization header")
+    void errorsCarryStatusNotBodyOrCredentials() {
         assertThatThrownBy(() -> client.loadTable(repo("secret-token"), "db.gone"))
                 .hasMessageContaining("404")
-                .hasMessageContaining("NoSuchTable")
-                .satisfies(e -> assertThat(e.getMessage()).doesNotContain("secret-token"));
+                .hasMessageContaining("/v1/prod/namespaces/db/tables/gone")
+                .satisfies(e -> assertThat(e.getMessage())
+                        .doesNotContain("NoSuchTable")
+                        .doesNotContain("secret-token"));
+    }
+
+    @Test
+    @DisplayName("an internal service's 500 page does not reach the caller through the error")
+    void serverErrorBodyNotEchoed() throws IOException {
+        HttpServer internal = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        internal.createContext("/", exchange -> respond(exchange, 500, "internal-admin-console-page"));
+        internal.start();
+        try {
+            String uri = "http://127.0.0.1:" + internal.getAddress().getPort() + "/catalog";
+            assertThatThrownBy(() -> client.config(repoAt(uri)))
+                    .hasMessageContaining("HTTP 500")
+                    .satisfies(e -> assertThat(e.getMessage()).doesNotContain("internal-admin-console-page"));
+        } finally {
+            internal.stop(0);
+        }
+    }
+
+    @Test
+    @DisplayName("a body that is not JSON is not quoted back through the parser's message either")
+    void nonJsonBodyNotEchoed() throws IOException {
+        HttpServer internal = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        internal.createContext("/", exchange -> respond(exchange, 200, "internalstatuspage"));
+        internal.start();
+        try {
+            String uri = "http://127.0.0.1:" + internal.getAddress().getPort() + "/catalog";
+            assertThatThrownBy(() -> client.config(repoAt(uri)))
+                    .hasMessageContaining("non-JSON")
+                    .satisfies(e -> assertThat(e.getMessage()).doesNotContain("internalstatuspage"));
+        } finally {
+            internal.stop(0);
+        }
+    }
+
+    @Test
+    @DisplayName("a non-HTTP service's banner is not quoted back through the transport error")
+    void bannerNotEchoed() throws Exception {
+        try (var listener = new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))) {
+            Thread banner = Thread.ofVirtual().start(() -> {
+                try (var socket = listener.accept()) {
+                    socket.getOutputStream().write(
+                            "SSH-2.0-OpenSSH_9.6 internal-build-banner\r\n".getBytes(StandardCharsets.US_ASCII));
+                    socket.getOutputStream().flush();
+                    Thread.sleep(200);
+                } catch (Exception ignored) {
+                    // the client closing first is fine
+                }
+            });
+            String uri = "http://127.0.0.1:" + listener.getLocalPort() + "/catalog";
+            assertThatThrownBy(() -> client.config(repoAt(uri)))
+                    .hasMessageContaining("unreachable")
+                    .satisfies(e -> assertThat(e.getMessage())
+                            .doesNotContain("internal-build-banner").doesNotContain("SSH-2.0"));
+            banner.join(2_000);
+        }
+    }
+
+    @Test
+    @DisplayName("a failed call carries the catalog's status, or the transport's kinds when no answer came")
+    void failureCarriesStatusOrTransport() throws IOException {
+        HttpServer refusing = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        refusing.createContext("/", exchange -> respond(exchange, 401, "{}"));
+        refusing.start();
+        try {
+            String uri = "http://127.0.0.1:" + refusing.getAddress().getPort() + "/catalog";
+            assertThatThrownBy(() -> client.config(repoAt(uri)))
+                    .isInstanceOfSatisfying(IcebergCatalogClient.CatalogCallException.class,
+                            e -> assertThat(e.httpStatus()).isEqualTo(401));
+        } finally {
+            refusing.stop(0);
+        }
+        int closedPort;
+        try (var probe = new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))) {
+            closedPort = probe.getLocalPort();
+        }
+        assertThatThrownBy(() -> client.config(repoAt("http://127.0.0.1:" + closedPort + "/catalog")))
+                .isInstanceOfSatisfying(IcebergCatalogClient.CatalogCallException.class, e -> {
+                    assertThat(e.httpStatus()).isEqualTo(-1);
+                    assertThat(e.transportChain()).anyMatch(java.net.ConnectException.class::isAssignableFrom);
+                    assertThat(e.timedOut()).isFalse();
+                });
+    }
+
+    @Test
+    @DisplayName("a catalog that accepts the connection and never answers is reported as timed out")
+    void silentCatalogTimesOut() throws Exception {
+        try (var listener = new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))) {
+            Thread silent = Thread.ofVirtual().start(() -> {
+                try (var socket = listener.accept()) {
+                    Thread.sleep(2_000);
+                } catch (Exception ignored) {
+                    // the client giving up first is the point
+                }
+            });
+            String uri = "http://127.0.0.1:" + listener.getLocalPort() + "/catalog";
+            HttpIcebergCatalogClient impatient = new HttpIcebergCatalogClient();
+            impatient.timeout = java.time.Duration.ofMillis(200);
+            assertThatThrownBy(() -> impatient.config(repoAt(uri)))
+                    .isInstanceOfSatisfying(IcebergCatalogClient.CatalogCallException.class, e -> {
+                        assertThat(e.httpStatus()).isEqualTo(-1);
+                        assertThat(e.timedOut()).isTrue();
+                    });
+            silent.interrupt();
+            silent.join(2_000);
+        }
+    }
+
+    @Test
+    @DisplayName("a redirect is reported with its status and not followed")
+    void redirectNotFollowed() throws IOException {
+        List<String> reachedTarget = new java.util.concurrent.CopyOnWriteArrayList<>();
+        HttpServer target = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        target.createContext("/", exchange -> {
+            reachedTarget.add(exchange.getRequestURI().toString());
+            respond(exchange, 200, "{}");
+        });
+        HttpServer redirector = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        String elsewhere = "http://127.0.0.1:" + target.getAddress().getPort() + "/latest/meta-data/";
+        redirector.createContext("/", exchange -> {
+            exchange.getResponseHeaders().set("Location", elsewhere);
+            exchange.sendResponseHeaders(302, -1);
+            exchange.close();
+        });
+        target.start();
+        redirector.start();
+        try {
+            String uri = "http://127.0.0.1:" + redirector.getAddress().getPort() + "/catalog";
+            assertThatThrownBy(() -> client.config(repoAt(uri)))
+                    .hasMessageContaining("redirect")
+                    .hasMessageContaining("302")
+                    .hasMessageContaining("does not follow");
+            assertThat(reachedTarget).as("requests that reached the redirect's target").isEmpty();
+        } finally {
+            redirector.stop(0);
+            target.stop(0);
+        }
     }
 
     @Test

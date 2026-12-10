@@ -2,11 +2,16 @@ package edu.upc.dtak.aran.operators.queryengine;
 
 import edu.upc.dtak.aran.core.source.DuckDbS3Config;
 import edu.upc.dtak.aran.core.source.FederatedScan;
+import edu.upc.dtak.aran.core.source.IcebergScanExpression;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.Collection;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 
@@ -24,8 +29,8 @@ import org.jspecify.annotations.Nullable;
  * on the connection first. Only the query-engine resolver has the repository (and thus its keys),
  * but the resolver produces <em>strings</em>, not a live connection; {@link DuckDbExecutor} owns
  * the connection but sees only DDL text, never the keys. So the resolver fills this carrier as a
- * side effect of resolving each dataset (the same way it appends to its temp-file list), and the
- * executor runs it during {@link DuckDbExecutor#prepare()}.
+ * side effect of resolving each dataset, and the executor runs it during
+ * {@link DuckDbExecutor#prepare()}.
  *
  * <p>A single query can join datasets from several repositories, so the secrets are
  * de-duplicated by name (one per repository) and each is scoped to its bucket — DuckDB routes an
@@ -58,6 +63,9 @@ final class ConnectionSetup {
     private final Map<String, Secret> secretsByName = new LinkedHashMap<>();
     private final Map<String, HttpSecret> httpSecretsByName = new LinkedHashMap<>();
     private final Map<String, FederatedScan> attachmentsByAlias = new LinkedHashMap<>();
+    private final Set<String> readPrefixes = new LinkedHashSet<>();
+    /** Iceberg metadata location → the table's name, for each table this connection will scan. */
+    private final Map<String, String> icebergTables = new LinkedHashMap<>();
 
     /**
      * Register the {@code httpfs} + S3-secret setup for one object-storage repository. Idempotent
@@ -93,8 +101,48 @@ final class ConnectionSetup {
         }
     }
 
+    /**
+     * Register the remote prefixes a source of this query reads under ({@code s3://bucket/…},
+     * {@code https://host/…}). The lockdown allows these beside the query's own directories, so a
+     * remote read outside them, a data file a table's manifest places elsewhere included, is
+     * refused by the engine.
+     */
+    void addReadPrefixes(Collection<String> prefixes) {
+        readPrefixes.addAll(prefixes);
+    }
+
+    /**
+     * Register an Iceberg table this query will scan, so {@link #checkIcebergTables} reads its
+     * manifests before any view over it binds. Registered by the resolver beside the table's read
+     * prefixes, so what is checked is exactly what is read.
+     */
+    void addIcebergTable(String tableName, String metadataLocation) {
+        icebergTables.putIfAbsent(metadataLocation, tableName);
+    }
+
+    /**
+     * Read the manifests of every registered Iceberg table on {@code stmt}'s connection
+     * ({@link IcebergScanExpression#checkManifestsReadable}, which says why). Call after the
+     * lockdown, so the check reads only what the scan may read, and before the first statement
+     * that binds an {@code iceberg_scan}.
+     *
+     * @throws IllegalStateException naming the first table whose manifests cannot be read
+     */
+    void checkIcebergTables(Statement stmt) {
+        icebergTables.forEach((location, name) -> IcebergScanExpression.checkManifestsReadable(sql -> {
+            try (ResultSet row = stmt.executeQuery(sql)) {
+                row.next();
+            }
+        }, name, location));
+    }
+
+    List<String> readPrefixes() {
+        return List.copyOf(readPrefixes);
+    }
+
     boolean isEmpty() {
-        return secretsByName.isEmpty() && httpSecretsByName.isEmpty() && attachmentsByAlias.isEmpty();
+        return secretsByName.isEmpty() && httpSecretsByName.isEmpty() && attachmentsByAlias.isEmpty()
+                && readPrefixes.isEmpty() && icebergTables.isEmpty();
     }
 
     /**
@@ -107,15 +155,14 @@ final class ConnectionSetup {
      * the bucket scope, or the index and keyword of the attached catalog's failing statement.
      */
     void applyTo(Statement stmt) throws SQLException {
+        if (!icebergTables.isEmpty()) {
+            // Before the lockdown, which refuses any SET once it has run.
+            stmt.execute(IcebergScanExpression.KEEP_FETCHED_METADATA);
+        }
         if (!secretsByName.isEmpty() || !httpSecretsByName.isEmpty()) {
-            // httpfs load is credential-free and identical for every repo — reuse the one
-            // authority (DuckDbS3Config) rather than re-spelling the statements here. The
-            // http-bearer case has no stored S3 config to take them from, so a scratch one
-            // supplies the same two statements.
-            DuckDbS3Config anyConfig = secretsByName.isEmpty()
-                    ? new DuckDbS3Config("S3", null, null, null, null)
-                    : secretsByName.values().iterator().next().config();
-            for (String ext : anyConfig.installAndLoadHttpfs()) {
+            // httpfs load is credential-free and identical for every repo — the one authority's
+            // statements (DuckDbS3Config) rather than a second spelling here.
+            for (String ext : DuckDbS3Config.HTTPFS_SETUP) {
                 stmt.execute(ext);
             }
         }
@@ -165,6 +212,8 @@ final class ConnectionSetup {
         return "ConnectionSetup[secrets=" + secretsByName.size()
                 + ", httpSecrets=" + httpSecretsByName.size()
                 + ", attachedCatalogs=" + attachmentsByAlias.size()
+                + ", readPrefixes=" + readPrefixes.size()
+                + ", icebergTables=" + icebergTables.size()
                 + ", httpfs=" + !(secretsByName.isEmpty() && httpSecretsByName.isEmpty()) + ']';
     }
 }

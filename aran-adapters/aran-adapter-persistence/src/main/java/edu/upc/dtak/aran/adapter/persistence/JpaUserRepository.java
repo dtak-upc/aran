@@ -13,7 +13,7 @@ import org.springframework.stereotype.Component;
  * JPA-backed implementation of the core {@link UserRepository} port.
  *
  * <p>A thin adapter: delegate to Spring Data, map entity &harr; domain. No
- * tenant filtering — {@code User} is not a tenant-owned aggregate.
+ * tenant scoping — {@code User} is not a tenant-owned aggregate.
  */
 @Component
 @NullMarked

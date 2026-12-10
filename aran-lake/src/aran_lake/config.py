@@ -53,6 +53,9 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         case_sensitive=False,
         populate_by_name=True,
+        # The .env file is shared with other tools (Docker Compose reads COMPOSE_PROJECT_NAME
+        # from it); a key that is not the lake's must not stop the service.
+        extra="ignore",
     )
 
     # --- Catalog ---

@@ -1,13 +1,20 @@
 package edu.upc.dtak.aran.app.iceberg;
 
+import static edu.upc.dtak.aran.app.testsupport.OperatorResults.planShapeOf;
+import static edu.upc.dtak.aran.app.testsupport.OperatorResults.rowsOf;
+import static edu.upc.dtak.aran.app.testsupport.SourceGraphs.align;
+import static edu.upc.dtak.aran.app.testsupport.SourceGraphs.classIriOf;
+import static edu.upc.dtak.aran.app.testsupport.SourceGraphs.propertyIriOf;
+import static edu.upc.dtak.aran.app.testsupport.SourceGraphs.wrapperSqlOf;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.dockerjava.api.model.Bind;
 import com.github.dockerjava.api.model.Volume;
 import edu.upc.dtak.aran.app.BaseIntegrationTest;
+import edu.upc.dtak.aran.app.testsupport.OperatorResults;
+import edu.upc.dtak.aran.app.testsupport.SourceGraphs;
 import edu.upc.dtak.aran.core.domain.AuditedActor;
 import edu.upc.dtak.aran.core.domain.Dataset;
 import edu.upc.dtak.aran.core.domain.DatasetStatus;
@@ -16,8 +23,10 @@ import edu.upc.dtak.aran.core.domain.GraphStore;
 import edu.upc.dtak.aran.core.domain.IcebergCatalogClient;
 import edu.upc.dtak.aran.core.domain.IcebergRestRepository;
 import edu.upc.dtak.aran.core.domain.IcebergTableExtractor;
+import edu.upc.dtak.aran.core.domain.ParquetExtract;
 import edu.upc.dtak.aran.core.domain.Project;
 import edu.upc.dtak.aran.core.domain.ProjectMember;
+import edu.upc.dtak.aran.core.domain.ProjectRole;
 import edu.upc.dtak.aran.core.domain.ProjectRepository;
 import edu.upc.dtak.aran.core.domain.Tenant;
 import edu.upc.dtak.aran.core.domain.TenantRepository;
@@ -34,6 +43,7 @@ import edu.upc.dtak.aran.core.source.SourceSchema;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
 import edu.upc.dtak.aran.operators.bootstrapping.BootstrappingOperator;
 import edu.upc.dtak.aran.operators.bootstrapping.IcebergConnector;
+import edu.upc.dtak.aran.operators.bootstrapping.WrapperVocab;
 import edu.upc.dtak.aran.operators.queryengine.QueryEngineOperator;
 import edu.upc.dtak.aran.operators.schemaintegration.SchemaIntegrationOperator;
 import java.net.URI;
@@ -99,6 +109,9 @@ import org.testcontainers.utility.DockerImageName;
  * {@code HttpIcebergCatalogClient} bean, the connector and extractor are the bootstrapping
  * module's beans, and the query engine is the application's own.
  */
+// The reference catalog's warehouse is a local directory, and a catalog may name a local location
+// only when the deployment allows it.
+@org.springframework.test.context.TestPropertySource(properties = "aran.iceberg.allow-local-locations=true")
 @DisplayName("Iceberg consume against a real REST catalog — control plane, live iceberg_scan, copy (V53 a/b)")
 class IcebergRestCatalogIT extends BaseIntegrationTest {
 
@@ -267,7 +280,7 @@ class IcebergRestCatalogIT extends BaseIntegrationTest {
         project = projects.save(ctx, new Project(
                 UUID.randomUUID(), tenantId, "Iceberg-" + suffix, "", userId, Instant.now()));
         projects.addMember(ctx, new ProjectMember(
-                UUID.randomUUID(), project.id(), userId, Instant.now()));
+                UUID.randomUUID(), project.id(), userId, Instant.now(), ProjectRole.ADMIN));
         // No token and no data-plane credentials: the fixture is unauthenticated and the
         // warehouse is file://, so neither secret branch of the resolver fires. Created through
         // the service, as a user's form is, so its stored-target screen runs on the catalog URI.
@@ -324,8 +337,8 @@ class IcebergRestCatalogIT extends BaseIntegrationTest {
         assertThat(rangeOf(model, "price")).isEqualTo(XSD.decimal.getURI());
         assertThat(rangeOf(model, "starts_at")).isEqualTo(XSD.dateTime.getURI());
         Resource cls = model.listResourcesWithProperty(RDF.type, RDFS.Class).toList().getFirst();
-        assertThat(model.getProperty(cls, nx("iterator")).getString()).isEqualTo("db.concert");
-        assertThat(model.getProperty(cls, nx("shape")).getObject().toString()).contains("FLAT");
+        assertThat(model.getProperty(cls, WrapperVocab.ITERATOR).getString()).isEqualTo("db.concert");
+        assertThat(model.getProperty(cls, WrapperVocab.SHAPE).getObject().toString()).contains("FLAT");
     }
 
     // ── V53(a): the data plane, federated ────────────────────────────────────────────────
@@ -362,7 +375,7 @@ class IcebergRestCatalogIT extends BaseIntegrationTest {
             alignments.add(align(propertyIriOf(venueGraph, column[0]),
                     propertyIriOf(hallGraph, column[0]), column[1], "datatype"));
         }
-        OperatorResult compiled = integration.execute(new OperatorRequest(
+        OperatorResult compiled = integration.execute(projectRequest(
                 ctx.value(), userId, "compile", Map.of(
                         "sourceDatasetIds",
                         om.writeValueAsString(List.of(venue.id().toString(), hall.id().toString())),
@@ -370,7 +383,7 @@ class IcebergRestCatalogIT extends BaseIntegrationTest {
                         "modelId", UUID.randomUUID().toString())));
         assertThat(compiled.success())
                 .as("compile: %s / %s", compiled.errorCode(), compiled.errorMessage()).isTrue();
-        graphStore.promote(ctx, UUID.fromString(compiled.data().get("draftVersionId")),
+        graphStore.promote(ctx, project.id(), UUID.fromString(compiled.data().get("draftVersionId")),
                 new AuditedActor(userId));
 
         String projection = "SELECT Venue.name, Venue.capacity, Venue.opened, Venue.fee,"
@@ -413,7 +426,7 @@ class IcebergRestCatalogIT extends BaseIntegrationTest {
         //    the iceberg_scan src_ view itself — the verdict is about the wrapper, never an
         //    environmental "verify unavailable". The bootstrap's own wrapper, because every
         //    column is aligned: a text dropping an aliased column is refused as missing it ────
-        OperatorResult verdict = queryEngine.execute(new OperatorRequest(ctx.value(), userId,
+        OperatorResult verdict = queryEngine.execute(projectRequest(ctx.value(), userId,
                 "verify-wrapper", Map.of(
                         "datasetId", venue.id().toString(),
                         "classIri", classIriOf(venueGraph),
@@ -434,7 +447,7 @@ class IcebergRestCatalogIT extends BaseIntegrationTest {
         long liveRows = count("SELECT count(*) FROM iceberg_scan('"
                 + catalogClient.loadTable(repository, "db.concert").metadataLocation() + "')");
 
-        IcebergTableExtractor.Extracted copy = extractor.extract(repository, "db.concert", 64L << 20);
+        ParquetExtract copy = extractor.extract(repository, "db.concert", 64L << 20);
 
         assertThat(copy.rowCount()).isEqualTo(liveRows).isEqualTo(2L);
         Path parquet = Files.createTempFile("aran-iceberg-copy-", ".parquet");
@@ -512,69 +525,23 @@ class IcebergRestCatalogIT extends BaseIntegrationTest {
     }
 
     private Model sourceGraphOf(Dataset dataset) {
-        return graphStore.query(ctx, "CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <urn:aran:source:"
-                + dataset.id() + "> { ?s ?p ?o } }");
+        return SourceGraphs.sourceGraphOf(graphStore, ctx, dataset.id());
     }
 
     private OperatorResult runOql(String oql) {
-        OperatorResult result = queryEngine.execute(
-                new OperatorRequest(ctx.value(), userId, "run-oql", Map.of("oql", oql)));
-        assertThat(result.success())
-                .as("run-oql (%s): %s / %s", oql, result.errorCode(), result.errorMessage())
-                .isTrue();
-        return result;
-    }
-
-    private String planShapeOf(OperatorResult result) throws Exception {
-        return om.readTree(result.data().get("result")).get("planShapeText").asText();
-    }
-
-    private List<List<String>> rowsOf(OperatorResult result) throws Exception {
-        JsonNode payload = om.readTree(result.data().get("result"));
-        List<List<String>> rows = new ArrayList<>();
-        for (JsonNode row : payload.get("rows")) {
-            List<String> cells = new ArrayList<>();
-            for (JsonNode cell : row) {
-                cells.add(cell.asText());
-            }
-            rows.add(cells);
-        }
-        return rows;
-    }
-
-    private static String wrapperSqlOf(Model source) {
-        return source.listObjectsOfProperty(nx("wrapperSql")).toList().stream()
-                .map(node -> node.asLiteral().getString())
-                .findFirst()
-                .orElseThrow(() -> new AssertionError("no nx:wrapperSql on the source graph"));
-    }
-
-    private static String propertyIriOf(Model source, String column) {
-        return source.listResourcesWithProperty(RDFS.label, column)
-                .filterKeep(r -> source.contains(r, RDF.type, RDF.Property))
-                .toList().stream()
-                .map(Resource::getURI)
-                .findFirst()
-                .orElseThrow(() -> new AssertionError("no source property for column " + column));
-    }
-
-    private static String classIriOf(Model source) {
-        return source.listResourcesWithProperty(RDF.type, RDFS.Class).toList().getFirst().getURI();
-    }
-
-    private static Map<String, String> align(String iriA, String iriB, String label, String type) {
-        return Map.of("iriA", iriA, "iriB", iriB, "label", label, "type", type);
+        return OperatorResults.runOql(queryEngine, ctx, userId, project.id(), oql);
     }
 
     private static String rangeOf(Model model, String column) {
-        Resource prop = model.listResourcesWithProperty(RDFS.label, column)
-                .filterKeep(r -> model.contains(r, RDF.type, RDF.Property))
-                .toList().getFirst();
+        Resource prop = model.getResource(propertyIriOf(model, column));
         return model.getProperty(prop, RDFS.range).getObject().asResource().getURI();
     }
 
-    private static org.apache.jena.rdf.model.Property nx(String local) {
-        return org.apache.jena.rdf.model.ResourceFactory.createProperty(
-                "http://www.essi.upc.edu/DTIM/NextiaDI/" + local);
+    /** A request in this test's project: every engine and compile call names the project it reads. */
+    private OperatorRequest projectRequest(String tenantId, @org.jspecify.annotations.Nullable UUID userId,
+                                           String operation, Map<String, String> parameters) {
+        Map<String, String> withProject = new java.util.HashMap<>(parameters);
+        withProject.put("projectId", project.id().toString());
+        return new OperatorRequest(tenantId, userId, operation, withProject);
     }
 }

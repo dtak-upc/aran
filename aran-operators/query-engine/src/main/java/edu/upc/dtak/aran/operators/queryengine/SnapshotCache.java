@@ -1,28 +1,24 @@
 package edu.upc.dtak.aran.operators.queryengine;
 
 import edu.upc.dtak.aran.core.domain.LakeClient;
+import edu.upc.dtak.aran.core.source.SnapshotFormats;
 import edu.upc.dtak.aran.core.util.DuckDbSession;
 import edu.upc.dtak.aran.core.util.Names;
+import edu.upc.dtak.aran.core.util.Sha256;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
-import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.security.MessageDigest;
 import java.sql.Connection;
 import java.sql.Statement;
-import java.util.HexFormat;
-import java.util.LinkedHashMap;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * An on-disk cache of lake snapshots, transcoded to Parquet.
@@ -54,7 +50,8 @@ import java.util.concurrent.locks.ReentrantLock;
  * <h2>Policy</h2>
  *
  * <ul>
- *   <li><b>Key</b> — {@code sha256(tenantId + ':' + snapshotId)}, hex, used as the filename. The
+ *   <li><b>Key</b> — {@code sha256(tenantId + ':' + snapshotId + ':' + READER_VERSION)}, hex, used
+ *       as the filename. The
  *       tenant is in the key so a guessed snapshot id cannot reach another tenant's file, and it
  *       is hashed so nothing user-controlled reaches a filesystem path.</li>
  *   <li><b>Layout</b> — one subdirectory per tenant, {@code <root>/<tenantDirectory(tenant)>/},
@@ -90,34 +87,13 @@ public final class SnapshotCache {
     private static final Logger log = LoggerFactory.getLogger(SnapshotCache.class);
 
     private final LakeClient lake;
-    private final @org.jspecify.annotations.Nullable Path root;
-    private final long maxBytes;
-    private final long maxEntryBytes;
-
-    /**
-     * Access-ordered, so the eldest entry is the least recently <em>used</em> rather than the
-     * least recently added. Guarded by {@code indexLock}; the per-key fill locks below serialise
-     * downloads, this one only protects the bookkeeping.
-     */
-    private final LinkedHashMap<String, Long> sizesByKey = new LinkedHashMap<>(16, 0.75f, true);
-    private final Object indexLock = new Object();
-    private long totalBytes;
-
-    private final ConcurrentHashMap<String, ReentrantLock> fillLocks = new ConcurrentHashMap<>();
-
-    private long hits;
-    private long misses;
+    private final TenantFileLru lru;
 
     public SnapshotCache(LakeClient lake,
                          @Value("${aran.query.snapshot-cache.dir:}") String dir,
                          @Value("${aran.query.snapshot-cache.max-bytes:2147483648}") long maxBytes) {
         this.lake = lake;
-        this.maxBytes = maxBytes;
-        this.maxEntryBytes = maxBytes / 4;
-        this.root = maxBytes <= 0 ? null : initRoot(dir);
-        if (root != null) {
-            adoptExistingFiles();
-        }
+        this.lru = new TenantFileLru(maxBytes <= 0 ? null : initRoot(dir), maxBytes, "snapshot");
     }
 
     private static @org.jspecify.annotations.Nullable Path initRoot(String configured) {
@@ -137,83 +113,13 @@ public final class SnapshotCache {
         }
     }
 
-    /** Re-adopt whatever a previous process left behind, so a restart is not a cold cache. */
-    private void adoptExistingFiles() {
-        Path dir = root;
-        if (dir == null) {
-            return;
-        }
-        adoptTenantDirectories(dir, "snapshot", this::record);
-        evictIfNeeded();
-    }
-
-    /**
-     * Walks a per-tenant cache root — shared with {@link WrapperOutputCache}, whose layout is the
-     * same — feeding each {@code <tenant>/<entry>.parquet} to {@code record} under its relative
-     * key, and deleting a cache file left flat in the root by the layout before tenant
-     * directories: its key never names a tenant directory, so nothing could ever be served it.
-     */
-    static void adoptTenantDirectories(Path dir, String what,
-                                       java.util.function.ObjLongConsumer<String> record) {
-        try (var children = Files.list(dir)) {
-            for (Path child : children.toList()) {
-                String name = child.getFileName().toString();
-                if (Files.isDirectory(child) && HEX_64.matcher(name).matches()) {
-                    try (var entries = Files.list(child)) {
-                        for (Path entry : entries.toList()) {
-                            String file = entry.getFileName().toString();
-                            if (!file.endsWith(".parquet")) {
-                                continue;
-                            }
-                            try {
-                                record.accept(name + "/" + stem(file), Files.size(entry));
-                            } catch (IOException ignore) {
-                                // Unreadable leftover; it will simply never be hit.
-                            }
-                        }
-                    }
-                } else if (name.endsWith(".parquet") && HEX_64.matcher(stem(name)).matches()) {
-                    deleteQuietly(child);
-                }
-            }
-        } catch (IOException e) {
-            log.warn("Could not scan the {} cache directory", what, e);
-        }
-    }
-
-    private static String stem(String parquetFileName) {
-        return parquetFileName.substring(0, parquetFileName.length() - ".parquet".length());
-    }
-
-    static final java.util.regex.Pattern HEX_64 = java.util.regex.Pattern.compile("[0-9a-f]{64}");
-
-    /**
-     * The name of a tenant's subdirectory: hashed, like every entry name, so nothing a request
-     * carries reaches a path. Package-private because {@link WrapperOutputCache} lays its files out
-     * the same way and a query's allowlist names both.
-     */
-    static String tenantDirectory(UUID tenantId) {
-        return sha256Hex("tenant:" + tenantId);
-    }
-
     /**
      * This tenant's cache directory, created if needed — the only part of the cache a query of
      * this tenant's may read, and so the only part its filesystem lockdown allowlists. Empty when
      * caching is off or the directory cannot be created.
      */
     public Optional<Path> tenantRoot(UUID tenantId) {
-        Path dir = root;
-        if (dir == null) {
-            return Optional.empty();
-        }
-        Path tenantDir = dir.resolve(tenantDirectory(tenantId));
-        try {
-            Files.createDirectories(tenantDir);
-            return Optional.of(tenantDir);
-        } catch (IOException e) {
-            log.warn("Snapshot cache tenant directory {} could not be created", tenantDir, e);
-            return Optional.empty();
-        }
+        return lru.tenantRoot(tenantId);
     }
 
     /**
@@ -227,68 +133,68 @@ public final class SnapshotCache {
      *               anything else is read as JSON)
      */
     public Optional<Path> get(UUID tenantId, String snapshotId, String format) {
-        Path dir = root;
+        return get(tenantId, snapshotId, format, null);
+    }
+
+    /**
+     * As {@link #get(UUID, String, String)}, leasing the returned file to the query holding
+     * {@code leases} so it is not evicted before that query ends.
+     */
+    public Optional<Path> get(UUID tenantId, String snapshotId, String format,
+                              @Nullable CacheLeases leases) {
+        Path dir = lru.root();
         if (dir == null) {
             return Optional.empty();
         }
         // The bookkeeping key is the entry's path relative to the root, tenant directory first,
         // so eviction and adoption find the file where it lives.
-        String key = tenantDirectory(tenantId) + "/" + key(tenantId, snapshotId);
+        String key = TenantFileLru.tenantDirectory(tenantId) + "/" + key(tenantId, snapshotId);
         Path target = dir.resolve(key + ".parquet");
 
-        if (Files.isReadable(target)) {
-            synchronized (indexLock) {
-                sizesByKey.get(key);   // access-order touch: this is the LRU update
-                hits++;
-            }
+        if (Files.isReadable(target) && hit(key, leases)) {
             return Optional.of(target);
         }
 
-        ReentrantLock lock = fillLocks.computeIfAbsent(key, k -> new ReentrantLock());
-        lock.lock();
-        try {
+        return lru.withFillLock(key, () -> {
             // Another thread may have filled it while we waited on the lock.
-            if (Files.isReadable(target)) {
-                synchronized (indexLock) {
-                    sizesByKey.get(key);
-                    hits++;
-                }
+            if (Files.isReadable(target) && hit(key, leases)) {
                 return Optional.of(target);
             }
-            synchronized (indexLock) {
-                misses++;
-            }
-            return fill(tenantId, snapshotId, format, key, target);
-        } finally {
-            lock.unlock();
-            if (!lock.hasQueuedThreads()) {
-                fillLocks.remove(key, lock);
-            }
+            lru.countMiss();
+            return fill(tenantId, snapshotId, format, key, target, leases);
+        });
+    }
+
+    private boolean hit(String key, @Nullable CacheLeases leases) {
+        if (leases == null) {
+            lru.touchHit(key);
+            return true;
         }
+        return lru.touchHit(key, leases);
     }
 
     private Optional<Path> fill(UUID tenantId, String snapshotId, String format,
-                                String key, Path target) {
-        Path dir = root;
+                                String key, Path target, @Nullable CacheLeases leases) {
+        Path dir = lru.root();
         if (dir == null) {
             return Optional.empty();
         }
         Path source = null;
         Path part = null;
         try {
-            String suffix = suffixFor(format);
+            String suffix = SnapshotFormats.fileSuffixFor(format);
             Path tenantDir = target.getParent();
             Files.createDirectories(tenantDir);
-            String entry = stem(target.getFileName().toString());
+            String entry = TenantFileLru.stem(target.getFileName().toString());
             source = Files.createTempFile(tenantDir, entry + "-src-", suffix);
             lake.downloadSnapshotTo(tenantId, snapshotId, source);
 
             long sourceSize = Files.size(source);
-            if (sourceSize > maxEntryBytes) {
+            if (sourceSize > lru.maxEntryBytes()) {
                 // One 8 GB snapshot must not be able to evict everything else. Let the caller
                 // stream it the old way instead of admitting it and thrashing.
                 log.info("Snapshot {} is {} bytes, over the {} per-entry cache ceiling — not cached",
-                        snapshotId, sourceSize, maxEntryBytes);
+                        snapshotId, sourceSize, lru.maxEntryBytes());
                 return Optional.empty();
             }
 
@@ -301,7 +207,7 @@ public final class SnapshotCache {
             }
 
             long size = Files.size(part);
-            if (size > maxEntryBytes) {
+            if (size > lru.maxEntryBytes()) {
                 log.info("Transcoded snapshot {} is {} bytes, over the cache ceiling — not cached",
                         snapshotId, size);
                 return Optional.empty();
@@ -311,15 +217,19 @@ public final class SnapshotCache {
             Files.move(part, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             part = null;
 
-            record(key, size);
-            evictIfNeeded();
+            if (leases == null) {
+                lru.record(key, size);
+            } else {
+                lru.record(key, size, leases);
+            }
+            lru.evictIfNeeded();
             return Optional.of(target);
         } catch (Exception e) {
             log.warn("Snapshot {} could not be cached — falling back to a direct read", snapshotId, e);
             return Optional.empty();
         } finally {
-            deleteQuietly(source);
-            deleteQuietly(part);
+            TenantFileLru.deleteQuietly(source);
+            TenantFileLru.deleteQuietly(part);
         }
     }
 
@@ -329,93 +239,33 @@ public final class SnapshotCache {
      * it to the query's connection would mean a fill could not be shared between queries.
      */
     private static void transcodeToParquet(Path source, String format, Path target) throws Exception {
-        String reader = SnapshotFormats.readerFor(format);
+        String read = SnapshotFormats.readExpression(format, source.toAbsolutePath().toString());
         try (Connection c = DuckDbSession.open();
              Statement s = c.createStatement()) {
-            s.execute("COPY (SELECT * FROM " + reader + "('"
-                    + Names.sqlLiteral(source.toAbsolutePath().toString()) + "')) TO '"
+            s.execute("COPY (SELECT * FROM " + read + ") TO '"
                     + Names.sqlLiteral(target.toAbsolutePath().toString()) + "' (FORMAT PARQUET)");
         }
     }
 
-    private static String suffixFor(String format) {
-        return switch (format == null ? "" : format.toUpperCase(Locale.ROOT)) {
-            case "CSV", "TSV" -> ".csv";
-            case "PARQUET" -> ".parquet";
-            default -> ".json";
-        };
-    }
-
-    private void record(String key, long size) {
-        synchronized (indexLock) {
-            Long previous = sizesByKey.put(key, size);
-            totalBytes += size - (previous == null ? 0L : previous);
-        }
-    }
-
-    /** Drop least-recently-used entries until the total is back inside the budget. */
-    private void evictIfNeeded() {
-        Path dir = root;
-        if (dir == null) {
-            return;
-        }
-        while (true) {
-            String victim;
-            synchronized (indexLock) {
-                if (totalBytes <= maxBytes || sizesByKey.isEmpty()) {
-                    return;
-                }
-                victim = sizesByKey.keySet().iterator().next();   // eldest by access order
-                Long size = sizesByKey.remove(victim);
-                totalBytes -= size == null ? 0L : size;
-            }
-            deleteQuietly(dir.resolve(victim + ".parquet"));
-        }
-    }
-
-    private static void deleteQuietly(@org.jspecify.annotations.Nullable Path p) {
-        if (p == null) {
-            return;
-        }
-        try {
-            Files.deleteIfExists(p);
-        } catch (IOException ignore) {
-            // Best effort: a leftover costs disk, never correctness.
-        }
-    }
+    /**
+     * A transcoded entry freezes the reader's options into Parquet column types, so a change to
+     * {@link SnapshotFormats#readExpression}'s options must change this, or an entry filled under
+     * the earlier options keeps serving the earlier types. {@code reader-2}: CSV with
+     * {@code header=true, sample_size=-1}, JSON with {@code sample_size=-1}.
+     */
+    private static final String READER_VERSION = "reader-2";
 
     private static String key(UUID tenantId, String snapshotId) {
-        return sha256Hex(tenantId + ":" + snapshotId);
-    }
-
-    private static String sha256Hex(String value) {
-        try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            return HexFormat.of().formatHex(
-                    digest.digest(value.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
-        } catch (Exception e) {
-            throw new IllegalStateException("SHA-256 unavailable", e);
-        }
+        return Sha256.hex(tenantId + ":" + snapshotId + ":" + READER_VERSION);
     }
 
     // ── introspection, for the operator's stats payload and for tests ────────
 
     public boolean enabled() {
-        return root != null;
-    }
-
-    /**
-     * Where cached snapshots live, every tenant's, or empty when caching is off. Never an
-     * allowlist entry — a query's lockdown names only {@link #tenantRoot} of its own tenant.
-     */
-    public Optional<Path> root() {
-        return Optional.ofNullable(root);
+        return lru.root() != null;
     }
 
     public Map<String, Long> stats() {
-        synchronized (indexLock) {
-            return Map.of("hits", hits, "misses", misses,
-                    "entries", (long) sizesByKey.size(), "bytes", totalBytes);
-        }
+        return lru.stats();
     }
 }

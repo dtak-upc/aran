@@ -2,6 +2,9 @@ package edu.upc.dtak.aran.app.config;
 
 import edu.upc.dtak.aran.core.tenant.TenantContext;
 import edu.upc.dtak.aran.core.tenant.TenantContextHolder;
+import java.util.Map;
+import org.jspecify.annotations.Nullable;
+import org.slf4j.MDC;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.task.AsyncTaskExecutor;
@@ -19,30 +22,56 @@ import org.springframework.scheduling.annotation.EnableAsync;
 public class ThreadConfig {
 
     /**
-     * Carries the tenant <em>and</em> everything else the request thread was holding.
+     * Carries the tenant, the SLF4J MDC <em>and</em> everything else the request thread was
+     * holding. {@code SimpleAsyncTaskExecutor} calls {@code decorate()} on the submitting
+     * thread, so each is captured while still live.
      *
-     * <p>The tenant half is a {@code ScopedValue} and needs the explicit capture below —
-     * {@code SimpleAsyncTaskExecutor} calls {@code decorate()} on the submitting thread, so
-     * the binding is still live at that point.
+     * <p>The tenant is a {@code ScopedValue} and needs the explicit capture below.
      *
-     * <p>The rest is delegated to Spring's {@link ContextPropagatingTaskDecorator}, which
-     * carries anything registered with Micrometer's {@code ContextRegistry} — the SLF4J MDC
-     * and the observation/trace context included. Without it only the tenant crossed, so
-     * every lake call made from a background job shipped no correlation ID, falsifying
-     * {@code CorrelationIdFilter}'s stated guarantee that one accompanies "any downstream
-     * calls to aran-lake" for exactly the long-running work most worth correlating.
+     * <p>The MDC needs one too: {@link ContextPropagatingTaskDecorator} carries only what is
+     * registered with Micrometer's {@code ContextRegistry} — the security and observation
+     * contexts — and nothing registers the MDC. Without {@link #withSubmitterMdc} a job's lake
+     * and freyja calls and its log lines carried neither the correlation id nor the actor of the
+     * request that started it, for exactly the long-running work most worth correlating.
      */
     @Bean
     public TaskDecorator tenantContextTaskDecorator() {
         TaskDecorator contextPropagating = new ContextPropagatingTaskDecorator();
         return runnable -> {
-            Runnable withContext = contextPropagating.decorate(runnable);
+            Runnable withContext = withSubmitterMdc(contextPropagating.decorate(runnable));
             if (TenantContextHolder.isBound()) {
                 TenantContext tenant = TenantContextHolder.require();
                 return () -> TenantContextHolder.runWith(tenant, withContext);
             }
             return withContext;
         };
+    }
+
+    /**
+     * {@code task} run under the MDC of the thread calling this, and the running thread's own MDC
+     * put back after it. A task submitted from a thread with none — a scheduler tick, startup —
+     * runs with none, so a pooled thread never hands one job's correlation id or actor to the
+     * next.
+     */
+    static Runnable withSubmitterMdc(Runnable task) {
+        Map<String, String> submitter = MDC.getCopyOfContextMap();
+        return () -> {
+            Map<String, String> own = MDC.getCopyOfContextMap();
+            replaceMdc(submitter);
+            try {
+                task.run();
+            } finally {
+                replaceMdc(own);
+            }
+        };
+    }
+
+    private static void replaceMdc(@Nullable Map<String, String> context) {
+        if (context == null || context.isEmpty()) {
+            MDC.clear();
+        } else {
+            MDC.setContextMap(context);
+        }
     }
 
     /**

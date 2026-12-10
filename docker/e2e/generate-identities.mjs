@@ -11,7 +11,7 @@
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { SPEC_IDS, SPEC_PASSWORD } from '../../aran-web/e2e/stack/spec-ids.mjs';
+import { SECOND_PEOPLE, SPEC_IDS, SPEC_PASSWORD } from '../../aran-web/e2e/stack/spec-ids.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '../..');
@@ -19,6 +19,14 @@ const REPO = path.resolve(HERE, '../..');
 const pad12 = (n) => String(n).padStart(12, '0');
 const tenantId = (i) => `0000000e-2e00-0000-0000-${pad12(i + 1)}`;
 const userId = (i) => `0000000e-2e00-0001-0000-${pad12(i + 1)}`;
+const secondUserId = (i) => `0000000e-2e00-0002-0000-${pad12(i + 1)}`;
+// A second person is a MEMBER of its spec's tenant, with no platform role: an owner or a platform
+// admin would read every project, and the spec that needs one is about who may not.
+const second = SECOND_PEOPLE.map((specId) => {
+  const i = SPEC_IDS.indexOf(specId);
+  if (i < 0) throw new Error(`second person for unknown spec id: ${specId}`);
+  return { specId, i };
+});
 
 // ---- realm -----------------------------------------------------------------
 // Derived from the dev realm so client scopes and protocol mappers stay
@@ -67,6 +75,18 @@ base.users = [
     credentials: [{ type: 'password', value: SPEC_PASSWORD, temporary: false }],
     realmRoles: ['platform-admin'],
   })),
+  ...second.map(({ specId, i }) => ({
+    id: secondUserId(i),
+    username: `e2e-${specId}-member`,
+    enabled: true,
+    emailVerified: true,
+    email: `e2e-${specId}-member@example.com`,
+    firstName: `E2E ${specId.toUpperCase()}`,
+    lastName: 'Member',
+    attributes: { tenant_id: [tenantId(i)] },
+    credentials: [{ type: 'password', value: SPEC_PASSWORD, temporary: false }],
+    realmRoles: [],
+  })),
 ];
 
 mkdirSync(path.join(REPO, 'docker/e2e'), { recursive: true });
@@ -79,10 +99,19 @@ writeFileSync(
 const tenants = SPEC_IDS.map((s, i) => `  ('${tenantId(i)}', 'e2e-${s}', 'E2E ${s.toUpperCase()}')`);
 // max_projects_override lifts the FREE default of 3 so wide scenarios are safe.
 const licenses = SPEC_IDS.map((_, i) => `  ('${tenantId(i)}', 'FREE', 'ACTIVE', 50)`);
-const users = SPEC_IDS.map(
-  (s, i) => `  ('${userId(i)}', '${userId(i)}', 'e2e-${s}@example.com', 'E2E ${s.toUpperCase()} Runner', NOW())`,
-);
-const memberships = SPEC_IDS.map((_, i) => `  ('${userId(i)}', '${tenantId(i)}', 'OWNER')`);
+const users = [
+  ...SPEC_IDS.map(
+    (s, i) => `  ('${userId(i)}', '${userId(i)}', 'e2e-${s}@example.com', 'E2E ${s.toUpperCase()} Runner', NOW())`,
+  ),
+  ...second.map(
+    ({ specId: s, i }) =>
+      `  ('${secondUserId(i)}', '${secondUserId(i)}', 'e2e-${s}-member@example.com', 'E2E ${s.toUpperCase()} Member', NOW())`,
+  ),
+];
+const memberships = [
+  ...SPEC_IDS.map((_, i) => `  ('${userId(i)}', '${tenantId(i)}', 'OWNER')`),
+  ...second.map(({ i }) => `  ('${secondUserId(i)}', '${tenantId(i)}', 'MEMBER')`),
+];
 
 const sql = `-- ===========================================================================
 --  V4__seed_e2e_data.sql — Playwright end-to-end seed data
@@ -128,4 +157,4 @@ const seedDir = path.join(
 mkdirSync(seedDir, { recursive: true });
 writeFileSync(path.join(seedDir, 'V4__seed_e2e_data.sql'), sql);
 
-console.log(`generated realm + seed for ${SPEC_IDS.length} spec identities`);
+console.log(`generated realm + seed for ${SPEC_IDS.length} spec identities and ${second.length} second people`);

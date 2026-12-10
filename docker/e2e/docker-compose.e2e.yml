@@ -68,7 +68,7 @@ services:
     volumes:
       - garage-meta:/var/lib/garage/meta
       - garage-data:/var/lib/garage/data
-      - ./garage.toml:/etc/garage.toml:ro
+      - ../../aran-lake/docker/garage/garage.toml:/etc/garage.toml:ro
     healthcheck:
       test: ["CMD", "/garage", "status"]
       interval: 5s
@@ -86,7 +86,7 @@ services:
         condition: service_healthy
     volumes:
       - ../../aran-lake/docker/garage/init.sh:/init.sh:ro
-      - ./garage.toml:/etc/garage.toml:ro
+      - ../../aran-lake/docker/garage/garage.toml:/etc/garage.toml:ro
       - garage-meta:/var/lib/garage/meta:ro
     entrypoint: ["/bin/sh", "/init.sh"]
     restart: "no"

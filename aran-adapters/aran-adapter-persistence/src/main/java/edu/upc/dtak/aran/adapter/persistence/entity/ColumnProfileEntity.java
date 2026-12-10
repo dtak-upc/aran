@@ -34,7 +34,7 @@ import lombok.Setter;
 @Setter
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
 @AllArgsConstructor
-public class ColumnProfileEntity {
+public class ColumnProfileEntity implements TenantOwned {
 
     @Id
     @Column(nullable = false, updatable = false)
@@ -132,13 +132,14 @@ public class ColumnProfileEntity {
     @Column(name = "common_values_soundex", columnDefinition = "TEXT")
     private String commonValuesSoundex;
 
-    // V31 (Phase 3B): what this row profiled — "SNAPSHOT" or "WRAPPER_OUTPUT". NOT NULL with a
-    // DEFAULT 'SNAPSHOT' at the DB level (every pre-3B row profiled a snapshot); see
+    // V31 (Phase 3B): what this row profiled — one of ColumnProfile's SUBJECT_* values. NOT NULL
+    // with a DEFAULT 'SNAPSHOT' at the DB level (every pre-3B row profiled a snapshot); see
     // ColumnProfile's javadoc for the full discriminator contract.
     @Column(name = "subject", nullable = false, length = 24)
     private String subject;
 
-    // The source class this row profiles when subject = "WRAPPER_OUTPUT"; null for SNAPSHOT rows.
+    // The source class a WRAPPER_OUTPUT or FEDERATED_LIVE row profiles; null for SNAPSHOT and
+    // HARVESTED rows.
     @Column(name = "class_iri", length = 512)
     private String classIri;
 

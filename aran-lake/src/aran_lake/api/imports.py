@@ -95,7 +95,6 @@ class ImportJobResponse(BaseModel):
     "/imports",
     response_model=ImportJobResponse,
     status_code=status.HTTP_202_ACCEPTED,
-    dependencies=[Depends(require_bearer)],
 )
 async def create_import(
     body: ImportRequest,
@@ -125,18 +124,10 @@ async def create_import(
         session, tenant_id=tenant_id, dataset_id=body.dataset_id,
     )
 
-    if body.source.kind == "postgres":
-        job_type = "import.from_postgres"
-    else:  # pragma: no cover - Literal narrows this
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"unknown source kind: {body.source.kind}",
-        )
-
     job = await repo.create_job(
         session,
         tenant_id=tenant_id,
-        job_type=job_type,
+        job_type=f"import.from_{body.source.kind}",
         payload=body.model_dump(mode="json"),
         created_by=actor_id,
         created_by_caller=caller.caller_id,

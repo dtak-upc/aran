@@ -1,4 +1,4 @@
-import type { DriftImpact, DriftReport, DriftSeverity, SchemaChange } from '../services/types'
+import type { Dataset, DriftImpact, DriftReport, DriftSeverity, SchemaChange } from '../services/types'
 
 /**
  * Reading a drift report: what it says, and what the button should therefore do.
@@ -91,7 +91,7 @@ export function decide(report: DriftReport): DriftDecision {
   if (worst === 'BREAKING') {
     return {
       action: 'review',
-      reason: `${countOf(report, 'BREAKING')} change(s) would break mappings already compiled into the active schema.`,
+      reason: `${countOf(report, 'BREAKING')} change(s) would break alignments already compiled into the active schema.`,
     }
   }
   return {
@@ -109,14 +109,10 @@ export function kindLabel(change: SchemaChange): string {
     case 'COLUMN_ADDED': return 'column added'
     case 'COLUMN_REMOVED': return 'column removed'
     case 'COLUMN_RENAMED': return 'column renamed'
+    case 'COLUMN_IRI_CHANGED': return 'identifier changed'
     case 'TYPE_CHANGED': return 'type changed'
     case 'FORMAT_CHANGED': return 'format changed'
   }
-}
-
-/** Confidence as a percentage string, or null when the change is not a proposal. */
-export function confidenceLabel(change: SchemaChange): string | null {
-  return change.confidence === null ? null : `${Math.round(change.confidence * 100)}% confident`
 }
 
 /**
@@ -129,4 +125,23 @@ export function confidenceLabel(change: SchemaChange): string | null {
  */
 export function statusAfterDriftCheck<S extends string | undefined>(status: S, report: DriftReport): S | 'DRIFTED' {
   return countOf(report, 'BREAKING') > 0 ? 'DRIFTED' : status
+}
+
+/**
+ * Whether a new version is held for review on this dataset (J2-F23, V50). When one is, a drift
+ * check reads the HELD version's bytes (`GET …/drift`), so nothing but the review — apply that
+ * version or discard it — may follow the check: a plain re-bootstrap would re-read the copy the
+ * dataset serves, a different file from the one just checked (C3 review).
+ */
+export function hasHeldVersion(dataset: Pick<Dataset, 'pendingVersion'>): boolean {
+  return dataset.pendingVersion != null
+}
+
+/**
+ * Whether a decision waits on this dataset: its schema drifted, or a new version is held. Either
+ * way "Review changes" is offered from its row, whatever status the row reads — a held version
+ * with no way to reach it is a decision nobody can take.
+ */
+export function awaitsReview(dataset: Pick<Dataset, 'bootstrapStatus' | 'pendingVersion'>): boolean {
+  return dataset.bootstrapStatus === 'DRIFTED' || hasHeldVersion(dataset)
 }

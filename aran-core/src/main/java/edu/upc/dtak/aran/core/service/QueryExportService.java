@@ -75,14 +75,16 @@ public class QueryExportService {
     }
 
     /**
-     * Execute {@code oql} with no row cap and write the whole result to a temp file.
+     * Execute {@code oql} over the project's live schema with no row cap and write the whole
+     * result to a temp file. The caller has checked that the project is readable.
      *
      * @param format {@code CSV} or {@code PARQUET}; anything else is rejected
-     * @throws IllegalArgumentException on an empty query, an unknown format, or a query the engine
-     *                                  refuses — the message is the engine's own, so a bad column
-     *                                  name reads the same here as it does in the workbench
+     * @throws IllegalArgumentException on an empty query or an unknown format
+     * @throws QueryFailedException     when the engine fails the query, with its code, sentence and
+     *                                  detail, so a bad column name reads the same here as it does
+     *                                  in the workbench
      */
-    public Export export(TenantContext tenant, @Nullable UUID actor, String oql, String format) {
+    public Export export(TenantContext tenant, UUID projectId, @Nullable UUID actor, String oql, String format) {
         if (oql == null || oql.isBlank()) {
             throw new IllegalArgumentException("OQL query is empty.");
         }
@@ -96,18 +98,24 @@ public class QueryExportService {
         // over completed exports, so the request that crosses the line still finishes — a
         // truncated parquet a client cannot distinguish from a whole one is worse than one byte
         // over budget.
-        licenses.requireWithinEgressLimit(UUID.fromString(tenant.value()));
+        licenses.requireWithinEgressLimit(tenant.uuid());
 
         long started = System.currentTimeMillis();
         Map<String, String> params = new LinkedHashMap<>();
         params.put("oql", oql);
         params.put("format", normalised);
+        params.put("projectId", projectId.toString());
         OperatorResult result = orchestrator.execute("query-engine",
                 new OperatorRequest(tenant.value(), actor, "materialize-oql", params));
 
+        DependencyUnavailableException outage = DependencyUnavailableException.fromFailure(result);
+        if (outage != null) {
+            throw outage;
+        }
         if (!result.success()) {
-            throw new IllegalArgumentException(result.errorMessage() != null
-                    ? result.errorMessage() : "export failed");
+            // The engine's code and detail, as the workbench's run gets them: a 400 told every
+            // client the query was wrong, even when the server had failed.
+            throw QueryFailedException.of(result);
         }
         String path = result.data().get("path");
         if (path == null || path.isBlank()) {
@@ -117,7 +125,7 @@ public class QueryExportService {
 
         // Attributed to the caller, which is the whole point of recording it: this is the
         // uncapped path, so it is where a runaway export shows up.
-        usage.record(UUID.fromString(tenant.value()), actor,
+        usage.record(tenant.uuid(), actor,
                 edu.upc.dtak.aran.core.domain.UsageKind.EXPORT,
                 System.currentTimeMillis() - started, rowCount, sizeOrNull(Path.of(path)));
 

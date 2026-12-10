@@ -22,6 +22,9 @@ export interface TourDefinition {
   /** What a user with an empty workspace can do on this page — the first thing a scenario tour
    *  tells anyone who is not the demo user (UI audit J1-F12). Required when `scenario` is set. */
   emptyStart?: string;
+  /** What replaces the scenario for a person with no project yet: five steps about a demo world
+   *  teach nothing they can act on, while the setup checklist does. */
+  emptyWorkspaceSteps?: DriveStep[];
 }
 
 export const SCENARIO_NOTE_TITLE = 'This tour follows the demo scenario';
@@ -32,8 +35,9 @@ export const SCENARIO_NOTE_TITLE = 'This tour follows the demo scenario';
  * own tiles reading 00 is not read as a claim about their workspace — and what an empty
  * workspace can do on this page.
  */
-export function tourSteps(tour: TourDefinition, opts: { demo: boolean }): DriveStep[] {
+export function tourSteps(tour: TourDefinition, opts: { demo: boolean; emptyWorkspace?: boolean }): DriveStep[] {
   if (opts.demo || !tour.scenario) return tour.steps;
+  if (opts.emptyWorkspace && tour.emptyWorkspaceSteps) return tour.emptyWorkspaceSteps;
   return [
     {
       popover: {
@@ -70,7 +74,16 @@ export const TOURS: Record<string, TourDefinition> = {
   '/dashboard': {
     id: 'dashboard',
     scenario: true,
-    emptyStart: 'On an empty workspace, start with a project: Projects → new project. Repositories, datasets and alignments all hang off it.',
+    emptyStart: 'On an empty workspace, start with a project: Projects › Create project. Repositories, datasets and alignments all hang off it.',
+    emptyWorkspaceSteps: [
+      {
+        element: '#tour-dashboard-setup',
+        popover: {
+          title: 'Set up your workspace',
+          description: 'Follow the steps in Set up your workspace. Each card opens the screen that does it, and the highlighted card is the next one.',
+        },
+      },
+    ],
     steps: [
       {
         popover: {
@@ -89,8 +102,8 @@ export const TOURS: Record<string, TourDefinition> = {
       {
         element: '#tour-dashboard-activity',
         popover: {
-          title: 'Activity feed',
-          description: 'Every step this tour covers already happened once: sources registered, an alignment accepted, a schema promoted. Recreate any of it yourself — nothing here is fixed.',
+          title: 'Needs attention and recent activity',
+          description: 'Above the projects, Needs attention lists anything failed or waiting — each row links to its fix. Recent activity is the log in sentences: who did what, and when. Every step this tour covers already happened once; recreate any of it yourself — nothing here is fixed.',
         },
       },
       {
@@ -102,16 +115,44 @@ export const TOURS: Record<string, TourDefinition> = {
     ],
   },
 
+  '/activity': {
+    id: 'activity',
+    scenario: true,
+    emptyStart: 'Nothing shows until something is recorded: create a project, add a member or promote a schema, then come back.',
+    steps: [
+      {
+        element: '#tour-activity-filters',
+        popover: {
+          title: 'Find what happened',
+          description: 'Filter by kind, person, project and date. The filters live in the address, so "what did Marta do last week?" is a link you can send. The search box looks only at the events already loaded, and says so.',
+        },
+      },
+      {
+        element: '#tour-activity-list',
+        popover: {
+          title: 'Every line is a sentence',
+          description: 'Who did what to whom, in your time zone — hover a time for UTC. Names link to the project, schema version or worksheet they are about, and the action identifier, shown when you hover a line, is what the CSV export carries. Older events load on request.',
+        },
+      },
+      {
+        popover: {
+          title: 'What is, and is not, recorded',
+          description: 'Promotes, member and role changes, API tokens, projects and worksheets are recorded; creating or deleting datasets and products, compiles and refreshes are not yet, so a missing line does not mean it did not happen. Owners read the whole organization, members the lines of their projects.',
+        },
+      },
+    ],
+  },
+
   '/projects': {
     id: 'projects',
     scenario: true,
-    emptyStart: 'On an empty workspace this is the first step: create a project with "new project".',
+    emptyStart: 'On an empty workspace this is the first step: create a project with "Create project".',
     steps: [
       {
         element: '#tour-projects-header',
         popover: {
           title: 'Projects',
-          description: 'A project is a workspace where you integrate a set of data sources into one unified schema. This tour\'s scenario lives in "Research Publications".',
+          description: 'A project is where you integrate a set of data sources into one unified schema. This tour\'s scenario lives in "Research Publications".',
         },
       },
       {
@@ -174,7 +215,7 @@ export const TOURS: Record<string, TourDefinition> = {
       {
         element: '#tour-datasets-new',
         popover: {
-          title: 'Register a dataset',
+          title: 'Add datasets',
           description: 'Pick a file or table from a registered repository. Aran parses its structure, snapshots it into the lake (unless the table is read live), and profiles its columns — cardinality, uniqueness, common values — feeding the join-discovery step two pages from now. (Registering and re-profiling are disabled for this read-only demo account; the three datasets below are already bootstrapped and profiled.)',
         },
       },
@@ -183,13 +224,13 @@ export const TOURS: Record<string, TourDefinition> = {
         popover: {
           title: 'Open any dataset',
           description:
-            'Click acm_papers.csv to see its five columns (paper_id, title, year, venue, author_id), the generated wrapper SQL that normalises it, and a live preview — the detail panel every dataset gets.',
+            'Click acm_papers.csv to see its five columns (paper_id, title, year, venue, author_id), the generated wrapper SQL that normalizes it, and a live preview — the detail panel every dataset gets.',
         },
       },
       {
         popover: {
           title: 'Next: Alignments',
-          description: 'All three sources are bootstrapped. Head to Alignments to align their concepts into one global schema.',
+          description: 'All three sources are bootstrapped. Head to Alignments to align their concepts into one integrated schema.',
         },
       },
     ],
@@ -204,7 +245,7 @@ export const TOURS: Record<string, TourDefinition> = {
         popover: {
           title: 'Schema integration',
           description:
-            'Where separate source schemas become one global schema (GAV — global-as-view). ACM\'s "Paper" and Semantic Scholar\'s "Paper" both become IPaper; Researcher Profiles becomes Int_researchers. You align equivalent concepts across two sources, then integrate.',
+            'Where separate source schemas become one integrated schema. ACM\'s "Paper" and Semantic Scholar\'s "Paper" both become IPaper; Researcher Profiles becomes Int_researchers. You align equivalent concepts across two sources, then integrate.',
         },
       },
       {
@@ -218,7 +259,7 @@ export const TOURS: Record<string, TourDefinition> = {
         element: '#tour-align-right',
         popover: {
           title: 'Right source',
-          description: 'And the second — Researcher Profiles. Both graphs render side by side so you can click matching properties (e.g. ACM\'s author_id and Researcher Profiles\' researcher_id) and correspond them by hand.',
+          description: 'And the second — Researcher Profiles. Both schemas show side by side, each as a graph or as a list you can search and pick from with the keyboard, so you can match properties (e.g. ACM\'s author_id and Researcher Profiles\' researcher_id) by hand. Choosing a dataset only browses it: "Enroll in model" (or the Enroll stage) is what puts it in the next rebuild.',
         },
       },
       {
@@ -232,17 +273,17 @@ export const TOURS: Record<string, TourDefinition> = {
       {
         element: '#tour-align-suggestions',
         popover: {
-          title: 'Review queue',
+          title: 'Review',
           description:
-            'Not every suggestion is accepted automatically. This scenario has one still pending: venue ↔ affiliation, a plausible-looking but low-confidence match — normally you would accept or reject it here. (Both are disabled for this read-only demo account, so it stays pending for the next person to look at.)',
+            'Not every suggestion is accepted automatically. The Review stage lists each one with its evidence — the dataset and column on both sides, each method\'s score, and for a join the trust tier it enters at — and accepts or rejects them in bulk, with a reason kept on each. This scenario has one still pending: venue ↔ affiliation, a plausible-looking but low-confidence match. (Deciding is disabled for this read-only demo account, so it stays pending for the next person to look at.)',
         },
       },
       {
         element: '#tour-align-integrate',
         popover: {
-          title: 'Integrate',
+          title: 'Compile · Promote',
           description:
-            'Commit the accepted alignments into the global schema. This compiles an integration run — a draft graph with IPaper (unioning ACM + Semantic Scholar) and Int_researchers, joined by hasAuthor — which you then promote to a schema version. (Compiling is disabled for this read-only demo account — v2, on the Versions page, is what this step already produced.)',
+            'First a check says what a rebuild would produce — the integrated classes under the names queries use, and any alignment that would be left out and why — without writing anything. Then compile the accepted alignments into a draft (IPaper unioning ACM + Semantic Scholar, and Int_researchers, joined by hasAuthor), see what it changes against the active schema, and promote it. (Compiling is disabled for this read-only demo account — v2, on the Versions page, is what this step already produced.)',
         },
       },
       {
@@ -263,7 +304,7 @@ export const TOURS: Record<string, TourDefinition> = {
         popover: {
           title: 'Schema versions',
           description:
-            'Every promotion of an integration model creates an immutable version of the global schema. Nothing overwrites history — v1 was IPaper alone (ACM + Semantic Scholar); v2 added Int_researchers and the hasAuthor join. Old versions can be compared and restored; only the ACTIVE one is queried. MATERIALIZED products keep serving their snapshot and turn STALE after a promotion; VIRTUAL ones follow the active version.',
+            'Every compile of an integration model creates an immutable version of its project\'s schema (each project numbers its own), and a promote makes it the active one. Nothing overwrites history — v1 was IPaper alone (ACM + Semantic Scholar); v2 added Int_researchers and the hasAuthor join. Old versions can be compared and restored; only the ACTIVE one is queried. MATERIALIZED products keep serving their snapshot and turn STALE after a promotion; VIRTUAL ones follow the active version.',
         },
       },
       {
@@ -286,7 +327,7 @@ export const TOURS: Record<string, TourDefinition> = {
   '/oql': {
     id: 'oql',
     scenario: true,
-    emptyStart: 'On an empty workspace, queries have nothing to run against until a schema version is promoted — Run then answers that no schema is active.',
+    emptyStart: 'On an empty workspace, queries have nothing to run against until a schema version is promoted: the result area lists the three steps to one, and Run answers that no schema is active.',
     steps: [
       {
         popover: {
@@ -300,7 +341,7 @@ export const TOURS: Record<string, TourDefinition> = {
         popover: {
           title: 'Write OQL',
           description:
-            'Try: SELECT IPaper.title, Int_researchers.full_name FROM IPaper -[hasAuthor]-> Int_researchers WHERE Int_researchers.affiliation = \'UPC\' — a multi-hop join across two sources, expressed as one arrow. ⌘space suggests what exists in the active schema version.',
+            'Try: SELECT IPaper.title, Int_researchers.full_name FROM IPaper -[hasAuthor]-> Int_researchers WHERE Int_researchers.affiliation = \'UPC\' — a multi-hop join across two sources, expressed as one arrow. Ctrl+Space suggests what exists in the active schema version; after Class. and -[ suggestions open by themselves.',
         },
       },
       {
@@ -308,7 +349,23 @@ export const TOURS: Record<string, TourDefinition> = {
         popover: {
           title: 'Run it',
           description:
-            'The planner optimises the query, rewrites it to SQL over the underlying int_ views, and executes it — pulling rows from both ACM and Semantic Scholar\'s union, joined against Researcher Profiles. Use "explain" first to inspect the generated plan and SQL before running.',
+            'The planner optimizes the query, rewrites it to SQL over the underlying int_ views, and executes it — pulling rows from both ACM and Semantic Scholar\'s union, joined against Researcher Profiles. Use "explain" first to inspect the generated plan and SQL before running.',
+        },
+      },
+      {
+        element: '#tour-oql-results',
+        popover: {
+          title: 'Results, Chart, Plan, Sources read',
+          description:
+            'Every action on a result — the next page, export, save as data product — runs the query that produced it, even after you edit the editor; the result says when the editor has moved on. Plan shows how the optimizer planned it; Sources read shows which datasets it read, live or from Aran\'s copy, and why.',
+        },
+      },
+      {
+        element: '#tour-oql-schema',
+        popover: {
+          title: 'Schema: list and map',
+          description:
+            'Every class with its typed properties and an estimated row count ("~55 est." comes from column profiles — it is not a count), the joins with their trust tier (a hypothesis join can multiply rows), and a Map whose path tool writes the FROM path between two classes. Click a name to write it at the caret.',
         },
       },
       {
@@ -357,6 +414,19 @@ export const TOURS: Record<string, TourDefinition> = {
     ],
   },
 
+  '/classes': {
+    id: 'classes',
+    steps: [
+      {
+        popover: {
+          title: 'Integrated classes',
+          description:
+            'The classes of the active schema version — what OQL names. Each one\'s page says what feeds it (its source datasets, how each is read and how old its copy is), its properties and joins, and which data products read it, so you can see what a change to it would reach before you make it. Preview queries its sources only when you ask.',
+        },
+      },
+    ],
+  },
+
   '/tenants': {
     id: 'tenants',
     steps: [
@@ -376,7 +446,13 @@ export const TOURS: Record<string, TourDefinition> = {
  * (`/datasets/:datasetId` is DatasetsListView with the detail open). Steps whose anchor the
  * detail hides are dropped by TutorialManager's `resolvableSteps`.
  */
-const DETAIL_ROUTE_PARENTS: Array<[RegExp, string]> = [[/^\/datasets\/[^/]+$/, '/datasets']];
+const DETAIL_ROUTE_PARENTS: Array<[RegExp, string]> = [
+  [/^\/datasets\/[^/]+$/, '/datasets'],
+  // A product's own page (UI Tier C1) is ProductsView with the product open.
+  [/^\/products\/[^/]+$/, '/products'],
+  [/^\/classes\/[^/]+$/, '/classes'],
+  [/^\/repositories\/[^/]+$/, '/repositories'],
+];
 
 export function tourForPath(pathname: string): TourDefinition | null {
   const exact = TOURS[pathname];
@@ -388,7 +464,7 @@ export function tourForPath(pathname: string): TourDefinition | null {
 /** Every anchor id referenced by any tour, without the leading `#`. */
 export function tourAnchorIds(): string[] {
   return Object.values(TOURS)
-    .flatMap((tour) => tour.steps)
+    .flatMap((tour) => [...tour.steps, ...(tour.emptyWorkspaceSteps ?? [])])
     .map((step) => step.element)
     .filter((element): element is string => typeof element === 'string')
     .map((selector) => selector.replace(/^#/, ''));

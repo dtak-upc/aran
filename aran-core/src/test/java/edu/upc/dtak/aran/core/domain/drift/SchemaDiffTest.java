@@ -187,4 +187,89 @@ class SchemaDiffTest {
         assertThat(SchemaDiff.nameSimilarity("venue", "conference")).isBetween(0.0, 1.0);
         assertThat(SchemaDiff.nameSimilarity("year", "year_published")).isGreaterThan(0.0);
     }
+
+    // ── identifiers minted by position ─────────────────────────────────────
+
+    /** A CSV class whose columns are given as sourceRef, fragment pairs, as bootstrap mints them. */
+    private static SchemaFingerprint minted(String className, String... refAndFragment) {
+        String classIri = BASE + className;
+        List<SchemaFingerprint.PropertyShape> props = new java.util.ArrayList<>();
+        for (int i = 0; i < refAndFragment.length; i += 2) {
+            props.add(new SchemaFingerprint.PropertyShape(classIri + "/" + refAndFragment[i + 1],
+                    refAndFragment[i], refAndFragment[i], "http://www.w3.org/2001/XMLSchema#string"));
+        }
+        return new SchemaFingerprint(DS,
+                List.of(new SchemaFingerprint.ClassShape(classIri, "CSV", "row", props)));
+    }
+
+    @Test
+    @DisplayName("two colliding names that swap places: each column's identifier moved, and both are reported")
+    void collidingNamesSwapped() {
+        List<SchemaChange> changes = SchemaDiff.between(
+                minted("t", "Город", "_____", "Улица", "______2"),
+                minted("t", "Улица", "_____", "Город", "______2"));
+
+        assertThat(changes).hasSize(2).allSatisfy(c -> {
+            assertThat(c.kind()).isEqualTo(SchemaChangeKind.COLUMN_IRI_CHANGED);
+            assertThat(c.replacementIri()).isNull();
+        });
+        assertThat(changes).anySatisfy(c -> {
+            assertThat(c.propertyIri()).isEqualTo(BASE + "t/_____");
+            assertThat(c.before()).isEqualTo("_____");
+            assertThat(c.after()).isEqualTo("______2");
+            assertThat(c.detail()).contains("'Город'").contains("'______2'").contains("'_____'");
+        });
+    }
+
+    @Test
+    @DisplayName("a column removed in front of colliding names moves the identifiers of those after it")
+    void removalInFrontOfCollidingNames() {
+        List<SchemaChange> changes = SchemaDiff.between(
+                minted("t", "姓名", "__", "性别", "___2", "年龄", "___3"),
+                minted("t", "性别", "__", "年龄", "___2"));
+
+        assertThat(changes).extracting(SchemaChange::kind).containsExactlyInAnyOrder(
+                SchemaChangeKind.COLUMN_REMOVED,
+                SchemaChangeKind.COLUMN_IRI_CHANGED, SchemaChangeKind.COLUMN_IRI_CHANGED);
+        assertThat(changes).filteredOn(c -> c.kind() == SchemaChangeKind.COLUMN_IRI_CHANGED)
+                .extracting(SchemaChange::propertyIri)
+                .containsExactlyInAnyOrder(BASE + "t/___2", BASE + "t/___3");
+    }
+
+    @Test
+    @DisplayName("a column inserted in front of a colliding name moves that name's identifier")
+    void insertionInFrontOfCollidingName() {
+        List<SchemaChange> changes = SchemaDiff.between(
+                minted("t", "姓名", "__"),
+                minted("t", "编号", "__", "姓名", "___2"));
+
+        assertThat(changes).extracting(SchemaChange::kind).containsExactlyInAnyOrder(
+                SchemaChangeKind.COLUMN_ADDED, SchemaChangeKind.COLUMN_IRI_CHANGED);
+    }
+
+    @Test
+    @DisplayName("a re-minted class IRI is one change: suffixed columns under it are not reported as moved")
+    void classRenameDoesNotMoveColumns() {
+        List<SchemaChange> changes = SchemaDiff.between(
+                minted("papers", "Город", "_____", "Улица", "______2"),
+                minted("publications", "Город", "_____", "Улица", "______2"));
+
+        assertThat(changes).singleElement()
+                .extracting(SchemaChange::kind).isEqualTo(SchemaChangeKind.CLASS_IRI_CHANGED);
+    }
+
+    @Test
+    @DisplayName("a moved identifier whose type also changed is reported both ways")
+    void movedAndRetyped() {
+        SchemaFingerprint before = minted("t", "a b", "a_b", "a_b", "a_b_2");
+        String classIri = BASE + "t";
+        SchemaFingerprint after = new SchemaFingerprint(DS, List.of(new SchemaFingerprint.ClassShape(
+                classIri, "CSV", "row", List.of(
+                        new SchemaFingerprint.PropertyShape(classIri + "/a_b", "a_b", "a_b",
+                                "http://www.w3.org/2001/XMLSchema#integer")))));
+
+        assertThat(SchemaDiff.between(before, after)).extracting(SchemaChange::kind)
+                .containsExactlyInAnyOrder(SchemaChangeKind.COLUMN_REMOVED,
+                        SchemaChangeKind.COLUMN_IRI_CHANGED, SchemaChangeKind.TYPE_CHANGED);
+    }
 }

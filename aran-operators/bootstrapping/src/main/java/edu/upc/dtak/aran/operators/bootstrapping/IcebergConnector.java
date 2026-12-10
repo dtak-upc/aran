@@ -12,8 +12,6 @@ import java.util.Optional;
 import org.apache.jena.rdf.model.Model;
 import org.apache.jena.rdf.model.ModelFactory;
 import org.apache.jena.rdf.model.Resource;
-import org.apache.jena.vocabulary.RDF;
-import org.apache.jena.vocabulary.RDFS;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.springframework.stereotype.Component;
@@ -72,29 +70,19 @@ public final class IcebergConnector implements SourceConnector {
         }
 
         Model model = ModelFactory.createDefaultModel();
-        String classIri = BootstrapEngine.sourceClassIri(source.datasetId(), source.datasetName());
-        Resource cls = model.createResource(classIri);
-        model.add(cls, RDF.type, RDFS.Class);
-        model.add(cls, RDFS.label, source.datasetName());
         // No lake snapshot — the table is read where it lives. The table identifier goes in the
         // iterator slot exactly as JdbcBootstrap puts the table name there: for a non-file source
         // the iterator is the specific relation to read.
-        WrapperVocab.attachClassWrapper(model, cls, source.datasetId(), "", "ICEBERG",
-                ice.tableIdentifier(), WrapperVocab.Shape.FLAT);
+        Resource cls = SourceGraphs.flatSourceClass(model, source.datasetId(), source.datasetName(),
+                "", "ICEBERG", ice.tableIdentifier());
 
         for (IcebergCatalogClient.IcebergField field : table.fields()) {
             String name = field.name();
             if (name == null || name.isBlank()) {
                 continue;
             }
-            String propIri = BootstrapEngine.sourcePropertyIri(
-                    source.datasetId(), source.datasetName(), name);
-            Resource prop = model.createResource(propIri);
-            model.add(prop, RDF.type, RDF.Property);
-            model.add(prop, RDFS.label, name);
-            model.add(prop, RDFS.domain, cls);
-            model.add(prop, RDFS.range, IcebergTypes.xsdRangeFor(field.type()));
-            model.add(prop, WrapperVocab.SOURCE_REF, name);
+            SourceGraphs.sourceProperty(model, cls, source.datasetId(), source.datasetName(), name,
+                    IcebergTypes.xsdRangeFor(field.type()));
         }
         return new SourceSchema(model);
     }

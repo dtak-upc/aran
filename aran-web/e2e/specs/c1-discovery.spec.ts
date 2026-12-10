@@ -20,9 +20,10 @@ test.use(specUser('c1'));
  * still read off `workbench.waitForCatalogClasses()` rather than hardcoded,
  * matching B1's own reasoning for doing so.
  *
- * Relationship name: `handleAcceptCandidates` (AlignmentsView.tsx) packs only
- * `cand.label` — no `|relationship|direction` suffix, unlike a manually typed
- * alignment (see B1's explicit `relationship: 'hasAuthor'`). freyja's
+ * Relationship name: `handleAcceptCandidates`
+ * (components/alignments/useJoinDiscovery.ts) packs only `cand.label` — no
+ * `|relationship|direction` suffix, unlike a manually typed alignment (see
+ * B1's explicit `relationship: 'hasAuthor'`). freyja's
  * candidate label is minted by `JoinDiscoveryOperator` as
  * `"join_" + colA + "_" + colB` = `join_author_ref_rid` (`iriA` always comes
  * from `datasetIdA`/left, `iriB` from `datasetIdB`/right — confirmed by

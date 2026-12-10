@@ -2,6 +2,7 @@ package edu.upc.dtak.aran.app.web;
 
 import edu.upc.dtak.aran.app.BaseIntegrationTest;
 import edu.upc.dtak.aran.app.JwtTestHelper;
+import edu.upc.dtak.aran.app.testsupport.TenantSeeder;
 import edu.upc.dtak.aran.core.domain.LicensePlan;
 import edu.upc.dtak.aran.core.domain.Membership;
 import edu.upc.dtak.aran.core.domain.Tenant;
@@ -75,19 +76,15 @@ class PlatformAdminAuthorizationIT extends BaseIntegrationTest {
     @Test
     @DisplayName("a tenant OWNER without the realm role is refused (403) and nothing is created")
     void plainOwnerIsRefused() throws Exception {
-        String suffix = UUID.randomUUID().toString().substring(0, 8);
-        UUID tenantId = UUID.randomUUID();
-        tenants.save(new Tenant(tenantId, "owned-" + suffix, "Owned " + suffix, Instant.now()));
-        licenseAdmin.issueInitialLicense(tenantId, LicensePlan.PRO);
-        String ownerSubject = "owner-" + suffix;
-        User owner = users.save(new User(UUID.randomUUID(), ownerSubject,
-                ownerSubject + "@example.com", "Owner", Instant.now()));
-        tenants.saveMembership(new Membership(
-                UUID.randomUUID(), owner.id(), tenantId, TenantRole.OWNER, Instant.now()));
+        TenantSeeder seeder = new TenantSeeder(tenants, users, licenseAdmin);
+        TenantSeeder.Seeded seeded = seeder.tenant("owned", "Owned", LicensePlan.PRO);
+        String suffix = seeded.suffix();
+        TenantSeeder.Member owner = seeder.member(seeded.tenantId(), "owner-" + suffix, "Owner",
+                TenantRole.OWNER);
 
         String slug = "refused-" + suffix;
         mockMvc.perform(post("/api/admin/tenants")
-                        .with(JwtTestHelper.subject(ownerSubject, tenantId))
+                        .with(owner.as())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(createTenantBody(slug, signedInUserWithoutTenant(suffix))))
                 .andExpect(status().isForbidden());

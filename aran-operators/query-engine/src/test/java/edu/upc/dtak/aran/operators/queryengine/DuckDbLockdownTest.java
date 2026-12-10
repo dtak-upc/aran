@@ -7,6 +7,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -46,11 +47,9 @@ class DuckDbLockdownTest {
     @Test
     @DisplayName("a wrapper's s3:// string literal cannot disable the lockdown (sec-audit F-QUERY-2)")
     void wrapperLiteralCannotSkipLockdown() throws Exception {
-        // The federation signal that skips the lockdown must come from the RESOLVER's src_ read
-        // expression, not from user wrapper text. Here the source is a local CSV and the wrapper
-        // merely PROJECTS an s3:// literal (data) — no external access happens — so the lockdown
-        // must still apply. Before the fix, the literal 's3://' spliced into the w_ view DDL
-        // tripped the federation substring test and dropped the second layer.
+        // Here the source is a local CSV and the wrapper merely PROJECTS an s3:// literal (data).
+        // When a live read skipped the lockdown, that literal spliced into the w_ view DDL tripped
+        // the federation substring test and dropped the second layer.
         Path allowed = Files.createTempDirectory("aran-lockdown-fedlit-");
         Path snapshot = allowed.resolve("snapshot.csv");
         Files.writeString(snapshot, "col\nvisible\n");
@@ -66,6 +65,38 @@ class DuckDbLockdownTest {
             assertThatThrownBy(() -> exec.run(
                     "SELECT * FROM '" + secret.toAbsolutePath() + "'"))
                     .hasMessageContaining("disabled by configuration");
+        } finally {
+            Files.deleteIfExists(secret);
+        }
+    }
+
+    @Test
+    @DisplayName("the wrapper-output cache fill runs under the lockdown: a wrapper reading outside"
+            + " the allowlist caches and serves nothing")
+    void cacheFillRunsUnderTheLockdown() throws Exception {
+        // The wrapper is handed to the executor directly, bypassing the screen that would refuse
+        // it: what is tested is the layer under a screen that was wrong. Filled before the
+        // lockdown, its rows were read unconfined, cached and then served from the cache, which
+        // sits inside the allowlist.
+        Path allowed = Files.createTempDirectory("aran-lockdown-fill-");
+        Path snapshot = allowed.resolve("snapshot.csv");
+        Files.writeString(snapshot, "col\nvisible\n");
+        Path secret = Files.createTempFile("aran-lockdown-fill-secret-", ".csv");
+        Files.writeString(secret, "col\nSHOULD_NOT_BE_READABLE\n");
+
+        String wrapper = "SELECT col FROM read_csv_auto('" + secret.toAbsolutePath() + "')";
+        WrapperOutputCache cache = new WrapperOutputCache(
+                allowed.resolve("wrapper-cache").toString(), 64L << 20);
+        Map<String, WrapperOutputCache.Spec> specs = Map.of(ViewNames.wrapperView("ds", "urn:C"),
+                new WrapperOutputCache.Spec("ds",
+                        WrapperOutputCache.key(UUID.randomUUID(), "snap-1", wrapper, List.of()),
+                        List.of()));
+        try (DuckDbExecutor exec = new DuckDbExecutor(catalogWithWrapper(wrapper), resolving(snapshot))) {
+            // The views bind under the lockdown too, so the wrapper is refused before any fill.
+            assertThatThrownBy(() -> exec.restrictFilesystemTo(List.of(allowed))
+                    .withWrapperOutputCache(cache, specs).prepare())
+                    .hasMessageContaining("disabled by configuration");
+            assertThat(cache.stats().get("entries")).isZero();
         } finally {
             Files.deleteIfExists(secret);
         }
@@ -152,12 +183,8 @@ class DuckDbLockdownTest {
     }
 
     @Test
-    @DisplayName("a federated query is left unlocked — the setting that confines it also cuts it off")
-    void federatedQueriesSkipTheLockdown() {
-        // enable_external_access=false is what confines the filesystem AND what postgres_scan
-        // needs to reach the remote database. One setting, both jobs, so a federated query
-        // cannot have the second layer. lockDown and ensureFederationExtensions must therefore
-        // read the DDL the same way; this pins the predicate they share.
+    @DisplayName("a live read is recognised as one, so the wrapper-output cache never freezes it")
+    void liveReadsAreRecognised() {
         assertThat(DuckDbExecutor.isFederated(List.of(
                 "CREATE OR REPLACE VIEW src_x AS SELECT * FROM postgres_scan('host=db','public','t')")))
                 .isTrue();
@@ -171,12 +198,10 @@ class DuckDbLockdownTest {
     }
 
     @Test
-    @DisplayName("an s3:// read is federated too — httpfs reaches the network, so it cannot be locked down")
+    @DisplayName("an s3:// read is a live read too")
     void objectStorageReadsAreFederated() {
         // The object-storage resolver emits read_parquet('s3://bucket/key') (or read_csv_auto /
-        // read_json_auto). httpfs is external access, exactly like postgres_scan — the same
-        // enable_external_access=false that would confine the filesystem also cuts off the s3 read,
-        // so lockDown must recognise it and skip. A local snapshot path never contains s3://.
+        // read_json_auto). A local snapshot path never contains s3://.
         assertThat(DuckDbExecutor.isFederated(List.of(
                 "CREATE OR REPLACE VIEW src_x AS SELECT * FROM read_parquet('s3://bucket/data.parquet')")))
                 .isTrue();

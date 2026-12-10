@@ -72,6 +72,18 @@ public final class DriftImpactAnalyzer {
             }
             return null;
         }
+        if (change.kind() == SchemaChangeKind.COLUMN_IRI_CHANGED && change.propertyIri() != null) {
+            // The new IRI may be one another column held before, so a mapping naming either
+            // now reads a column it was not made for.
+            String old = change.propertyIri();
+            String moved = old.substring(0, old.lastIndexOf('/') + 1) + change.after();
+            for (String iri : List.of(mapping.sourceIri(), mapping.targetIri())) {
+                if (iri.equals(old) || iri.equals(moved)) {
+                    return iri;
+                }
+            }
+            return null;
+        }
         String target = change.propertyIri() != null ? change.propertyIri() : change.classIri();
         if (mapping.sourceIri().equals(target)) {
             return mapping.sourceIri();
@@ -94,6 +106,12 @@ public final class DriftImpactAnalyzer {
                     ? DriftSeverity.BREAKING
                     : anyPending ? DriftSeverity.WARNING : DriftSeverity.INFO;
 
+            // Whatever the mappings say. A reused identifier silently repoints not only alignments
+            // but auto-promoted integrated properties, data products and saved queries, none of
+            // which a mapping lookup sees. Holding a version nobody depended on costs one click;
+            // not holding one somebody did costs wrong values with no error.
+            case COLUMN_IRI_CHANGED -> DriftSeverity.BREAKING;
+
             // The column is still there and still resolves; only its meaning may have moved.
             case TYPE_CHANGED -> affected.isEmpty() ? DriftSeverity.INFO : DriftSeverity.WARNING;
 
@@ -102,13 +120,22 @@ public final class DriftImpactAnalyzer {
     }
 
     private static String reasonFor(SchemaChange change, List<DriftImpact.AffectedMapping> affected) {
+        if (change.kind() == SchemaChangeKind.COLUMN_IRI_CHANGED) {
+            String moved = "Identifiers moved between columns whose names give the same identifier."
+                    + " Alignments, data products and saved queries that name them will read other"
+                    + " columns: check them after applying, or rename the colliding columns in the"
+                    + " source so each keeps a name of its own.";
+            return affected.isEmpty() ? moved
+                    : affected.size() + (affected.size() == 1 ? " alignment names" : " alignments name")
+                            + " this identifier. " + moved;
+        }
         if (affected.isEmpty()) {
             return switch (change.kind()) {
-                case CLASS_REMOVED -> "No mapping references this class, but a source dropping out of an "
+                case CLASS_REMOVED -> "No alignment references this class, but a source dropping out of an "
                         + "integrated class makes queries return fewer rows without any error.";
-                case COLUMN_ADDED -> "Nothing to repair — this column is available to map when you want it.";
+                case COLUMN_ADDED -> "Nothing to repair — this column is available to align when you want it.";
                 case CLASS_ADDED -> "Nothing to repair — a new class is available to enrol.";
-                default -> "No mapping depends on this.";
+                default -> "No alignment depends on this.";
             };
         }
 
@@ -119,8 +146,8 @@ public final class DriftImpactAnalyzer {
 
         StringBuilder sb = new StringBuilder();
         if (accepted > 0) {
-            sb.append(accepted).append(accepted == 1 ? " accepted mapping" : " accepted mappings")
-                    .append(" depend on this");
+            sb.append(accepted)
+                    .append(accepted == 1 ? " accepted alignment depends on this" : " accepted alignments depend on this");
             if (joins > 0) {
                 sb.append(", ").append(joins == 1 ? "one of which is a join key" : "including " + joins
                                 + " join keys")
@@ -128,11 +155,14 @@ public final class DriftImpactAnalyzer {
             }
             sb.append('.');
         } else {
-            sb.append(affected.size()).append(affected.size() == 1 ? " undecided mapping" : " undecided mappings")
-                    .append(" point here; accepting one would fail.");
+            sb.append(affected.size())
+                    .append(affected.size() == 1
+                            ? " undecided alignment points here; accepting it would fail."
+                            : " undecided alignments point here; accepting one would fail.");
         }
         if (change.replacementIri() != null) {
-            sb.append(" Repairable: the replacement IRI is known.");
+            sb.append(" Repairable: Aran knows the new name and can update ")
+                    .append(affected.size() == 1 ? "the alignment." : "the alignments.");
         }
         return sb.toString();
     }

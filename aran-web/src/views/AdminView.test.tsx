@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { MemoryRouter, Route, Routes } from 'react-router-dom'
-import AdminView, { ActivityHeader, AdminScreen, NotAnOwnerPanel, SystemPanel, TokenRow } from './AdminView'
+import { MemoryRouter } from 'react-router-dom'
+import { ActivityHeader, AdminScreen, AdminUnknownSection, CredentialsPanel, NotAnOwnerPanel, SystemPanel } from './AdminView'
 import { SectionState } from './admin/SectionState'
 import type { AdminTokenSummary, SystemStatus, TenantMember } from '../services/types'
 
@@ -22,6 +22,15 @@ function renderAs(role: 'OWNER' | 'MEMBER' | null, section: Parameters<typeof Ad
   return renderToStaticMarkup(
     <MemoryRouter initialEntries={[`/admin/${section}`]}>
       <AdminScreen section={section} role={role} />
+    </MemoryRouter>,
+  )
+}
+
+/** The routed view at a section that does not exist; the role is passed for the reason above. */
+function renderUnknownAs(role: 'OWNER' | 'MEMBER') {
+  return renderToStaticMarkup(
+    <MemoryRouter initialEntries={['/admin/nope']}>
+      <AdminUnknownSection role={role} />
     </MemoryRouter>,
   )
 }
@@ -51,15 +60,21 @@ describe('AdminView — who may see it (J7-F5)', () => {
     expect(html).toContain('Loading…')
   })
 
-  it('the routed view sends an unknown section to Users rather than an error', () => {
-    const html = renderToStaticMarkup(
-      <MemoryRouter initialEntries={['/admin/nope']}>
-        <Routes>
-          <Route path="/admin/:section" element={<AdminView />} />
-        </Routes>
-      </MemoryRouter>,
-    )
-    expect(html).not.toContain('admin-shell')
+  it('an unknown section says the page is not found, inside Administration with its navigation', () => {
+    const html = renderUnknownAs('OWNER')
+    expect(html).toContain('data-testid="admin-shell"')
+    expect(html).toContain('aria-label="Administration"')
+    expect(html).toContain('Page not found')
+    expect(html).toContain('href="/admin/users"')
+    // Administration has no command palette, so the page does not offer one.
+    expect(html).not.toContain('Ctrl+K')
+  })
+
+  it('a member at an unknown section gets the shell without the owners\' navigation', () => {
+    const html = renderUnknownAs('MEMBER')
+    expect(html).toContain('data-testid="admin-shell"')
+    expect(html).toContain('Page not found')
+    expect(html).not.toContain('aria-label="Administration"')
   })
 })
 
@@ -135,6 +150,13 @@ describe('SystemPanel (J7-F3)', () => {
     expect(renderToStaticMarkup(<SystemPanel status={status} />)).not.toContain('admin-system-down-fuseki')
   })
 
+  it('states the probe rule the backend applies: UP only on a 2xx answer', () => {
+    const html = renderToStaticMarkup(<SystemPanel status={status} />)
+    expect(html).toContain('A component is UP only when its health route answers with a 2xx status.')
+    expect(html).toContain('Any other status, a timeout or a refused connection is DOWN')
+    expect(html).not.toContain('answers at all')
+  })
+
   it('shows no attention block when everything is up', () => {
     const html = renderToStaticMarkup(
       <SystemPanel status={{ ...status, status: 'UP', components: [{ name: 'lake', status: 'UP', details: {} }] }} />,
@@ -162,14 +184,15 @@ describe('ActivityHeader (J7-F1)', () => {
   })
 })
 
-describe('TokenRow (J7-F8)', () => {
+describe('a token row (J7-F8)', () => {
   const token = (overrides: Partial<AdminTokenSummary> = {}): AdminTokenSummary => ({
     id: 'tok-1', userId: 'u-marta', ownerName: 'Marta', name: 'notebook', prefix: 'aran_pat_ab12',
     scope: 'READ', lastUsedAt: null, expiresAt: null, revoked: false, createdAt: '', status: 'active',
     ...overrides,
   })
-  const row = (t: AdminTokenSummary) =>
-    renderToStaticMarkup(<table><tbody><TokenRow token={t} onRevoke={() => {}} /></tbody></table>)
+  const row = (t: AdminTokenSummary) => renderToStaticMarkup(
+    <MemoryRouter><CredentialsPanel tokens={[t]} onChanged={() => {}} /></MemoryRouter>,
+  )
 
   it('offers Revoke on a live token, named for screen readers', () => {
     expect(row(token())).toContain('aria-label="Revoke token notebook held by Marta"')

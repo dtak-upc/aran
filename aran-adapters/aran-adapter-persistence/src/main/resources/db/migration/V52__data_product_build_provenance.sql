@@ -1,0 +1,19 @@
+-- UI Tier D6 (audit J6-F16): what a MATERIALIZED product's last successful build actually read.
+--
+-- The products page said "products over federated datasets materialize from the live source". It
+-- is not always true: placement (Option A) serves a dual-access dataset from its lake copy when an
+-- Every refresh keeps that copy within its bound and a copy is cheaper, and a plan cut short by the
+-- planner's budget was only logged. Neither can be reconstructed afterwards — placement is decided
+-- per query from the plan's own pushed predicates, and the copies and the clock move on — so the
+-- build records them while it knows.
+--
+-- One JSON document, {planning, leaves[]}: each dataset the plan read (live, or from which lake copy
+-- and how old) and the planner's own account. Read whole by the products API and never queried by
+-- field, so it stays text rather than shredded columns (V41's argument for cube_definition).
+--
+-- Nullable, no backfill, like built_against_version_id (V47): a product built before this column
+-- existed has no recorded provenance, and inferring one from today's placement rules would be a
+-- guess presented as a record. NULL also stays the value for a VIRTUAL product (every read
+-- recomputes; no build exists) and one never built. Replaced by each successful build and kept by a
+-- failed refresh, the same lifecycle as the snapshot it describes.
+ALTER TABLE data_product ADD COLUMN build_provenance TEXT;

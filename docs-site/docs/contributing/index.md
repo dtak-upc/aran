@@ -1,7 +1,6 @@
 ---
 title: 'Contributor guide'
-sidebar_label: 'Overview'
-sidebar_position: 0
+sidebar_label: 'Contribute'
 description: 'What a contributor needs to know before the first pull request, and where each rule is enforced.'
 # Diátaxis mode: explanation
 ---
@@ -77,7 +76,7 @@ common filler patterns. See [Writing style](./writing-style.md).
 
 | You are adding | Read |
 | --- | --- |
-| A capability | [Write a new operator](../how-to/write-a-new-operator.md) |
+| A capability | [Write a new operator](./write-a-new-operator.md) |
 | An outbound dependency | A port in `aran-core`, an implementation in an adapter, see [Module layout](./module-layout.md) |
 | A database column | A Flyway migration. Never `ddl-auto` |
 | A frontend wire type | `aran-web/src/services/types.ts`, by hand (see below) |
@@ -93,15 +92,20 @@ backend with nothing detecting it.
 `npm run generate:api` reads the live `/v3/api-docs` and exists for cross-checking
 a contract, not for producing a file to commit.
 
-The documentation site's [API reference](../api/index.md) takes the opposite
+The documentation site's [API reference](../tools/rest-api.md) takes the opposite
 approach: a committed snapshot with a CI drift check, which is what makes a
 generated artefact safe to commit.
 
 ## Pages in this section
 
 - [Module layout and dependency rules](./module-layout.md)
+- [Design rules](./design-rules.md)
 - [Build and test commands](./build-and-test.md)
+- [Docker Compose services](./docker-compose.md)
+- [Extend Aran: writing a new operator](./write-a-new-operator.md)
 - [Comment philosophy](./comment-philosophy.md)
 - [Branching and the merge gate](./branching-and-merge-gate.md)
+- [Cutting a release](./releasing.md)
 - [Running the end-to-end suite](./e2e-suite.md)
+- [Python sidecar security contract](./python-sidecar-security.md)
 - [Writing style](./writing-style.md)

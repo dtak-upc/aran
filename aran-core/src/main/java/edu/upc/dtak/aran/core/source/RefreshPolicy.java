@@ -14,8 +14,8 @@ import org.jspecify.annotations.NullMarked;
  *
  * <p>Meaningful <em>only</em> under {@code MATERIALIZED}. A {@code FEDERATED} source has no copy to
  * remake, so it carries no policy at all rather than carrying a policy that means nothing — which
- * is why this type is not a field on every source, and why {@link Never} is represented by the
- * absence of a refresh record rather than a value in it.
+ * is why this type is not a field on every source, and why "never" is represented by the absence
+ * of a refresh record rather than a value in it.
  *
  * <h2>The continuum</h2>
  *

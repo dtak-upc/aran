@@ -15,7 +15,7 @@ import java.util.UUID;
 /**
  * In-memory {@link JobRepository} for service tests.
  *
- * <p>Filters by tenant on read, the way the real adapter's Hibernate filter does,
+ * <p>Filters by tenant on read, the way the real adapter's tenant predicates do,
  * so a test that leaks across tenants fails here rather than only in the IT.
  * Also keeps every version of every job it is handed, so a test can assert on the
  * <em>sequence</em> of states a job passed through, not just where it ended up.
@@ -33,18 +33,47 @@ public class InMemoryJobRepository implements JobRepository {
     }
 
     @Override
+    public synchronized boolean updateIfLive(TenantContext tenant, Job job) {
+        Job stored = jobs.get(job.id());
+        if (stored == null || !stored.tenantId().toString().equals(tenant.value()) || stored.isTerminal()) {
+            return false;
+        }
+        save(tenant, job);
+        return true;
+    }
+
+    @Override
+    public synchronized List<Job> findLiveCreatedBefore(java.time.Instant cutoff) {
+        return jobs.values().stream()
+                .filter(j -> !j.isTerminal() && j.createdAt().isBefore(cutoff))
+                .toList();
+    }
+
+    @Override
     public synchronized Optional<Job> findById(TenantContext tenant, UUID jobId) {
         return Optional.ofNullable(jobs.get(jobId))
                 .filter(j -> j.tenantId().toString().equals(tenant.value()));
     }
 
     @Override
-    public synchronized List<Job> findRecent(TenantContext tenant, UUID projectId, int limit) {
+    public synchronized List<Job> findRecent(TenantContext tenant, java.util.Collection<UUID> projectIds,
+                                             int limit) {
         return jobs.values().stream()
                 .filter(j -> j.tenantId().toString().equals(tenant.value()))
-                .filter(j -> projectId == null || projectId.equals(j.projectId()))
+                .filter(j -> projectIds.contains(j.projectId()))
                 .sorted(Comparator.comparing(Job::createdAt).reversed())
                 .limit(limit)
+                .toList();
+    }
+
+    @Override
+    public synchronized List<Job> findInFlight(TenantContext tenant, UUID projectId,
+                                               java.util.Collection<String> jobTypes) {
+        return jobs.values().stream()
+                .filter(j -> j.tenantId().toString().equals(tenant.value()))
+                .filter(j -> projectId.equals(j.projectId()) && jobTypes.contains(j.jobType()))
+                .filter(j -> !j.isTerminal())
+                .sorted(Comparator.comparing(Job::createdAt).reversed())
                 .toList();
     }
 

@@ -1,9 +1,9 @@
 package edu.upc.dtak.aran.operators.bootstrapping;
 
 import edu.upc.dtak.aran.core.source.DuckDbS3Config;
+import edu.upc.dtak.aran.core.source.SnapshotFormats;
 import edu.upc.dtak.aran.core.source.SourceDescriptor;
 import edu.upc.dtak.aran.core.util.DuckDbSession;
-import edu.upc.dtak.aran.core.util.Names;
 import java.io.IOException;
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -12,8 +12,6 @@ import java.util.Locale;
 import org.apache.jena.rdf.model.Model;
 import org.apache.jena.rdf.model.ModelFactory;
 import org.apache.jena.rdf.model.Resource;
-import org.apache.jena.vocabulary.RDF;
-import org.apache.jena.vocabulary.RDFS;
 import org.jspecify.annotations.NullMarked;
 
 /**
@@ -26,10 +24,11 @@ import org.jspecify.annotations.NullMarked;
  * ({@link ParquetBootstrap#addColumnsFromDescribe}, {@link ParquetBootstrap#xsdRangeFor}) so a
  * parquet column is typed identically whether it arrives as an upload or as an S3 object.
  *
- * <p><b>Metadata-only.</b> The only statement issued against the object is
- * {@code DESCRIBE SELECT * FROM read_parquet('s3://…') LIMIT 0} (or {@code read_csv_auto}), which
- * returns column names and types and reads no rows — the parquet footer, or DuckDB's bounded CSV
- * sniff sample, never the whole object.
+ * <p><b>One statement.</b> The only statement issued against the object is
+ * {@code DESCRIBE SELECT * FROM <SnapshotFormats.readExpression> LIMIT 0}, which returns column
+ * names and types. For parquet that reads the footer only. A CSV or JSON object is read in full,
+ * because the query path's reader decides types and keys over the whole file and the columns
+ * recorded here must be the ones a query reads.
  *
  * <p><b>Credential hygiene.</b> The {@code CREATE SECRET} statement from {@link DuckDbS3Config}
  * carries the secret key; it is executed on a scratch connection and discarded, and is never logged
@@ -43,11 +42,6 @@ final class ObjectStorageBootstrap {
             throws IOException {
         Model model = ModelFactory.createDefaultModel();
 
-        String classIri = BootstrapEngine.sourceClassIri(datasetId, datasetName);
-        Resource cls = model.createResource(classIri);
-        model.add(cls, RDF.type, RDFS.Class);
-        model.add(cls, RDFS.label, datasetName);
-
         String format = normalizeFormat(obj.format());
         // No lake snapshot — nothing is copied in, the object is read live over httpfs. The object
         // key goes in the iterator slot to locate the object within the bucket, exactly as
@@ -55,12 +49,12 @@ final class ObjectStorageBootstrap {
         // specific relation to read, not a record shape.
         // FLAT whatever the object's format: the columns come from DESCRIBE over the reader, one
         // per top-level field, so even a JSON object is read as a relation here (S4-1).
-        WrapperVocab.attachClassWrapper(model, cls, datasetId, "", format, obj.objectKey(),
-                WrapperVocab.Shape.FLAT);
+        Resource cls = SourceGraphs.flatSourceClass(model, datasetId, datasetName, "", format,
+                obj.objectKey());
 
         DuckDbS3Config s3 = obj.toS3Config();
         String describeSql =
-                "DESCRIBE SELECT * FROM " + readExpression(format, obj.s3Url()) + " LIMIT 0";
+                "DESCRIBE SELECT * FROM " + SnapshotFormats.readExpression(format, obj.s3Url()) + " LIMIT 0";
 
         try (Connection conn = DuckDbSession.open();
              Statement stmt = conn.createStatement()) {
@@ -88,22 +82,6 @@ final class ObjectStorageBootstrap {
             throw new IOException("DuckDB error introspecting object storage: " + e.getMessage(), e);
         }
         return model;
-    }
-
-    /**
-     * The DuckDB read expression for {@code location} by object format. Mirrors the smallest slice of
-     * {@code SnapshotFormats.readExpression} (query-engine) — bootstrapping cannot depend on
-     * query-engine (a source connector must not pull in the Calcite query planner), and
-     * {@code SnapshotFormats} is that module's canonical authority; keep the two in step. Same
-     * approach, and same reason, as {@code ConstraintDiscoveryOperator.readExpressionFor}.
-     */
-    static String readExpression(String format, String location) {
-        String reader = switch (format.toUpperCase(Locale.ROOT)) {
-            case "CSV", "TSV" -> "read_csv_auto";
-            case "PARQUET" -> "read_parquet";
-            default -> "read_json_auto";
-        };
-        return reader + "('" + Names.sqlLiteral(location) + "')";
     }
 
     /**

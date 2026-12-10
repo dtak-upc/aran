@@ -1,12 +1,10 @@
 package edu.upc.dtak.aran.core.service;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import edu.upc.dtak.aran.core.domain.AuditedActor;
 import edu.upc.dtak.aran.core.domain.WrapperSqlValidator;
-import edu.upc.dtak.aran.core.domain.ColumnProfile;
 import edu.upc.dtak.aran.core.domain.DataRepository;
 import edu.upc.dtak.aran.core.domain.DataRepositoryRepository;
 import edu.upc.dtak.aran.core.domain.Dataset;
@@ -25,18 +23,22 @@ import edu.upc.dtak.aran.core.domain.ModelBundle;
 import edu.upc.dtak.aran.core.domain.ModelConstraint;
 import edu.upc.dtak.aran.core.domain.ModelMapping;
 import edu.upc.dtak.aran.core.domain.ModelSource;
-import edu.upc.dtak.aran.core.domain.ProjectRepository;
+import edu.upc.dtak.aran.core.domain.NxVocab;
+import edu.upc.dtak.aran.core.domain.SchemaGraphs;
 import edu.upc.dtak.aran.core.operator.OperatorOrchestrator;
 import edu.upc.dtak.aran.core.operator.OperatorRequest;
 import edu.upc.dtak.aran.core.operator.OperatorResult;
 import edu.upc.dtak.aran.core.operator.ProgressReporter;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
+import edu.upc.dtak.aran.core.util.Ids;
 import edu.upc.dtak.aran.core.util.IntegrationLinks;
 import edu.upc.dtak.aran.core.util.Names;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -63,12 +65,11 @@ import org.springframework.stereotype.Service;
 /**
  * The application-facing behaviour of the durable integration model.
  *
- * <p>Where the old flow held alignments in {@code AlignmentsView} state and shipped
- * them inline to the schema-integration operator's {@code integrate} operation, this
- * service owns them as tenant-scoped rows and turns integration into
- * {@code compile(model)}: it reconstructs <em>exactly</em> the alignment payload the
- * operator already consumes and drives the new {@code compile} operation (which is
- * {@code integrate} plus per-class wrapper overrides).
+ * <p>The service owns the model's sources, alignments and constraints as tenant-scoped rows
+ * and turns integration into {@code compile(model)}: it reconstructs <em>exactly</em> the
+ * alignment payload the schema-integration operator consumes, with the model's per-class
+ * wrappers beside it, and drives that operator's {@code compile} (or, for one new source,
+ * {@code incremental-integrate}).
  *
  * <p>It calls the operator through {@link OperatorOrchestrator}, the same core-visible
  * registry {@code OperatorInvocationController} uses — so no separate {@code OperatorInvoker}
@@ -81,37 +82,18 @@ public class IntegrationModelService {
 
     private static final Logger log = LoggerFactory.getLogger(IntegrationModelService.class);
 
-    /** Same IRI as {@code WrapperVocab.WRAPPER_SQL} (bootstrapping module, not a core dependency). */
-    private static final String WRAPPER_SQL_IRI = "http://www.essi.upc.edu/DTIM/NextiaDI/wrapperSql";
-    /**
-     * Same namespace as {@link #WRAPPER_SQL_IRI}, same reason it is inlined rather than shared:
-     * this module does not depend on query-engine, which reads it back
-     * ({@code MappingCatalogOperator}'s QUERY 1). Written by
-     * {@code SchemaIntegrationOperator.applyWrapperOverrides} only when a wrapper's verdict is
-     * present; absent on any source never verified, which {@link #readCompiledWrapperFacts} below
-     * — like QUERY 1 — must default to "not EXPANDED" rather than treat as an error.
-     */
-    private static final String WRAPPER_EXPANSION_IRI = "http://www.essi.upc.edu/DTIM/NextiaDI/wrapperExpansion";
-
-    /**
-     * Same namespace as {@code BootstrapEngine.SOURCE_NS} (bootstrapping module, not a core
-     * dependency — same inlining reason as {@link #WRAPPER_SQL_IRI}): every source-class and
-     * source-property IRI of a dataset is minted under {@code SOURCE_NS + datasetId + "/"},
-     * so that prefix selects exactly one dataset's IRIs — {@link #detachDataset} relies on it.
-     */
-    private static final String SOURCE_NS = "http://www.essi.upc.edu/DTIM/NextiaDI/source/";
-
     private final IntegrationModelRepository repository;
     private final GraphStore graphStore;
     private final OperatorOrchestrator orchestrator;
     private final ObjectMapper objectMapper;
     private final DatasetRepository datasetRepository;
+    /** Null only in test wirings without the repository port; see {@link #requireDatasetsOfProject}. */
+    private final @Nullable DataRepositoryRepository dataRepositories;
     private final DataProductService dataProducts;
-    /** Gap 2 follow-up: needed only to gate federated wrapper-output profiling (is this dataset
-     * actually served federated?); null in a build (or test) assembled without the persistence
-     * adapter — that path then WARN-skips. */
-    private final @org.jspecify.annotations.Nullable DataRepositoryRepository dataRepositoryRepository;
-    private final PromoteGuard promoteGuard;
+    private final SchemaGraphReader graphs;
+    private final WrapperVerdicts verdicts;
+    private final WrapperOutputProfiler profiler;
+    private final SchemaVersionLock versionLock;
 
     /** Pre-Gap-2-follow-up shape, kept for the many direct test constructions: no federated
      * profiling collaborator, so a federated class's compile-tail profiling degrades to the
@@ -126,7 +108,7 @@ public class IntegrationModelService {
                 java.util.Optional.empty());
     }
 
-    /** Without the project port the promote guard's refusal cannot name the owning project. */
+    /** Test shape: a lock of its own, which serialises only this instance's promotes. */
     public IntegrationModelService(IntegrationModelRepository repository,
                                    GraphStore graphStore,
                                    OperatorOrchestrator orchestrator,
@@ -135,7 +117,7 @@ public class IntegrationModelService {
                                    DataProductService dataProducts,
                                    java.util.Optional<DataRepositoryRepository> dataRepositoryRepository) {
         this(repository, graphStore, orchestrator, objectMapper, datasetRepository, dataProducts,
-                dataRepositoryRepository, java.util.Optional.empty());
+                dataRepositoryRepository, new SchemaVersionLock());
     }
 
     @org.springframework.beans.factory.annotation.Autowired
@@ -146,15 +128,19 @@ public class IntegrationModelService {
                                    DatasetRepository datasetRepository,
                                    DataProductService dataProducts,
                                    java.util.Optional<DataRepositoryRepository> dataRepositoryRepository,
-                                   java.util.Optional<ProjectRepository> projectRepository) {
+                                   SchemaVersionLock versionLock) {
+        this.versionLock = versionLock;
         this.repository = repository;
         this.graphStore = graphStore;
         this.orchestrator = orchestrator;
         this.objectMapper = objectMapper;
         this.datasetRepository = datasetRepository;
+        this.dataRepositories = dataRepositoryRepository.orElse(null);
         this.dataProducts = dataProducts;
-        this.dataRepositoryRepository = dataRepositoryRepository.orElse(null);
-        this.promoteGuard = new PromoteGuard(repository, graphStore, projectRepository.orElse(null));
+        this.graphs = new SchemaGraphReader(graphStore);
+        this.verdicts = new WrapperVerdicts(repository, orchestrator, objectMapper, graphs);
+        this.profiler = new WrapperOutputProfiler(graphStore, orchestrator, datasetRepository,
+                dataRepositoryRepository.orElse(null));
     }
 
     /** The project's model, created empty on first access, with all children loaded. */
@@ -178,7 +164,7 @@ public class IntegrationModelService {
         return new IntegrationState(
                 repository.latestDraftRun(tenant, model.id()).orElse(null),
                 baselineVersionId,
-                graphStore.currentVersion(tenant),
+                graphStore.currentVersion(tenant, projectId),
                 repository.findMappingApplications(tenant, model.id()));
     }
 
@@ -196,19 +182,21 @@ public class IntegrationModelService {
      * class's {@code nx:wrapperSql} as the editable wrapper.
      *
      * @return the seeded (or already-present) source rows
-     * @throws ResourceNotFoundException if the dataset has no bootstrapped source graph
+     * @throws ResourceNotFoundException if the dataset is not one of the project's, or has no
+     *         bootstrapped source graph
      */
     public List<ModelSource> addSource(TenantContext tenant, UUID projectId, UUID datasetId) {
+        requireDatasetOfProject(tenant, projectId, datasetId);
         IntegrationModel model = repository.getOrCreate(tenant, projectId);
 
-        Model sourceGraph = constructSourceGraph(tenant, datasetId);
+        Model sourceGraph = graphs.constructSourceGraph(tenant, datasetId);
         if (sourceGraph.isEmpty()) {
             throw new ResourceNotFoundException(
                     "No bootstrapped source graph for dataset " + datasetId
                             + ". Run the bootstrapping operator first.");
         }
 
-        Property wrapperSql = sourceGraph.createProperty(WRAPPER_SQL_IRI);
+        Property wrapperSql = sourceGraph.createProperty(NxVocab.WRAPPER_SQL);
         List<ModelSource> seeded = new ArrayList<>();
         ResIterator classes = sourceGraph.listSubjectsWithProperty(RDF.type, RDFS.Class);
         while (classes.hasNext()) {
@@ -223,7 +211,7 @@ public class IntegrationModelService {
             // a person wrote, so a later bootstrap over a changed source schema may replace it
             // (V47). It is the distinction that whole defect turned on.
             ModelSource source = new ModelSource(
-                    UUID.randomUUID(), tenantUuid(tenant), model.id(),
+                    UUID.randomUUID(), tenant.uuid(), model.id(),
                     datasetId, cls.getURI(), sql, null, null, false);
             seeded.add(repository.addSource(tenant, source));
         }
@@ -254,11 +242,11 @@ public class IntegrationModelService {
      */
     public int reseedUneditedWrappers(TenantContext tenant, UUID datasetId) {
         try {
-            Model sourceGraph = constructSourceGraph(tenant, datasetId);
+            Model sourceGraph = graphs.constructSourceGraph(tenant, datasetId);
             if (sourceGraph.isEmpty()) {
                 return 0;
             }
-            Property wrapperSql = sourceGraph.createProperty(WRAPPER_SQL_IRI);
+            Property wrapperSql = sourceGraph.createProperty(NxVocab.WRAPPER_SQL);
             Map<String, String> byClass = new LinkedHashMap<>();
             for (Statement st : sourceGraph.listStatements(
                     null, wrapperSql, (RDFNode) null).toList()) {
@@ -313,7 +301,7 @@ public class IntegrationModelService {
         // model that references the dead dataset's IRIs is equally orphaned. REJECT (not delete)
         // keeps the editorial record, same as a human declining the suggestion.
         Set<UUID> touchedModels = new LinkedHashSet<>();
-        for (ModelMapping mapping : repository.findMappingsUnderIri(tenant, SOURCE_NS + datasetId + "/")) {
+        for (ModelMapping mapping : repository.findMappingsUnderIri(tenant, NxVocab.SOURCE_NS + datasetId + "/")) {
             if (!ModelMapping.REJECTED.equals(mapping.status())) {
                 repository.updateMappingStatus(tenant, mapping.id(), ModelMapping.REJECTED);
                 touchedModels.add(mapping.modelId());
@@ -321,9 +309,9 @@ public class IntegrationModelService {
         }
         // Unconditional per touched model, matching repairRenames: mapping surgery invalidates
         // whatever the model last compiled.
-        touchedModels.forEach(modelId -> repository.setRebuildRequired(tenant, modelId, true));
+        touchedModels.forEach(modelId -> repository.recordModelChange(tenant, modelId, true));
 
-        graphStore.clearGraph(tenant, "urn:aran:source:" + datasetId);
+        graphStore.clearGraph(tenant, SchemaGraphs.source(datasetId));
 
         if (removedSources > 0 || !touchedModels.isEmpty()) {
             log.info("Detached dataset {}: {} enrolment(s) removed, mappings rejected in {} model(s)",
@@ -335,7 +323,7 @@ public class IntegrationModelService {
      * T2 (audit WRAPPER_VERIFY-1): a successful dataset refresh invalidates every {@code EXPANDED}
      * expansion verdict the dataset's enrolments carry — the certificate fingerprinted bytes that
      * are now gone. The rows go retryable-{@code OPAQUE} ("stale:" prefix, which
-     * {@code verdictNeedsRefresh} picks up at the next compile), so the badge is honest
+     * {@link WrapperVerdicts} picks up at the next compile), so the badge is honest
      * immediately and the verdict re-earns itself when a compile can check it. The ACTIVE graph's
      * own {@code nx:wrapperExpansion} stamp stays whatever the last compile wrote until the next
      * promote — a documented residual: the planner's own re-probe gates what an expansion may do,
@@ -343,13 +331,7 @@ public class IntegrationModelService {
      * window, not a wrong-rows one.
      */
     public void markWrapperVerdictsStale(TenantContext tenant, UUID datasetId) {
-        int downgraded = repository.downgradeExpandedWrappers(tenant, datasetId,
-                "stale: the snapshot was refreshed after this verdict was computed — it will be"
-                        + " re-verified at the next compile");
-        if (downgraded > 0) {
-            log.info("Downgraded {} EXPANDED wrapper verdict(s) of dataset {} after refresh",
-                    downgraded, datasetId);
-        }
+        verdicts.markWrapperVerdictsStale(tenant, datasetId);
     }
 
     public void setWrapper(TenantContext tenant, UUID projectId, UUID datasetId,
@@ -371,27 +353,12 @@ public class IntegrationModelService {
         String expansionStatus = null;
         String expansionReason = null;
         if (sql != null) {
-            WrapperVerdict verdict = excuseColumnsTheSourceDropped(tenant, datasetId, classIri,
-                    verifyWrapper(tenant, datasetId, classIri, sql));
-            // The class's u_ view selects these by name, so the save would succeed and every
-            // query over the class would then fail with a binder error. Refused here, where the
-            // person who renamed or dropped the alias is still looking at it.
-            if (!verdict.missingColumns().isEmpty()) {
-                throw new IllegalArgumentException("the wrapper no longer outputs "
-                        + verdict.missingColumns().size() + " column(s) its class reads: "
-                        + String.join(", ", verdict.missingColumns())
-                        + " — keep each one aliased exactly as the generated wrapper does"
-                        + " (AS \"<property IRI>\").");
+            WrapperCheck check = verdicts.check(tenant, projectId, datasetId, classIri, sql);
+            if (!check.refusals().isEmpty()) {
+                throw new IllegalArgumentException(check.refusals().get(0));
             }
-            // verify-wrapper reports this only when its snapshot bound, is the dataset's current
-            // copy, and DuckDB named the text's own binding (a misspelt raw column, an unknown
-            // function) as the failure — so every query over the class would fail the same way.
-            if (verdict.bindError() != null) {
-                throw new IllegalArgumentException("the wrapper does not run over its dataset's"
-                        + " data: " + verdict.bindError());
-            }
-            expansionStatus = verdict.status();
-            expansionReason = verdict.reason();
+            expansionStatus = check.expansionStatus();
+            expansionReason = check.expansionReason();
         }
 
         repository.upsertSourceWrapper(tenant, model.id(), datasetId, classIri, sql,
@@ -402,191 +369,43 @@ public class IntegrationModelService {
     }
 
     /**
-     * The verdict {@link #verifyWrapper} computes, persisted alongside the wrapper it verified.
+     * What {@link #setWrapper} would say of this text, without writing it (UI Tier C1, audit
+     * J4-F13: "Validate & Preview" showed rows, then Save refused the same text for a dropped
+     * alias). The save's own checks — the AST screen, then verify-wrapper with the same excuse for
+     * columns the source itself dropped — so a wrapper this passes is one Save accepts, and each
+     * refusal is worded exactly as Save would throw it. Every refusal is listed, not only the first.
      *
-     * <p>{@code reason} is capped here — the one place every construction site funnels through —
-     * to {@link #REASON_MAX_LENGTH} characters, matching V30's {@code expansion_reason
-     * VARCHAR(512)} column width; if that column width ever changes, update
-     * {@link #REASON_MAX_LENGTH} alongside it. Every reason text below is free-form and
-     * unbounded — an operator error message, the operator's own passthrough reason, or a caught
-     * exception's message — and this is a {@code setWrapper} contract, not a display nicety: an
-     * oversized diagnostic must never make Postgres reject the row, which would fail the save
-     * for the sql edit itself over nothing but how long the explanation of a verify problem
-     * happened to be — exactly the scenario "the save must always succeed" exists to cover.
+     * <p>Costs what a save costs: on a dataset read live, verify-wrapper runs against the source.
      */
-    private record WrapperVerdict(String status, @Nullable String reason,
-                                  List<String> missingColumns,
-                                  Map<String, String> missingSourceColumns,
-                                  @Nullable String bindError) {
-        private static final int REASON_MAX_LENGTH = 512;
-
-        private WrapperVerdict {
-            if (reason != null && reason.length() > REASON_MAX_LENGTH) {
-                reason = reason.substring(0, REASON_MAX_LENGTH - 1) + "…";
-            }
-            missingColumns = List.copyOf(missingColumns);
-            missingSourceColumns = Map.copyOf(missingSourceColumns);
-        }
-
-        private WrapperVerdict(String status, @Nullable String reason, List<String> missingColumns) {
-            this(status, reason, missingColumns, Map.of(), null);
-        }
-
-        private WrapperVerdict(String status, @Nullable String reason) {
-            this(status, reason, List.of());
-        }
-    }
-
-    /**
-     * Ask {@code query-engine}'s {@code verify-wrapper} operation whether {@code sql} plans
-     * safely over its real snapshot — the same orchestrator round-trip {@link #validateExpression}
-     * already uses for {@code validate-constraint}, because {@code query-engine} is a
-     * Calcite/DuckDB module core cannot depend on directly. ({@code QueryEngineOperator
-     * .verifyWrapper}'s own javadoc names this exact call site: "IntegrationModelService's
-     * wrapper save path drives this through the orchestrator... the same way validate-constraint
-     * backs the constraint editor.")
-     *
-     * <p>{@code verify-wrapper} is designed to never fail as an operator — every operational
-     * problem it hits folds into an {@code OPAQUE} verdict with a reason — but from here the
-     * orchestrator call is still a registry/dispatch boundary, so a {@code success=false} result
-     * (defensive: today's operator never returns one) or an outright thrown exception both
-     * degrade to the same {@code OPAQUE} shape rather than ever turning a wrapper save into a
-     * failed request. A user who cannot get a verdict right now must still be able to save
-     * their SQL.
-     */
-    /**
-     * Re-verifies wrapper expansion verdicts (V41, V47)
-     * at compile, returning the sources with their fresh verdicts so the caller's payload never
-     * carries a stale one. An {@code EXPANDED} verdict is a round-trip fingerprint of the
-     * snapshot present when the wrapper was SAVED — a refresh or an engine bump invalidates it
-     * silently, and the graph stamp is a copy, not a re-verify. Three shapes are (re)verified:
-     *
-     * <ul>
-     *   <li>{@code EXPANDED} — the staleness case. If the re-verify itself cannot run, the row is
-     *       DOWNGRADED to {@code OPAQUE}/"stale: could not re-verify…" rather than left standing:
-     *       an expansion certificate nobody could check is not a certificate.</li>
-     *   <li>{@code null} — bootstrap-seeded wrappers: only an edited save ever verified, so the
-     *       common generated {@code SELECT * FROM ${SNAPSHOT}} never earned a verdict at all.</li>
-     *   <li>{@code OPAQUE} with a retryable reason ("verify unavailable…", "stale:…") — the class
-     *       may simply not have been in the ACTIVE catalog yet (first enrolment pre-promote, and
-     *       V41's residue rows); after a promote the retry converges to a real verdict.</li>
-     * </ul>
-     *
-     * <p>A content-determined {@code OPAQUE} (round-trip mismatch, aggregate shape, forbidden
-     * construct) is NOT re-verified: opaque is the safe verdict, and paying a snapshot resolve
-     * plus two full scans per compile to maybe upgrade one is not worth the compile latency.
-     * Failures never fail the compile: {@link #verifyWrapper} folds everything into an OPAQUE
-     * verdict, and a persist failure keeps the old row with a WARN.
-     */
-    private List<ModelSource> refreshWrapperVerdicts(TenantContext tenant, List<ModelSource> sources) {
-        List<ModelSource> out = new ArrayList<>(sources.size());
-        int reverified = 0;
-        long startedAt = System.nanoTime();
-        for (ModelSource s : sources) {
-            if (s.wrapperSql() == null || s.wrapperSql().isBlank() || !verdictNeedsRefresh(s)) {
-                out.add(s);
-                continue;
-            }
-            try {
-                WrapperVerdict fresh = excuseColumnsTheSourceDropped(tenant, s.datasetId(),
-                        s.classIri(), verifyWrapper(tenant, s.datasetId(), s.classIri(), s.wrapperSql()));
-                String status = fresh.status();
-                String reason = fresh.reason();
-                boolean unavailable = reason != null && reason.startsWith("verify unavailable");
-                if ("EXPANDED".equals(s.expansionStatus()) && unavailable) {
-                    // Keep the retryable "stale:" prefix (see verdictNeedsRefresh) so a later
-                    // compile — after the outage, after the promote — picks it up again.
-                    reason = new WrapperVerdict("OPAQUE", "stale: could not re-verify — " + reason).reason();
-                    status = "OPAQUE";
-                }
-                repository.upsertSourceWrapper(tenant, s.modelId(), s.datasetId(), s.classIri(),
-                        s.wrapperSql(), status, reason);
-                // `wrapperEdited` is carried through unchanged (V47): a re-verify re-reads the
-                // SAME text against a possibly-newer snapshot, so it can change the verdict but
-                // never who wrote the wrapper. Dropping the flag here would silently make every
-                // hand-edited wrapper re-seedable at the next drift refresh.
-                out.add(new ModelSource(s.id(), s.tenantId(), s.modelId(), s.datasetId(),
-                        s.classIri(), s.wrapperSql(), status, reason, s.wrapperEdited()));
-                reverified++;
-            } catch (RuntimeException e) {
-                log.warn("Wrapper verdict refresh failed for dataset {} class {} — keeping the"
-                        + " stored verdict for this compile", s.datasetId(), s.classIri(), e);
-                out.add(s);
-            }
-        }
-        if (reverified > 0) {
-            log.info("Re-verified {} wrapper verdict(s) at compile in {} ms", reverified,
-                    (System.nanoTime() - startedAt) / 1_000_000);
-        }
-        return out;
-    }
-
-    /** See {@link #refreshWrapperVerdicts}: EXPANDED, never-verified, and retryable-OPAQUE rows. */
-    private static boolean verdictNeedsRefresh(ModelSource s) {
-        String status = s.expansionStatus();
-        if (status == null || "EXPANDED".equals(status)) {
-            return true;
-        }
-        String reason = s.expansionReason();
-        return "OPAQUE".equals(status) && reason != null
-                && (reason.startsWith("verify unavailable") || reason.startsWith("stale:"));
-    }
-
-    private WrapperVerdict verifyWrapper(TenantContext tenant, UUID datasetId, String classIri, String sql) {
+    public WrapperCheck checkWrapper(TenantContext tenant, UUID projectId, UUID datasetId, String classIri,
+                                     String sql) {
         try {
-            Map<String, String> params = new LinkedHashMap<>();
-            params.put("datasetId", datasetId.toString());
-            params.put("classIri", classIri);
-            params.put("sql", sql);
-            OperatorRequest request = new OperatorRequest(tenant.value(), null, "verify-wrapper", params);
-            OperatorResult result = orchestrator.execute("query-engine", request);
-            if (!result.success()) {
-                return new WrapperVerdict("OPAQUE", "verify unavailable: " + errorDetail(result));
-            }
-            String status = result.data().getOrDefault("status", "OPAQUE");
-            String reason = result.data().get("reason");
-            String missing = result.data().get("missingColumns");
-            String bindError = result.data().get("bindError");
-            return new WrapperVerdict(status, reason == null || reason.isBlank() ? null : reason,
-                    missing == null || missing.isBlank() ? List.of() : List.of(missing.split("\n")),
-                    sourceColumnsOf(result.data().get("missingSourceColumns")),
-                    bindError == null || bindError.isBlank() ? null : bindError);
-        } catch (RuntimeException e) {
-            log.warn("verify-wrapper invocation failed for dataset {} class {} — saving as OPAQUE",
-                    datasetId, classIri, e);
-            return new WrapperVerdict("OPAQUE",
-                    "verify unavailable: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
+            WrapperSqlValidator.validate(sql);
+        } catch (IllegalArgumentException refused) {
+            return new WrapperCheck(List.of(String.valueOf(refused.getMessage())), null, null);
+        }
+        return verdicts.check(tenant, projectId, datasetId, classIri, sql);
+    }
+
+    /**
+     * A dry run's answer: what Save would refuse, in its words (empty when it would save), and the
+     * verdict it would store — null when the text never reached verify-wrapper.
+     */
+    public record WrapperCheck(List<String> refusals, @Nullable String expansionStatus,
+                               @Nullable String expansionReason) {
+        public WrapperCheck {
+            refusals = List.copyOf(refusals);
         }
     }
 
     /**
-     * {@code verify-wrapper}'s {@code missingSourceColumns} (missing column IRI → raw source
-     * column). Unreadable means no column can be excused, so the save refuses as it would have.
+     * Count the edit, and set {@code rebuild_required} when the model has an established
+     * (promoted) baseline. Counted either way: a rebuild running now has read the model without
+     * this edit, and the first promote of it must not clear a mark the edit sets later.
      */
-    private Map<String, String> sourceColumnsOf(@Nullable String json) {
-        if (json == null || json.isBlank()) {
-            return Map.of();
-        }
-        try {
-            return objectMapper.readValue(json, new TypeReference<Map<String, String>>() { });
-        } catch (com.fasterxml.jackson.core.JacksonException e) {
-            log.warn("verify-wrapper returned unreadable missingSourceColumns: {}", e.getMessage());
-            return Map.of();
-        }
-    }
-
-    private static String errorDetail(OperatorResult result) {
-        if (result.errorMessage() != null) {
-            return result.errorMessage();
-        }
-        return result.errorCode() != null ? result.errorCode() : "unknown error";
-    }
-
-    /** Set {@code rebuild_required} when the model has an established (promoted) baseline. */
     private void markRebuildIfBaselineExists(TenantContext tenant, UUID modelId) {
-        if (repository.latestPromotedRun(tenant, modelId).isPresent()) {
-            repository.setRebuildRequired(tenant, modelId, true);
-        }
+        repository.recordModelChange(tenant, modelId,
+                repository.latestPromotedRun(tenant, modelId).isPresent());
     }
 
     // ─── mappings ─────────────────────────────────────────────────────────────
@@ -612,16 +431,21 @@ public class IntegrationModelService {
         }
         if (label == null || label.isBlank()) {
             throw new IllegalArgumentException(
-                    "label must not be blank — an unlabelled mapping cannot be compiled");
+                    "label must not be blank — an unlabeled alignment cannot be compiled");
         }
         if (MappingKinds.JOIN.equals(kind)) {
             rejectJoinMintingOneIri(label);
         }
-        IntegrationModel model = repository.getOrCreate(tenant, projectId);
-        rejectMisshapenEnds(tenant, projectId, kind, sourceIri, targetIri);
-        rejectDuplicateLabel(tenant, projectId, kind, label, sourceIri, targetIri);
+        ModelBundle bundle = getBundle(tenant, projectId);
+        IntegrationModel model = bundle.model();
+        rejectMisshapenEnds(tenant, bundle.sources(), kind, sourceIri, targetIri);
+        rejectDuplicateLabel(bundle.mappings(), kind, label, sourceIri, targetIri);
+        if (MappingKinds.JOIN.equals(kind)) {
+            rejectSharedRelationship(bundle.mappings(), label);
+        }
+        rejectUnservableShape(tenant, bundle.sources(), bundle.mappings(), kind, label, sourceIri, targetIri);
         ModelMapping mapping = new ModelMapping(
-                UUID.randomUUID(), tenantUuid(tenant), model.id(), kind,
+                UUID.randomUUID(), tenant.uuid(), model.id(), kind,
                 sourceIri, targetIri, label, ModelMapping.ACCEPTED,
                 null, author, comment, Instant.now());
         ModelMapping persisted = repository.addMapping(tenant, mapping);
@@ -651,30 +475,46 @@ public class IntegrationModelService {
      * stays the authority; this moves its failure to the request that causes it.
      *
      * <p>Only the graphs that can hold an end are read: every source IRI of a dataset is minted
-     * under {@code SOURCE_NS + datasetId + "/"} (the invariant {@link #detachDataset} relies on),
-     * so at most two whole-graph CONSTRUCTs run per call, and none for an integrated end. Reading
-     * every enrolled graph made discovery's accept loop cost sources × mappings reads.
+     * under {@code NxVocab.SOURCE_NS + datasetId + "/"} (the invariant {@link #detachDataset}
+     * relies on), so at most two whole-graph CONSTRUCTs run per call, and none for an integrated
+     * end. Reading every enrolled graph made discovery's accept loop cost sources × mappings reads.
      */
-    private void rejectMisshapenEnds(TenantContext tenant, UUID projectId, String kind,
+    private void rejectMisshapenEnds(TenantContext tenant, List<ModelSource> sources, String kind,
                                      String sourceIri, String targetIri) {
-        for (String iri : List.of(sourceIri, targetIri)) {
-            if (iri.startsWith(XSD_NS)) {
-                throw new IllegalArgumentException(iri + " is a datatype (xsd), not an element that"
-                        + " can be aligned. Align a class with a class, or a property with a property.");
-            }
-        }
+        rejectMisshapenEnds(kind, sourceIri, targetIri,
+                endShapes(tenant, sources, List.of(sourceIri, targetIri)));
+    }
+
+    /**
+     * Each IRI's node type in the enrolled source graphs that can hold it — read once for a whole
+     * batch (a discovery run keeps many candidates over the same two datasets), and only the graphs
+     * whose dataset an IRI is minted under. {@code sources} are the model's enrolled sources.
+     */
+    private Map<String, String> endShapes(TenantContext tenant, List<ModelSource> sources,
+                                          Collection<String> iris) {
         Set<UUID> owners = new LinkedHashSet<>();
-        for (ModelSource source : getBundle(tenant, projectId).sources()) {
-            String prefix = SOURCE_NS + source.datasetId() + "/";
-            if (sourceIri.startsWith(prefix) || targetIri.startsWith(prefix)) {
+        for (ModelSource source : sources) {
+            String prefix = NxVocab.SOURCE_NS + source.datasetId() + "/";
+            if (iris.stream().anyMatch(iri -> iri.startsWith(prefix))) {
                 owners.add(source.datasetId());
             }
         }
         Map<String, String> shapeOf = new HashMap<>();
         for (UUID datasetId : owners) {
             for (SourceGraphSerializer.GraphNode node : SourceGraphSerializer
-                    .build(constructSourceGraph(tenant, datasetId), false).nodes()) {
+                    .build(graphs.constructSourceGraph(tenant, datasetId), false).nodes()) {
                 shapeOf.putIfAbsent(node.iri(), node.type());
+            }
+        }
+        return shapeOf;
+    }
+
+    private static void rejectMisshapenEnds(String kind, String sourceIri, String targetIri,
+                                            Map<String, String> shapeOf) {
+        for (String iri : List.of(sourceIri, targetIri)) {
+            if (iri.startsWith(XSD_NS)) {
+                throw new IllegalArgumentException(iri + " is a datatype (xsd), not an element that"
+                        + " can be aligned. Align a class with a class, or a property with a property.");
             }
         }
         boolean wantsClass = MappingKinds.CLASS.equals(kind);
@@ -725,11 +565,11 @@ public class IntegrationModelService {
      *       of their endpoints is the connected-component test.</li>
      * </ul>
      */
-    private void rejectDuplicateLabel(TenantContext tenant, UUID projectId, String kind,
-                                      String label, String sourceIri, String targetIri) {
+    private static void rejectDuplicateLabel(List<ModelMapping> mappings, String kind,
+                                             String label, String sourceIri, String targetIri) {
         String candidate = label.trim();
         Set<String> endpointsOfSameLabel = new LinkedHashSet<>();
-        for (ModelMapping existing : getBundle(tenant, projectId).mappings()) {
+        for (ModelMapping existing : mappings) {
             if (!kind.equals(existing.kind())) continue;
             if (!ModelMapping.ACCEPTED.equals(existing.status())) continue;
             String other = existing.label();
@@ -743,11 +583,83 @@ public class IntegrationModelService {
             return; // extends the concept that label already names — I2/I3 reuse, no mint.
         }
         throw new IllegalArgumentException(
-                "a " + kind + " mapping labelled '" + candidate + "' already exists in this model"
+                "a " + kind + " alignment labeled '" + candidate + "' already exists in this model"
                         + " over unrelated resources — the label becomes the integrated IRI, so"
                         + " these two would silently become one integrated resource over two"
-                        + " different concepts. Choose a distinct label, or align this mapping"
+                        + " different concepts. Choose a distinct label, or make this alignment"
                         + " against a resource the existing one already covers.");
+    }
+
+    /** Where {@code SchemaIntegrator.mintIri} puts an integrated IRI minted from a label. */
+    private static final String INTEGRATION_NS = NxVocab.NS + "integration/";
+
+    /**
+     * Two shapes the query engine cannot serve, refused on the request that would make them: two
+     * source classes of one dataset under one integrated class (their wrapper and union-member
+     * views share one name, so one replaces the other), and two columns of one source class under
+     * one integrated property (the class's view has one column for it, and one was dropped). The
+     * integrator refuses both at compile as well; this is the same refusal at the door.
+     *
+     * <p>The ends that land under one integrated resource are those connected to this alignment
+     * through accepted alignments of its kind: by a shared end, or by a label, which mints the
+     * integrated IRI an end may name. A source IRI is minted under
+     * {@code SOURCE_NS + datasetId + "/"}, and a source column's IRI is its class's IRI plus one
+     * segment, so the owner of each end is read off its IRI. An end the integrator places by other
+     * means (a join's auto-promoted class) is left to the compile, and so are a join's columns:
+     * grouped here by a shared end, a join on a column that a datatype alignment of another label
+     * also covers would be refused although the two land under different properties.
+     */
+    private void rejectUnservableShape(TenantContext tenant, List<ModelSource> sources,
+                                       List<ModelMapping> mappings, String kind,
+                                       String label, String sourceIri, String targetIri) {
+        boolean classes = MappingKinds.CLASS.equals(kind);
+        if (!classes && !MappingKinds.DATATYPE.equals(kind)) return;
+        List<List<String>> edges = new ArrayList<>();
+        edges.add(List.of(sourceIri, targetIri, INTEGRATION_NS + Names.iriFragment(label.trim())));
+        for (ModelMapping m : mappings) {
+            if (!kind.equals(m.kind()) || !ModelMapping.ACCEPTED.equals(m.status())) continue;
+            String minted = m.label() == null ? m.sourceIri()
+                    : INTEGRATION_NS + Names.iriFragment(m.label().trim());
+            edges.add(List.of(m.sourceIri(), m.targetIri(), minted));
+        }
+        Set<String> component = new HashSet<>(edges.get(0));
+        boolean grew = true;
+        while (grew) {
+            grew = false;
+            for (List<String> edge : edges) {
+                if (edge.stream().anyMatch(component::contains) && !component.containsAll(edge)) {
+                    component.addAll(edge);
+                    grew = true;
+                }
+            }
+        }
+        Map<String, String> endByOwner = new HashMap<>();
+        for (String end : component.stream().sorted().toList()) {
+            if (!end.startsWith(NxVocab.SOURCE_NS)) continue;
+            String rest = end.substring(NxVocab.SOURCE_NS.length());
+            if (rest.indexOf('/') < 0) continue;
+            String owner = classes ? rest.substring(0, rest.indexOf('/'))
+                    : end.substring(0, end.lastIndexOf('/'));
+            String other = endByOwner.putIfAbsent(owner, end);
+            if (other == null) continue;
+            if (classes) {
+                // Named only when the model enrols it: an end is the caller's text, and the
+                // lookup is organisation-wide, so any other id would print the name of a
+                // dataset of a project the caller may not read.
+                UUID datasetId = Ids.parseOrNull(owner);
+                boolean enrolled = datasetId != null
+                        && sources.stream().anyMatch(s -> datasetId.equals(s.datasetId()));
+                String dataset = !enrolled ? owner : datasetRepository.findById(tenant, datasetId)
+                        .map(Dataset::shownName).orElse(owner);
+                throw new IllegalArgumentException("'" + Names.localName(other) + "' and '"
+                        + Names.localName(end) + "' are both classes of dataset '" + dataset
+                        + "', and one integrated class cannot take two classes of one dataset in"
+                        + " this release.");
+            }
+            throw new IllegalArgumentException("'" + Names.localName(other) + "' and '"
+                    + Names.localName(end) + "' are both columns of class '" + Names.localName(owner)
+                    + "', and one integrated property cannot take two columns of one source class.");
+        }
     }
 
     /**
@@ -768,34 +680,219 @@ public class IntegrationModelService {
         }
     }
 
-    public void setMappingStatus(TenantContext tenant, UUID projectId, UUID mappingId, String status) {
+    /**
+     * A relationship name is what a query writes to traverse a join, so it must name one join
+     * edge. Two accepted joins of different labels that share a relationship name compile into
+     * one relationship over two join columns, and the planner then refuses every query over it
+     * as ambiguous. Joins sharing both label and relationship are one edge fed by several
+     * sources, and stay allowed; whether they connect the same two classes only the compile can
+     * tell, and it refuses the rest. {@code others} must not hold the mapping being decided.
+     */
+    private static void rejectSharedRelationship(List<ModelMapping> others, String packedLabel) {
+        JoinLabel join = JoinLabel.parse(packedLabel.trim());
+        String relationship = Names.iriFragment(join.propertyName().trim());
+        String label = Names.iriFragment(join.label().trim());
+        for (ModelMapping existing : others) {
+            if (!MappingKinds.JOIN.equals(existing.kind())) continue;
+            if (!ModelMapping.ACCEPTED.equals(existing.status())) continue;
+            if (existing.label() == null || existing.label().isBlank()) continue;
+            JoinLabel other = JoinLabel.parse(existing.label().trim());
+            if (relationship.equals(Names.iriFragment(other.propertyName().trim()))
+                    && !label.equals(Names.iriFragment(other.label().trim()))) {
+                throw new IllegalArgumentException("the relationship name '"
+                        + join.propertyName().trim() + "' is already the relationship of the"
+                        + " accepted join labeled '" + other.label().trim() + "', and two joins"
+                        + " can share a relationship name only when they share a label and"
+                        + " connect the same two classes in the same direction — give this join"
+                        + " another relationship name.");
+            }
+        }
+    }
+
+    /** How long a review reason may be: a sentence or two, as the queue shows it. */
+    static final int MAX_REVIEW_COMMENT = 2000;
+
+    /**
+     * A reviewer's decision on one mapping (UI audit J3-F15, J4-F26): its status, and optionally
+     * the label it is accepted under and the reason for the decision, kept in {@code comment}.
+     *
+     * <p>A mapping that becomes ACCEPTED here — a suggestion from the queue, or a join candidate
+     * kept by {@link #keepJoinSuggestions} — meets the same label refusals {@link #addMapping} does
+     * (a blank label, a join minting one IRI, D2's duplicate label): accepting from the queue used
+     * to skip them, and the compile then refused the colliding mint instead, naming a full IRI.
+     */
+    public void reviewMapping(TenantContext tenant, UUID projectId, UUID mappingId, String status,
+                              @Nullable String label, @Nullable String comment) {
         if (!ModelMapping.isValidStatus(status)) {
             throw new IllegalArgumentException(
                     "status must be one of SUGGESTED|ACCEPTED|REJECTED — got: " + status);
         }
-        IntegrationModel model = requireMapping(tenant, projectId, mappingId);
-        // Rejecting a currently-APPLIED mapping removes integrated material → rebuild.
-        if (ModelMapping.REJECTED.equals(status) && isApplied(tenant, mappingId)) {
-            repository.setRebuildRequired(tenant, model.id(), true);
+        if (label != null && label.isBlank()) {
+            throw new IllegalArgumentException("label must not be blank — an unlabeled alignment cannot be compiled");
         }
-        repository.updateMappingStatus(tenant, mappingId, status);
-        // Accepting a mapping (re)enters it into the PENDING application queue.
-        if (ModelMapping.ACCEPTED.equals(status)) {
+        String reason = comment == null ? null : comment.strip();
+        if (reason != null && reason.length() > MAX_REVIEW_COMMENT) {
+            throw new IllegalArgumentException("a review reason is at most " + MAX_REVIEW_COMMENT
+                    + " characters — got " + reason.length());
+        }
+        ModelBundle bundle = requireMapping(tenant, projectId, mappingId);
+        IntegrationModel model = bundle.model();
+        ModelMapping mapping = bundle.mappings().stream()
+                .filter(m -> m.id().equals(mappingId)).findFirst().orElseThrow();
+        String newLabel = label == null ? null : label.trim();
+        boolean relabelled = newLabel != null
+                && !newLabel.equals(mapping.label() == null ? null : mapping.label().trim());
+        boolean becomesAccepted = ModelMapping.ACCEPTED.equals(status)
+                && (!ModelMapping.ACCEPTED.equals(mapping.status()) || relabelled);
+        if (becomesAccepted) {
+            String finalLabel = newLabel != null ? newLabel : mapping.label();
+            if (finalLabel == null || finalLabel.isBlank()) {
+                throw new IllegalArgumentException(
+                        "label must not be blank — an unlabeled alignment cannot be compiled");
+            }
+            if (MappingKinds.JOIN.equals(mapping.kind())) {
+                rejectJoinMintingOneIri(finalLabel);
+                rejectSharedRelationship(bundle.mappings().stream()
+                        .filter(m -> !m.id().equals(mappingId)).toList(), finalLabel);
+            }
+            rejectDuplicateLabel(bundle.mappings(), mapping.kind(), finalLabel,
+                    mapping.sourceIri(), mapping.targetIri());
+            rejectUnservableShape(tenant, bundle.sources(), bundle.mappings().stream()
+                            .filter(m -> !m.id().equals(mappingId)).toList(),
+                    mapping.kind(), finalLabel, mapping.sourceIri(), mapping.targetIri());
+        }
+        // Rejecting a currently-APPLIED mapping removes integrated material → rebuild. So does
+        // relabelling one: the label is the integrated IRI, and an incremental add reuses the
+        // concept the old label minted (I2/I3) while a full rebuild mints the new one — the two
+        // paths would diverge silently, so only a full rebuild may follow (C2 review).
+        // An ACCEPTED one that is not applied yet is counted without the mark: a rebuild running
+        // now may have read it, so its promote must not clear the mark as if the draft were
+        // current. A suggestion or a rejected row no compile reads, so editing it counts nothing.
+        boolean applied = isApplied(tenant, mappingId);
+        boolean compileInput = applied || ModelMapping.ACCEPTED.equals(mapping.status());
+        boolean countsAsModelChange = compileInput && (ModelMapping.REJECTED.equals(status) || relabelled);
+        if (newLabel == null && reason == null) {
+            repository.updateMappingStatus(tenant, mappingId, status);
+        } else {
+            repository.updateMappingReview(tenant, mappingId, status, newLabel, reason);
+        }
+        // Counted after the write: a run reads the counter before the model, so a rebuild that
+        // starts between the two either reads the old counter or already sees the edit.
+        if (countsAsModelChange) {
+            repository.recordModelChange(tenant, model.id(), applied);
+        }
+        // Accepting a mapping (re)enters it into the PENDING application queue — when the accept
+        // changes something. Re-accepting an accepted row under its own label is a no-op: it must
+        // not turn a compiled alignment back into a pending one (and hide that it is applied).
+        if (becomesAccepted) {
             repository.upsertMappingApplicationPending(tenant, model.id(), mappingId);
         }
     }
 
-    public void deleteMapping(TenantContext tenant, UUID projectId, UUID mappingId) {
-        IntegrationModel model = requireMapping(tenant, projectId, mappingId);
-        // Deleting a currently-APPLIED mapping removes integrated material → rebuild.
-        if (isApplied(tenant, mappingId)) {
-            repository.setRebuildRequired(tenant, model.id(), true);
+    /** One join-discovery candidate to keep for review: its two columns, label and evidence JSON. */
+    public record JoinSuggestion(String iriA, String iriB, String label, @Nullable String evidenceJson) {}
+
+    /** How many candidates one discovery run may keep — the queue is for reading, not a dump. */
+    static final int MAX_KEPT_JOIN_SUGGESTIONS = 200;
+    private static final int MAX_EVIDENCE_JSON = 8_192;
+
+    /**
+     * Keep a discovery run's candidates as SUGGESTED join mappings (UI audit J4-F26), so the review
+     * stage lists them with their evidence after the modal closes — they used to live only there.
+     *
+     * <p>A pair the model already holds a join for, in either direction and whatever its status, is
+     * not proposed again: an accepted one is done, a suggested one is already queued, and a rejected
+     * one stays rejected (the queue's memory, J3-P7). Each candidate's ends must be properties, as
+     * {@link #addMapping} requires of a join (J4-F6). Answers, for every candidate pair, the row that
+     * now stands for it — the kept one or the one that was already there — so the caller can accept
+     * exactly that row.
+     */
+    public List<ModelMapping> keepJoinSuggestions(TenantContext tenant, UUID projectId,
+                                                  List<JoinSuggestion> candidates, @Nullable UUID author) {
+        if (candidates.size() > MAX_KEPT_JOIN_SUGGESTIONS) {
+            throw new IllegalArgumentException("at most " + MAX_KEPT_JOIN_SUGGESTIONS
+                    + " join candidates can be kept at once — got " + candidates.size()
+                    + "; raise the minimum join score to narrow the run");
         }
+        for (JoinSuggestion c : candidates) {
+            if (c.iriA() == null || c.iriA().isBlank() || c.iriB() == null || c.iriB().isBlank()) {
+                throw new IllegalArgumentException("a join candidate needs both of its columns (iriA, iriB)");
+            }
+            if (c.label() == null || c.label().isBlank()) {
+                throw new IllegalArgumentException("a join candidate needs a label");
+            }
+            if (c.evidenceJson() != null && c.evidenceJson().length() > MAX_EVIDENCE_JSON) {
+                throw new IllegalArgumentException("a join candidate's evidence is at most "
+                        + MAX_EVIDENCE_JSON + " characters");
+            }
+            readEvidence(c.evidenceJson());
+        }
+        ModelBundle bundle = getBundle(tenant, projectId);
+        IntegrationModel model = bundle.model();
+        Set<String> iris = new LinkedHashSet<>();
+        candidates.forEach(c -> { iris.add(c.iriA()); iris.add(c.iriB()); });
+        Map<String, String> shapeOf = endShapes(tenant, bundle.sources(), iris);
+        for (JoinSuggestion c : candidates) {
+            rejectMisshapenEnds(MappingKinds.JOIN, c.iriA(), c.iriB(), shapeOf);
+        }
+
+        List<ModelMapping> existing = new ArrayList<>(bundle.mappings());
+        Map<UUID, ModelMapping> answered = new LinkedHashMap<>();
+        for (JoinSuggestion c : candidates) {
+            ModelMapping standing = existing.stream()
+                    .filter(m -> MappingKinds.JOIN.equals(m.kind()) && samePair(m, c.iriA(), c.iriB()))
+                    .findFirst()
+                    .orElse(null);
+            if (standing == null) {
+                standing = repository.addMapping(tenant, new ModelMapping(
+                        UUID.randomUUID(), tenant.uuid(), model.id(), MappingKinds.JOIN,
+                        c.iriA(), c.iriB(), c.label().trim(), ModelMapping.SUGGESTED,
+                        c.evidenceJson(), author, null, Instant.now()));
+                existing.add(standing);
+            }
+            answered.putIfAbsent(standing.id(), standing);
+        }
+        return List.copyOf(answered.values());
+    }
+
+    private static boolean samePair(ModelMapping m, String iriA, String iriB) {
+        return (m.sourceIri().equals(iriA) && m.targetIri().equals(iriB))
+                || (m.sourceIri().equals(iriB) && m.targetIri().equals(iriA));
+    }
+
+    /** Evidence is stored as JSON (a jsonb column): refuse a candidate whose evidence is not an object. */
+    private void readEvidence(@Nullable String evidenceJson) {
+        if (evidenceJson == null || evidenceJson.isBlank()) {
+            return;
+        }
+        try {
+            if (!objectMapper.readTree(evidenceJson).isObject()) {
+                throw new IllegalArgumentException("a join candidate's evidence must be a JSON object");
+            }
+        } catch (com.fasterxml.jackson.core.JacksonException e) {
+            throw new IllegalArgumentException("a join candidate's evidence is not valid JSON", e);
+        }
+    }
+
+    public void deleteMapping(TenantContext tenant, UUID projectId, UUID mappingId) {
+        ModelBundle bundle = requireMapping(tenant, projectId, mappingId);
+        IntegrationModel model = bundle.model();
+        ModelMapping mapping = bundle.mappings().stream()
+                .filter(m -> m.id().equals(mappingId)).findFirst().orElseThrow();
+        // Deleting a currently-APPLIED mapping removes integrated material → rebuild. An ACCEPTED
+        // one is counted without the mark, for a rebuild that read it before it went; a
+        // suggestion or a rejected row no compile reads. Read before the delete removes the
+        // application row, counted after it, as in reviewMapping.
+        boolean applied = isApplied(tenant, mappingId);
+        boolean compileInput = applied || ModelMapping.ACCEPTED.equals(mapping.status());
         repository.deleteMapping(tenant, mappingId);
+        if (compileInput) {
+            repository.recordModelChange(tenant, model.id(), applied);
+        }
     }
 
     /**
-     * Resolve a by-id mapping inside the project the URL names, returning that project's model.
+     * Resolve a by-id mapping inside the project the URL names, returning that project's bundle.
      *
      * <p>The repository's by-id writes match on tenant and id only, so without this a project the
      * caller can see is a door to every mapping in the tenant — and {@code GET /api/jobs} used to
@@ -803,12 +900,12 @@ public class IntegrationModelService {
      * {@link ResourceNotFoundException}, 404, the answer {@code DataProductService.get(tenant,
      * projectId, id)} gives a product (S2-1).
      */
-    private IntegrationModel requireMapping(TenantContext tenant, UUID projectId, UUID mappingId) {
+    private ModelBundle requireMapping(TenantContext tenant, UUID projectId, UUID mappingId) {
         ModelBundle bundle = repository.load(tenant, projectId);
         if (bundle.mappings().stream().noneMatch(m -> m.id().equals(mappingId))) {
-            throw new ResourceNotFoundException("mapping " + mappingId + " not found");
+            throw new ResourceNotFoundException("alignment " + mappingId + " not found");
         }
-        return bundle.model();
+        return bundle;
     }
 
     /** {@link #requireMapping} for constraints: the row, when it is the URL project's. */
@@ -834,10 +931,13 @@ public class IntegrationModelService {
      * the repository's idempotent insert.
      *
      * @return the persisted suggestion rows (existing rows are returned unchanged)
+     * @throws ResourceNotFoundException if either dataset is not one of the project's
      */
     public List<ModelMapping> suggest(TenantContext tenant, UUID projectId,
                                       UUID leftDatasetId, UUID rightDatasetId,
                                       @Nullable UUID author) {
+        requireDatasetOfProject(tenant, projectId, leftDatasetId);
+        requireDatasetOfProject(tenant, projectId, rightDatasetId);
         IntegrationModel model = repository.getOrCreate(tenant, projectId);
 
         Map<String, String> params = new LinkedHashMap<>();
@@ -848,8 +948,8 @@ public class IntegrationModelService {
         OperatorResult result = orchestrator.execute("schema-integration", request);
         if (!result.success()) {
             throw new JobFailureException(
-                    result.errorCode() != null ? result.errorCode() : "SUGGEST_FAILED",
-                    result.errorMessage() != null ? result.errorMessage() : "suggestion failed");
+                    result.errorCodeOr("SUGGEST_FAILED"),
+                    result.errorMessageOr("suggestion failed"));
         }
 
         List<ModelMapping> persisted = new ArrayList<>();
@@ -864,7 +964,7 @@ public class IntegrationModelService {
                 }
                 String label = c.path("label").asText(null);
                 ModelMapping suggestion = new ModelMapping(
-                        UUID.randomUUID(), tenantUuid(tenant), model.id(),
+                        UUID.randomUUID(), tenant.uuid(), model.id(),
                         MappingKinds.DATATYPE, iriA, iriB, label,
                         ModelMapping.SUGGESTED, c.toString(), author, null, Instant.now());
                 persisted.add(repository.addMapping(tenant, suggestion));
@@ -886,16 +986,17 @@ public class IntegrationModelService {
      */
     public ModelConstraint addConstraint(TenantContext tenant, UUID projectId,
                                          String classIri, String expression) {
-        validateExpression(tenant, classIri, expression);
+        validateExpression(tenant, projectId, classIri, expression);
         IntegrationModel model = repository.getOrCreate(tenant, projectId);
         ModelConstraint constraint = new ModelConstraint(
-                UUID.randomUUID(), tenantUuid(tenant), model.id(),
-                classIri, expression, false, Instant.now(), "MANUAL");
+                UUID.randomUUID(), tenant.uuid(), model.id(),
+                classIri, expression, false, Instant.now(), ModelConstraint.MANUAL);
         return repository.addConstraint(tenant, constraint);
     }
 
-    private void validateExpression(TenantContext tenant, String classIri, String expression) {
+    private void validateExpression(TenantContext tenant, UUID projectId, String classIri, String expression) {
         Map<String, String> params = new LinkedHashMap<>();
+        params.put("projectId", projectId.toString());
         params.put("classIri", classIri);
         params.put("expression", expression);
         OperatorRequest request = new OperatorRequest(
@@ -903,7 +1004,7 @@ public class IntegrationModelService {
         OperatorResult result = orchestrator.execute("query-engine", request);
         if (!result.success()) {
             throw new IllegalArgumentException(
-                    result.errorMessage() != null ? result.errorMessage() : "invalid constraint expression");
+                    result.errorMessageOr("invalid constraint expression"));
         }
     }
 
@@ -916,10 +1017,10 @@ public class IntegrationModelService {
      * has no tuple identity to preserve because LIMA's rendered string never carried one. The
      * persisted text is therefore the constraint instantiated at {@code t1 = t2}: a valid weakening,
      * fine to SHOW a reviewer as evidence, but not the guarantee LIMA found. Enforcing it splices
-     * that text into the {@code int_} view's WHERE and the {@code q_} quarantine's WHERE NOT, where
-     * it is either constant-TRUE (filters nothing, so the accept affordance promises what it cannot
-     * deliver) or constant-FALSE (quarantines the entire class), and is NULL — hence dropped from
-     * both views — on every NULL-bearing row either way. Until enforcement understands inter-tuple
+     * that text into the {@code int_} view's WHERE and the {@code q_} quarantine's WHERE … IS NOT
+     * TRUE, where it is either constant-TRUE (filters nothing, so the accept affordance promises
+     * what it cannot deliver) or constant-FALSE (quarantines the entire class), and is NULL — hence
+     * quarantined — on every NULL-bearing row either way. Until enforcement understands inter-tuple
      * semantics, the honest state for a discovered candidate is display-only.
      *
      * <p>Disabling stays allowed in both directions: the block is about not creating a filter the
@@ -931,23 +1032,158 @@ public class IntegrationModelService {
         // The refusal reads the resolved row. It used to re-scan the URL project's list and fall
         // through on a miss, so naming another project's URL enforced that project's candidate.
         ModelConstraint constraint = requireConstraint(tenant, projectId, constraintId);
-        if (enforced && "DISCOVERED".equals(constraint.origin())) {
+        if (enforced && ModelConstraint.DISCOVERED.equals(constraint.origin())) {
             throw new IllegalArgumentException(
                     "A discovered constraint is evidence only and cannot be enforced:"
                     + " constraint discovery states its result over a PAIR of rows, and"
                     + " enforcement can only apply a single-row filter, so what is stored"
                     + " here is the candidate collapsed to one row — not the constraint"
                     + " that was found. Enforcing it would filter nothing (or everything)"
-                    + " and would silently drop NULL-bearing rows. Inter-tuple enforcement"
+                    + " and would quarantine every NULL-bearing row. Inter-tuple enforcement"
                     + " is not implemented; author an equivalent single-row constraint by"
                     + " hand to enforce one.");
         }
+        if (enforced) {
+            checkEnforceable(tenant, projectId, constraint);
+        }
         repository.setConstraintEnforced(tenant, constraintId, enforced);
+    }
+
+    /**
+     * Enforcing re-checks the rule against the class as it is served now, and then runs it once
+     * over the class's rows with the {@code constraint-impact} probe. The save-time check cannot
+     * stand in for either: it accepts a rule unchecked while its class is not promoted, and it
+     * plans the rule over an empty probe, so an error that needs a real row (a cast one value
+     * cannot take) only appeared once the rule was enforced — on every query of the class, for
+     * every member, with a message that did not name the rule. The probe runs over every row
+     * the class's sources emit, not only the rows its other rules keep. On a live class it is
+     * one query on the source.
+     */
+    private void checkEnforceable(TenantContext tenant, UUID projectId, ModelConstraint constraint) {
+        Map<String, String> params = new LinkedHashMap<>();
+        params.put("projectId", projectId.toString());
+        params.put("classIri", constraint.classIri());
+        params.put("expression", constraint.expression());
+        OperatorResult validation = orchestrator.execute("query-engine",
+                new OperatorRequest(tenant.value(), null, "validate-constraint", params));
+        if (!validation.success()) {
+            throw cannotEnforce(constraint, validation.errorMessageOr("the engine refused it"));
+        }
+        if (!"true".equals(validation.data().get("validated"))) {
+            throw notServed(constraint);
+        }
+        // Over every row, no other rule applied: the quarantine view evaluates each rule on every
+        // row, so a rule that fails only on a row another rule sets aside still breaks it.
+        params.put("allRows", "true");
+        OperatorResult impact = orchestrator.execute("query-engine",
+                new OperatorRequest(tenant.value(), null, "constraint-impact", params));
+        if (!impact.success()) {
+            throw cannotEnforce(constraint, impact.errorMessageOr("the engine could not run it"));
+        }
+        if (!"ok".equals(impact.data().get("status"))) {
+            throw notServed(constraint);
+        }
+    }
+
+    private static IllegalArgumentException cannotEnforce(ModelConstraint constraint, String reason) {
+        return new IllegalArgumentException("The rule '" + constraint.expression()
+                + "' cannot be enforced: " + reason);
+    }
+
+    private static IllegalArgumentException notServed(ModelConstraint constraint) {
+        return new IllegalArgumentException("The rule '" + constraint.expression()
+                + "' cannot be enforced yet: its class is not in the active schema version, so the"
+                + " rule cannot be checked against the rows it would filter. Promote a schema"
+                + " version that includes the class first.");
     }
 
     public void deleteConstraint(TenantContext tenant, UUID projectId, UUID constraintId) {
         requireConstraint(tenant, projectId, constraintId);
         repository.deleteConstraint(tenant, constraintId);
+    }
+
+    // ─── validate (what a rebuild would produce, nothing written) ─────────────
+
+    /** One integrated class a compile would produce: its IRI, the name OQL uses, its sources. */
+    public record IntegratedClassPreview(String iri, String name, List<String> sourceClasses) {}
+
+    /** One accepted alignment a compile would defer, with the integrator's reason (J4-F8). */
+    public record DeferredAlignment(@Nullable UUID mappingId, String iriA, String iriB, String label,
+                                    String type, String reason, @Nullable String classA,
+                                    @Nullable String classB) {}
+
+    /**
+     * What a rebuild would produce right now, without writing anything (UI audit J4-P5 "compile
+     * validates", J4-F8). {@code status} is {@code ok}, {@code empty} (no source is enrolled) or
+     * {@code invalid} — an alignment the integrator refuses outright, or a source with no schema —
+     * with the operator's code and sentence; the lists are empty unless {@code ok}.
+     */
+    public record ModelValidation(String status, @Nullable String errorCode, @Nullable String message,
+                                  Map<String, String> detail,
+                                  List<IntegratedClassPreview> integratedClasses,
+                                  List<UUID> appliedMappingIds, List<DeferredAlignment> deferred) {
+        static ModelValidation notOk(String status, @Nullable String code, @Nullable String message) {
+            return notOk(status, code, message, Map.of());
+        }
+
+        static ModelValidation notOk(String status, @Nullable String code, @Nullable String message,
+                                     Map<String, String> detail) {
+            return new ModelValidation(status, code, message, detail, List.of(), List.of(), List.of());
+        }
+    }
+
+    /**
+     * Run the integration a rebuild would run — the same enrolled sources and accepted alignments
+     * — and report it, without starting a run, superseding a draft or writing a graph. Reads only
+     * the enrolled source schemas (no data, no wrapper verify, no profiling), which is what makes
+     * it cheap enough to ask before every compile.
+     */
+    public ModelValidation validateModel(TenantContext tenant, UUID projectId) {
+        ModelBundle bundle = getBundle(tenant, projectId);
+        List<String> datasetIds = distinctDatasetIds(bundle.sources());
+        if (datasetIds.isEmpty()) {
+            return ModelValidation.notOk("empty", null, "No source is enrolled in this model yet.");
+        }
+        // The compile's own refusals that read graphs only, asked first, so a green Check is not
+        // followed by a compile that fails on one of them.
+        try {
+            requireDatasetsOfProject(tenant, projectId,
+                    bundle.sources().stream().map(ModelSource::datasetId).distinct().toList());
+            verdicts.rejectStaleEditedWrappers(tenant, projectId, bundle.sources());
+        } catch (JobFailureException refused) {
+            return ModelValidation.notOk("invalid", refused.errorCode(), refused.getMessage(), refused.detail());
+        }
+        Map<String, String> params = new LinkedHashMap<>();
+        params.put("projectId", projectId.toString());
+        params.put("sourceDatasetIds", toJson(datasetIds));
+        params.put("alignments", acceptedAlignmentsJson(bundle.mappings()).toString());
+        OperatorResult result = orchestrator.execute("schema-integration",
+                new OperatorRequest(tenant.value(), null, "validate", params));
+        if (!result.success()) {
+            return ModelValidation.notOk("invalid", result.errorCode(), result.errorMessage(),
+                    JobFailureException.detailOf(result.data()));
+        }
+        try {
+            List<IntegratedClassPreview> classes = new ArrayList<>();
+            for (JsonNode c : objectMapper.readTree(result.data().getOrDefault("integratedClasses", "[]"))) {
+                List<String> members = new ArrayList<>();
+                c.path("sourceClasses").forEach(m -> members.add(m.asText()));
+                classes.add(new IntegratedClassPreview(c.path("iri").asText(), c.path("name").asText(), members));
+            }
+            List<DeferredAlignment> deferred = new ArrayList<>();
+            for (JsonNode d : objectMapper.readTree(result.data().getOrDefault("unusedAlignments", "[]"))) {
+                String id = d.path("mappingId").asText("");
+                deferred.add(new DeferredAlignment(id.isBlank() ? null : UUID.fromString(id),
+                        d.path("iriA").asText(), d.path("iriB").asText(), d.path("label").asText(),
+                        d.path("type").asText(), d.path("reason").asText(DEFAULT_DEFERRAL_REASON),
+                        d.hasNonNull("classA") ? d.path("classA").asText() : null,
+                        d.hasNonNull("classB") ? d.path("classB").asText() : null));
+            }
+            return new ModelValidation("ok", null, null, Map.of(), classes,
+                    parseIdList(result.data().get("appliedMappingIds")), deferred);
+        } catch (com.fasterxml.jackson.core.JacksonException | IllegalArgumentException e) {
+            throw new IllegalStateException("schema-integration validate returned a malformed report", e);
+        }
     }
 
     // ─── compile ──────────────────────────────────────────────────────────────
@@ -970,12 +1206,17 @@ public class IntegrationModelService {
     public Map<String, String> rebuildToDraft(TenantContext tenant, UUID projectId,
                                               @Nullable UUID actor, ProgressReporter progress) {
         IntegrationModel model = repository.getOrCreate(tenant, projectId);
-        // Both reads, and both BEFORE supersedeDraftRuns below — see rejectStaleEditedWrappers'
-        // javadoc: superseding is destructive (it retires an existing DRAFT the user could still
-        // promote and returns its mappings to PENDING), so a compile that is about to be refused
-        // must not have run it.
+        // Read before the model is: an edit counted after this is one the draft may not hold, and
+        // the promote compares against it to decide whether the rebuild mark may be cleared.
+        long modelRebuildSeq = repository.modelRebuildSeq(tenant, model.id());
+        // Both reads, and both BEFORE supersedeDraftRuns below — see
+        // WrapperVerdicts.rejectStaleEditedWrappers' javadoc: superseding is destructive (it
+        // retires an existing DRAFT the user could still promote and returns its mappings to
+        // PENDING), so a compile that is about to be refused must not have run it.
         ModelBundle bundle = getBundle(tenant, projectId);
-        rejectStaleEditedWrappers(tenant, bundle.sources());
+        requireDatasetsOfProject(tenant, projectId,
+                bundle.sources().stream().map(ModelSource::datasetId).distinct().toList());
+        verdicts.rejectStaleEditedWrappers(tenant, projectId, bundle.sources());
 
         // Any earlier draft this run displaces is abandoned; release its mapping records first
         // so they are re-evaluated rather than stranded as APPLIED against a dead version.
@@ -986,25 +1227,13 @@ public class IntegrationModelService {
         // of THIS compile against the CURRENT snapshot — never the one persisted at save time
         // against bytes that may since have been refreshed away.
         progress.stage("re-verifying wrappers of " + bundle.sources().size() + " source class(es)");
-        List<ModelSource> sources = refreshWrapperVerdicts(tenant, bundle.sources());
+        List<ModelSource> sources = verdicts.refreshWrapperVerdicts(tenant, projectId, bundle.sources());
 
         // sourceDatasetIds = all distinct enrolled datasets (N-ary).
-        List<String> datasetIds = new ArrayList<>();
-        for (ModelSource s : sources) {
-            String id = s.datasetId().toString();
-            if (!datasetIds.contains(id)) {
-                datasetIds.add(id);
-            }
-        }
+        List<String> datasetIds = distinctDatasetIds(sources);
 
-        // classWrappers = {classIri: {sql, expansionStatus}} for sources with an edited wrapper —
-        // the verdict rides alongside the sql it was computed for (see applyWrapperOverrides).
-        var classWrappers = objectMapper.createObjectNode();
-        for (ModelSource s : sources) {
-            if (s.wrapperSql() != null && !s.wrapperSql().isBlank()) {
-                classWrappers.set(s.classIri(), wrapperOverrideNode(s));
-            }
-        }
+        // classWrappers from the REFRESHED sources, so each verdict is this compile's.
+        var classWrappers = classWrappersJson(sources);
 
         Map<String, String> params = new LinkedHashMap<>();
         params.put("sourceDatasetIds", toJson(datasetIds));
@@ -1013,34 +1242,11 @@ public class IntegrationModelService {
         params.put("projectId", projectId.toString());
         params.put("modelId", model.id().toString());
 
-        IntegrationRun run = repository.startRun(tenant, model.id(), IntegrationRunMode.REBUILD, null, null);
-        Map<String, String> data;
-        try {
-            progress.stage("integrating " + datasetIds.size() + " dataset(s) into a draft schema");
-            OperatorRequest request = new OperatorRequest(tenant.value(), actor, "compile", params);
-            OperatorResult result = orchestrator.execute("schema-integration", request);
-            if (!result.success()) {
-                repository.markRunFailed(tenant, run.id(),
-                        result.errorCode() != null ? result.errorCode() : "COMPILE_FAILED",
-                        result.errorMessage() != null ? result.errorMessage() : "compile failed");
-                throw new JobFailureException(
-                        result.errorCode() != null ? result.errorCode() : "COMPILE_FAILED",
-                        result.errorMessage() != null ? result.errorMessage() : "compile failed");
-            }
-            data = result.data();
-        } catch (JobFailureException e) {
-            throw e;
-        } catch (RuntimeException e) {
-            repository.markRunFailed(tenant, run.id(), "COMPILE_FAILED", String.valueOf(e.getMessage()));
-            throw e;
-        }
-        recordRunOutcome(tenant, model.id(), run.id(), data);
-        progress.stage("profiling wrapper output of the draft");
-        triggerWrapperOutputProfiling(tenant, actor, data.get("draftVersionId"));
-
-        Map<String, String> out = new LinkedHashMap<>(data);
-        out.put("integrationRunId", run.id().toString());
-        return out;
+        IntegrationRun run = repository.startRun(tenant, model.id(), IntegrationRunMode.REBUILD, null, null,
+                modelRebuildSeq);
+        return executeRun(tenant, model.id(), run, actor, "compile", params,
+                "COMPILE_FAILED", "compile failed", progress,
+                "integrating " + datasetIds.size() + " dataset(s) into a draft schema");
     }
 
     /**
@@ -1058,6 +1264,8 @@ public class IntegrationModelService {
                                                            UUID datasetId, @Nullable UUID actor,
                                                            ProgressReporter progress) {
         IntegrationModel model = repository.getOrCreate(tenant, projectId);
+        long modelRebuildSeq = repository.modelRebuildSeq(tenant, model.id());
+        requireDatasetsOfProject(tenant, projectId, List.of(datasetId));
         if (model.rebuildRequired()) {
             throw new JobFailureException("REBUILD_REQUIRED",
                     "Integrated material changed; a full rebuild is required before incremental adds.");
@@ -1066,31 +1274,28 @@ public class IntegrationModelService {
                 .orElseThrow(() -> new JobFailureException("NO_BASELINE",
                         "No promoted baseline; run a full rebuild and promote it first."));
         UUID baseVersionId = baseline.promotedVersionId();
-        GraphVersion active = graphStore.currentVersion(tenant);
+        GraphVersion active = graphStore.currentVersion(tenant, projectId);
         if (baseVersionId == null || active == null || !active.id().equals(baseVersionId)) {
             throw new JobFailureException("STALE_INCREMENTAL_BASE",
                     "The model's baseline is no longer the active graph.");
         }
 
         // Reads, and before the destructive supersede below for the same reason as in
-        // rebuildToDraft — see rejectStaleEditedWrappers' javadoc.
+        // rebuildToDraft — see WrapperVerdicts.rejectStaleEditedWrappers' javadoc.
         ModelBundle bundle = getBundle(tenant, projectId);
-        rejectStaleEditedWrappers(tenant, bundle.sources().stream()
-                .filter(s -> s.datasetId().equals(datasetId)).toList());
+        List<ModelSource> newSources = bundle.sources().stream()
+                .filter(s -> s.datasetId().equals(datasetId)).toList();
+        verdicts.rejectStaleEditedWrappers(tenant, projectId, newSources);
 
         // Any earlier draft this run displaces is abandoned (both branch off the same baseline);
         // release its mapping records before building the payload so they are re-sent.
         repository.supersedeDraftRuns(tenant, model.id());
         // classWrappers only for the new source.
-        var classWrappers = objectMapper.createObjectNode();
-        for (ModelSource s : bundle.sources()) {
-            if (s.datasetId().equals(datasetId) && s.wrapperSql() != null && !s.wrapperSql().isBlank()) {
-                classWrappers.set(s.classIri(), wrapperOverrideNode(s));
-            }
-        }
+        var classWrappers = classWrappersJson(newSources);
 
         Map<String, String> params = new LinkedHashMap<>();
         params.put("modelId", model.id().toString());
+        params.put("projectId", projectId.toString());
         params.put("baseVersionId", baseVersionId.toString());
         params.put("newDatasetId", datasetId.toString());
         params.put("newMappings",
@@ -1100,198 +1305,199 @@ public class IntegrationModelService {
         params.put("classWrappers", classWrappers.toString());
 
         IntegrationRun run = repository.startRun(tenant, model.id(),
-                IntegrationRunMode.INCREMENTAL, baseVersionId, datasetId);
+                IntegrationRunMode.INCREMENTAL, baseVersionId, datasetId, modelRebuildSeq);
+        return executeRun(tenant, model.id(), run, actor, "incremental-integrate", params,
+                "INCREMENTAL_FAILED", "incremental integration failed", progress,
+                "integrating the new source onto the promoted baseline");
+    }
+
+    /**
+     * Refuses a compile that would read a dataset of another project. A project's live schema
+     * holds only its own datasets: a model row naming another project's dataset (written before
+     * enrolment checked the project, or by a path that forgot to) would otherwise publish that
+     * project's data into this one, where its members could query it.
+     *
+     * <p>Skipped only in a test wiring built without the repository port; the application always
+     * has it.
+     */
+    private void requireDatasetsOfProject(TenantContext tenant, UUID projectId, Collection<UUID> datasetIds) {
+        if (dataRepositories == null) {
+            return;
+        }
+        for (UUID datasetId : datasetIds) {
+            if (!projectId.equals(projectOf(tenant, datasetId))) {
+                // The id the model already holds and no name: the dataset is not this project's.
+                throw new JobFailureException("DATASET_OF_ANOTHER_PROJECT",
+                        "Dataset " + datasetId + " is not a dataset of this project, and a compile reads only"
+                                + " its own project's datasets. Remove it from the model and compile again.",
+                        Map.of("datasetId", datasetId.toString()));
+            }
+        }
+    }
+
+    /**
+     * Refuses enrolling, or suggesting alignments over, a dataset of another project, in the 404
+     * of a dataset that does not exist. The routes check this too; here it holds for every caller,
+     * so no path can put another project's classes into this project's model. Skipped only in a
+     * test wiring built without the repository port.
+     */
+    private void requireDatasetOfProject(TenantContext tenant, UUID projectId, UUID datasetId) {
+        if (dataRepositories != null && !projectId.equals(projectOf(tenant, datasetId))) {
+            throw new ResourceNotFoundException("Dataset not found: " + datasetId);
+        }
+    }
+
+    private @Nullable UUID projectOf(TenantContext tenant, UUID datasetId) {
+        DataRepositoryRepository repositories = java.util.Objects.requireNonNull(dataRepositories);
+        return datasetRepository.findById(tenant, datasetId)
+                .flatMap(d -> repositories.findById(tenant, d.repositoryId()))
+                .map(DataRepository::projectId)
+                .orElse(null);
+    }
+
+    /**
+     * What both compile paths do once their run is started: report {@code stage}, run the
+     * operator, and on failure mark the run FAILED with the operator's code and message (the
+     * mode's defaults when it gave none) before failing the job; otherwise record the draft and
+     * its mapping applications and profile the draft's wrapper output. The returned map is the
+     * operator's, plus {@code integrationRunId}.
+     */
+    /**
+     * Fails the run with this code, or with the timeout when the deadline ended its job: a failure
+     * that comes back after that is usually the interrupt itself, and asking the job first also
+     * clears the interrupt, without which the write fails on the job's thread and the run stays
+     * RUNNING until a restart.
+     */
+    private void failRun(TenantContext tenant, IntegrationRun run, ProgressReporter progress,
+                         String code, String message) {
+        try {
+            progress.requireLive();
+        } catch (JobFailureException ended) {
+            repository.markRunFailed(tenant, run.id(), ended.errorCode(), ended.getMessage());
+            throw ended;
+        }
+        repository.markRunFailed(tenant, run.id(), code, message);
+    }
+
+    private Map<String, String> executeRun(TenantContext tenant, UUID modelId, IntegrationRun run,
+                                           @Nullable UUID actor, String operation,
+                                           Map<String, String> params, String defaultCode,
+                                           String defaultMessage, ProgressReporter progress,
+                                           String stage) {
         Map<String, String> data;
         try {
-            progress.stage("integrating the new source onto the promoted baseline");
-            OperatorRequest request = new OperatorRequest(
-                    tenant.value(), actor, "incremental-integrate", params);
+            progress.stage(stage);
+            OperatorRequest request = new OperatorRequest(tenant.value(), actor, operation, params);
             OperatorResult result = orchestrator.execute("schema-integration", request);
             if (!result.success()) {
-                repository.markRunFailed(tenant, run.id(),
-                        result.errorCode() != null ? result.errorCode() : "INCREMENTAL_FAILED",
-                        result.errorMessage() != null ? result.errorMessage() : "incremental integration failed");
-                throw new JobFailureException(
-                        result.errorCode() != null ? result.errorCode() : "INCREMENTAL_FAILED",
-                        result.errorMessage() != null ? result.errorMessage() : "incremental integration failed");
+                String code = result.errorCodeOr(defaultCode);
+                String message = result.errorMessageOr(defaultMessage);
+                failRun(tenant, run, progress, code, message);
+                throw new JobFailureException(code, message, result.data());
             }
             data = result.data();
         } catch (JobFailureException e) {
             throw e;
         } catch (RuntimeException e) {
-            repository.markRunFailed(tenant, run.id(), "INCREMENTAL_FAILED", String.valueOf(e.getMessage()));
+            failRun(tenant, run, progress, defaultCode, String.valueOf(e.getMessage()));
             throw e;
         }
-        recordRunOutcome(tenant, model.id(), run.id(), data);
+        try {
+            // A compile that comes back after its job was ended does not offer its draft.
+            progress.requireLive();
+        } catch (JobFailureException e) {
+            repository.markRunFailed(tenant, run.id(), e.errorCode(), e.getMessage());
+            throw e;
+        }
+        recordRunOutcome(tenant, modelId, run.id(), data);
         progress.stage("profiling wrapper output of the draft");
-        triggerWrapperOutputProfiling(tenant, actor, data.get("draftVersionId"));
+        profiler.afterCompile(tenant, actor, data.get("draftVersionId"));
 
         Map<String, String> out = new LinkedHashMap<>(data);
         out.put("integrationRunId", run.id().toString());
         return out;
     }
 
-    /**
-     * Refuse to compile an EDITED wrapper that names a source column the dataset has since lost
-     * (V47) — the other half of {@link #reseedUneditedWrappers}, for the wrappers re-seeding must
-     * never touch.
-     *
-     * <p><b>Runs before anything destructive, and the call ORDER is the guarantee — not a
-     * detail.</b> Both compile paths must call this before {@link
-     * IntegrationModelRepository#supersedeDraftRuns}, not only before {@code startRun}: superseding
-     * retires any outstanding DRAFT run to SUPERSEDED and returns its mapping applications to
-     * PENDING, so a compile refused after it would have destroyed a compiled-but-unpromoted draft
-     * the user could still have promoted — punishing them for an unrelated stale wrapper. Checked
-     * first, nothing is recorded, nothing is superseded, nothing is drafted, nothing is promoted,
-     * and the schema version currently serving queries keeps serving them. What the user gets instead
-     * of DuckDB's {@code Binder Error: Referenced column "city" not found in FROM clause!} at
-     * query time — carrying the wrapper's SQL and naming neither the dataset nor the repair — is a
-     * message at compile time naming the dataset, the class, the columns that went away and the
-     * columns that replaced them.
-     *
-     * <p><b>Deliberately conservative: it only fires on a column that provably existed and
-     * provably went away.</b> "Old" is what the ACTIVE schema graph records for this source class
-     * ({@code nx:sourceRef} on its properties — the physical column names), "new" is what the
-     * freshly bootstrapped source graph records, and only the difference is looked for, as an
-     * exact identifier token, in the wrapper text. A false positive here would fail a legitimate
-     * compile, which is worse than the defect: so nothing is inferred about identifiers in general
-     * (a function name, a struct path, an alias), and a class with no promoted history — nothing
-     * to have lost — is skipped entirely.
-     *
-     * <p><b>Known limit, precisely scoped:</b> {@code JsonBootstrap} writes {@code nx:sourceRef}
-     * as either a bare relative key or {@code key[*]} — never a dotted path. A bare key is a single
-     * identifier token, so a removed <em>scalar</em> JSON leaf IS caught here exactly like a CSV
-     * column. What is missed is the <b>array-leaf shape {@code key[*]}</b>, which no tokenisation
-     * of the wrapper can produce (the wrapper reaches it through {@code UNNEST} and a row alias),
-     * so a removed array leaf still fails at query time as before. Flat sources — CSV, PARQUET,
-     * every relational import, which is where V47 was found — are covered in full.
-     */
-    private void rejectStaleEditedWrappers(TenantContext tenant, List<ModelSource> sources) {
-        List<ModelSource> edited = sources.stream()
-                .filter(s -> s.wrapperEdited() && s.wrapperSql() != null && !s.wrapperSql().isBlank())
-                .toList();
-        if (edited.isEmpty()) {
-            return;
+    /** Each enrolled dataset once, in enrolment order — the operator's {@code sourceDatasetIds}. */
+    private static List<String> distinctDatasetIds(List<ModelSource> sources) {
+        List<String> datasetIds = new ArrayList<>();
+        for (ModelSource s : sources) {
+            String id = s.datasetId().toString();
+            if (!datasetIds.contains(id)) {
+                datasetIds.add(id);
+            }
         }
-        Model active = graphStore.query(tenant,
-                "CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <urn:aran:schema> { ?s ?p ?o } }");
-        Map<UUID, Model> sourceGraphs = new LinkedHashMap<>();
-        for (ModelSource s : edited) {
-            Set<String> promotedRefs = sourceRefsOf(active, s.classIri());
-            if (promotedRefs.isEmpty()) {
-                continue; // never promoted, or no recorded columns — nothing can have been lost
-            }
-            Model sourceGraph = sourceGraphs.computeIfAbsent(
-                    s.datasetId(), id -> constructSourceGraph(tenant, id));
-            Set<String> currentRefs = sourceRefsOf(sourceGraph, s.classIri());
-            if (currentRefs.isEmpty()) {
-                continue; // the source graph says nothing about this class — do not guess
-            }
-            Set<String> removed = new LinkedHashSet<>(promotedRefs);
-            currentRefs.forEach(removed::remove);
-            if (removed.isEmpty()) {
-                continue;
-            }
-            Set<String> mentioned = WrapperSqlValidator.identifierTokens(s.wrapperSql());
-            List<String> stale = removed.stream()
-                    .filter(col -> mentioned.contains(col.toLowerCase(java.util.Locale.ROOT)))
-                    .sorted()
-                    .toList();
-            if (stale.isEmpty()) {
-                continue;
-            }
-            throw new JobFailureException("WRAPPER_STALE",
-                    "Dataset " + s.datasetId() + ": the edited wrapper for class " + s.classIri()
-                            + " references column(s) the source no longer has: "
-                            + String.join(", ", stale)
-                            + ". The source's columns are now: "
-                            + currentRefs.stream().sorted().collect(java.util.stream.Collectors.joining(", "))
-                            + ". Edit the wrapper on the Wrapper tab and compile again; the active"
-                            + " schema keeps serving queries until you do.");
-        }
+        return datasetIds;
     }
 
     /**
-     * The drift half of the save-time column check. {@code verify-wrapper} reads a class's columns
-     * from the ACTIVE schema, which after a source refresh still maps the columns the source lost —
-     * so, unexcused, the check refused exactly the edit {@link #rejectStaleEditedWrappers}'
-     * {@code WRAPPER_STALE} message asks for, and an edited wrapper over a drifted source had no
-     * repair path short of un-enrolling the dataset. A missing column whose raw source column (its
-     * ACTIVE {@code nx:sourceRef}, which verify reports alongside) the dataset's current source
-     * graph no longer declares — the same promoted-minus-current difference the compile refusal
-     * diffs — is not missing, it goes away at the next rebuild; a rename or drop of a column the
-     * source still has stays refused.
-     *
-     * <p>A verdict left with nothing missing is saved retryable ({@code "stale:"}, see
-     * {@link #verdictNeedsRefresh}) rather than with the operator's "does not output" reason: it
-     * was computed against a class shape the next compile replaces, and a non-retryable reason
-     * would outlive that compile and mislabel the wrapper's badge for good. The compile-time
-     * re-verify applies the same excuse, since it too runs against the pre-rebuild ACTIVE schema.
+     * {@code classWrappers} = {classIri: {sql, expansionStatus}} for the sources that carry a
+     * wrapper — the verdict rides alongside the sql it was computed for (see
+     * {@code applyWrapperOverrides}).
      */
-    private WrapperVerdict excuseColumnsTheSourceDropped(TenantContext tenant, UUID datasetId,
-                                                         String classIri, WrapperVerdict verdict) {
-        if (verdict.missingSourceColumns().isEmpty()) {
-            return verdict;
-        }
-        Set<String> currentRefs = sourceRefsOf(constructSourceGraph(tenant, datasetId), classIri);
-        if (currentRefs.isEmpty()) {
-            return verdict; // the source graph says nothing about this class — do not guess
-        }
-        List<String> dropped = new ArrayList<>();
-        List<String> stillMissing = new ArrayList<>();
-        for (String column : verdict.missingColumns()) {
-            String raw = verdict.missingSourceColumns().get(column);
-            if (raw != null && !currentRefs.contains(raw)) {
-                dropped.add(raw);
-            } else {
-                stillMissing.add(column);
+    private com.fasterxml.jackson.databind.node.ObjectNode classWrappersJson(Collection<ModelSource> sources) {
+        var classWrappers = objectMapper.createObjectNode();
+        for (ModelSource s : sources) {
+            if (s.wrapperSql() != null && !s.wrapperSql().isBlank()) {
+                classWrappers.set(s.classIri(), wrapperOverrideNode(s));
             }
         }
-        if (dropped.isEmpty()) {
-            return verdict;
-        }
-        if (!stillMissing.isEmpty()) {
-            return new WrapperVerdict(verdict.status(), verdict.reason(), stillMissing);
-        }
-        return new WrapperVerdict("OPAQUE", "stale: saved while the active schema still maps"
-                + " column(s) the source no longer has (" + String.join(", ", dropped)
-                + ") — it will be re-verified at the next compile");
+        return classWrappers;
     }
-
-    /** The physical column names ({@code nx:sourceRef}) the graph records for one source class. */
-    private static Set<String> sourceRefsOf(Model graph, String classIri) {
-        Set<String> refs = new LinkedHashSet<>();
-        Property sourceRef = graph.createProperty(NS_SOURCE_REF);
-        Resource cls = graph.getResource(classIri);
-        for (Statement domain : graph.listStatements(null, RDFS.domain, cls).toList()) {
-            Statement ref = domain.getSubject().getProperty(sourceRef);
-            if (ref != null && ref.getObject().isLiteral()) {
-                refs.add(ref.getString());
-            }
-        }
-        return refs;
-    }
-
-    private static final String NS_SOURCE_REF = "http://www.essi.upc.edu/DTIM/NextiaDI/sourceRef";
 
     /**
      * Model-aware promotion of a DRAFT run's draft version. Verifies the run belongs to the
      * project's model and is a DRAFT, promotes its draft, points the model's active run at it,
      * and clears {@code rebuild_required} after a successful full rebuild.
+     *
+     * <p>Runs under the organisation's {@link SchemaVersionLock}: the run checks, the
+     * graph write and the row flip happen one promote or rollback at a time, so the loser of two
+     * promotes of one draft finds it promoted and gets the 409 below.
      */
     public GraphVersion promoteRun(TenantContext tenant, UUID projectId, UUID runId, UUID actor) {
-        IntegrationModel model = repository.getOrCreate(tenant, projectId);
-        IntegrationRun run = repository.findRun(tenant, runId)
-                .orElseThrow(() -> new IllegalArgumentException("run not found: " + runId));
-        if (!run.modelId().equals(model.id())) {
-            throw new IllegalArgumentException("run " + runId + " does not belong to this model");
+        return promoteRunWithOutcome(tenant, projectId, runId, actor).version();
+    }
+
+    /**
+     * {@link #promoteRun}, also saying whether the model changed after the run read it: such a
+     * promote leaves the model marked for a full rebuild, because the draft is not current.
+     */
+    public PromoteOutcome promoteRunWithOutcome(TenantContext tenant, UUID projectId, UUID runId,
+                                                UUID actor) {
+        return versionLock.call(tenant, () -> promoteRunLocked(tenant, projectId, runId, actor));
+    }
+
+    /** A promoted version, and whether model edits made after its run read the model are not in it. */
+    public record PromoteOutcome(GraphVersion version, boolean laterModelChanges) {
+    }
+
+    /**
+     * The conflict a promote of this version would meet, or empty when one would be accepted —
+     * the caller's role aside, which the web layer checks. The version summary reports it so a
+     * page offers Promote only where the server accepts it; {@link #promoteRunLocked} throws the
+     * same answer, so the two cannot disagree.
+     *
+     * <p>A version an integration run produced is decided by its run, as its promote is; any other
+     * version is promotable only while it is a draft, as the graph store decides.
+     */
+    public Optional<ConflictException> promoteRefusal(TenantContext tenant, GraphVersion version) {
+        // Every status is looked up, HISTORICAL too: its promote goes through its run, and a
+        // shortcut to "not a draft" gave the summary other words than the promote's.
+        Optional<IntegrationRun> run = repository.findRunByDraftVersion(tenant, version.id());
+        if (run.isPresent()) {
+            return runRefusal(run.get());
         }
-        UUID draftVersionId = run.draftVersionId();
+        return "DRAFT".equals(version.status())
+                ? Optional.empty()
+                : Optional.of(ConflictException.notADraft(version.versionNumber(), version.status()));
+    }
+
+    private static Optional<ConflictException> runRefusal(IntegrationRun run) {
         if (run.status() == IntegrationRunStatus.SUPERSEDED) {
-            throw new PromoteConflictException(PromoteConflictException.DRAFT_SUPERSEDED,
+            return Optional.of(new PromoteConflictException(PromoteConflictException.DRAFT_SUPERSEDED,
                     "This draft was superseded by a newer compile of the same integration model, "
                             + "which returned its alignments to pending. Promote the newest draft, "
-                            + "or rebuild.", List.of());
+                            + "or rebuild."));
         }
         if (run.status() != IntegrationRunStatus.DRAFT) {
             // A 409, not a 500: the common way here is a promote retried after the browser gave
@@ -1301,53 +1507,56 @@ public class IntegrationModelService {
                         + "after the page stopped waiting";
                 default -> "it is " + run.status();
             };
-            throw new ConflictException(ConflictException.NOT_A_DRAFT,
+            return Optional.of(new ConflictException(ConflictException.NOT_A_DRAFT,
                     "This compile run cannot be promoted: " + why + ". Reload to see the current "
-                            + "schema version.");
+                            + "schema version."));
+        }
+        return Optional.empty();
+    }
+
+    private PromoteOutcome promoteRunLocked(TenantContext tenant, UUID projectId, UUID runId, UUID actor) {
+        IntegrationModel model = repository.getOrCreate(tenant, projectId);
+        // A run of another project's model is not found, as an unknown id is: findRun is scoped
+        // to the organisation, and a second sentence would confirm the run exists elsewhere.
+        IntegrationRun run = repository.findRun(tenant, runId)
+                .filter(r -> r.modelId().equals(model.id()))
+                .orElseThrow(() -> new ResourceNotFoundException("Run not found: " + runId));
+        UUID draftVersionId = run.draftVersionId();
+        Optional<ConflictException> refused = runRefusal(run);
+        if (refused.isPresent()) {
+            throw refused.get();
         }
         if (draftVersionId == null) {
             // A DRAFT run with no draft version is a state no writer produces; not the caller's to fix.
             throw new IllegalStateException("only a DRAFT run with a draft version can be promoted");
         }
-        if (run.status() != IntegrationRunStatus.DRAFT || draftVersionId == null) {
-            throw new PromoteConflictException(PromoteConflictException.RUN_NOT_DRAFT,
-                    "only a DRAFT run with a draft version can be promoted (this run is "
-                            + run.status() + ")", List.of());
+        GraphVersion promoted;
+        GraphVersion active = graphStore.currentVersion(tenant, projectId);
+        if (active != null && active.id().equals(draftVersionId)) {
+            // An earlier promote of this run flipped the rows and failed before the run's own
+            // bookkeeping below. The schema is already live, so a retry finishes that bookkeeping;
+            // refusing it as "not a draft" left the model without a baseline for good.
+            promoted = active;
+        } else {
+            promoted = graphStore.promote(tenant, projectId, draftVersionId, new AuditedActor(actor));
         }
-        promoteGuard.check(tenant, draftVersionId, model.id(), actor);
-        GraphVersion promoted = graphStore.promote(tenant, draftVersionId, new AuditedActor(actor));
-        repository.markRunPromoted(tenant, runId, promoted.id());
         repository.setActiveIntegrationRun(tenant, model.id(), runId);
         // The draft version's id survives promotion unchanged, so the application rows recorded
         // at draft time already point at the now-active version. A full rebuild re-establishes
-        // the whole graph, so any pending rebuild flag is cleared.
-        if (run.mode() == IntegrationRunMode.REBUILD) {
-            repository.setRebuildRequired(tenant, model.id(), false);
-        }
+        // the whole graph, so the rebuild mark is cleared, unless the model was edited after the
+        // run read it: then the draft is behind the model and the mark is set instead.
+        boolean laterModelChanges = run.mode() == IntegrationRunMode.REBUILD
+                && repository.settleRebuildRequired(tenant, model.id(), run.modelRebuildSeq());
         // Every place a new ACTIVE version appears must stale-mark MATERIALIZED products, and
         // this — the path the frontend always uses for model runs — was the one of the three
         // promote paths that didn't (audit INTEGRATION_COMPILE-3): products stayed READY,
         // silently pinned to the superseded version.
-        dataProducts.markStaleForVersionChange(tenant);
-        return promoted;
-    }
-
-    /**
-     * The project whose integration run compiled this draft, if a run did. The generic promote
-     * route asks it first, so only that project's members may promote the draft — which also
-     * moves the project's run and baseline (review UA5; D11's project gate, at the controller).
-     */
-    public Optional<UUID> owningProjectOfDraft(TenantContext tenant, UUID draftVersionId) {
-        return repository.findRunByDraftVersion(tenant, draftVersionId).map(run -> projectOfRun(tenant, run));
-    }
-
-    private UUID projectOfRun(TenantContext tenant, IntegrationRun run) {
-        return repository.findAllModels(tenant).stream()
-                .filter(m -> m.id().equals(run.modelId()))
-                .map(IntegrationModel::projectId)
-                .findFirst()
-                .orElseThrow(() -> new IllegalStateException(
-                        "run " + run.id() + " names a model this tenant does not have"));
+        dataProducts.markStaleForVersionChange(tenant, projectId);
+        // Last: the writes above are idempotent, so a failure in any of them leaves the run a
+        // DRAFT whose version is ACTIVE, which the retry branch above finishes. Marked first, a
+        // failure after it left a PROMOTED run the retry refused, with its bookkeeping undone.
+        repository.markRunPromoted(tenant, runId, promoted.id());
+        return new PromoteOutcome(promoted, laterModelChanges);
     }
 
     /**
@@ -1358,16 +1567,24 @@ public class IntegrationModelService {
      * becomes PROMOTED and the model gets its baseline. Before this, that page moved the graph
      * pointer and left the run in DRAFT: the model had no baseline, and the next "add without
      * re-reading the others" was refused NO_BASELINE. A draft no run produced is promoted as it
-     * always was, behind the same guard.
+     * always was. The caller names the project of the version's row; a draft of another project
+     * is not found.
      */
-    public GraphVersion promoteDraftVersion(TenantContext tenant, UUID draftVersionId, UUID actor) {
+    public GraphVersion promoteDraftVersion(TenantContext tenant, UUID projectId, UUID draftVersionId,
+                                           UUID actor) {
+        return versionLock.call(tenant, () -> promoteDraftVersionLocked(tenant, projectId, draftVersionId, actor));
+    }
+
+    private GraphVersion promoteDraftVersionLocked(TenantContext tenant, UUID projectId, UUID draftVersionId,
+                                                   UUID actor) {
         Optional<IntegrationRun> owner = repository.findRunByDraftVersion(tenant, draftVersionId);
         if (owner.isPresent()) {
-            return promoteRun(tenant, projectOfRun(tenant, owner.get()), owner.get().id(), actor);
+            // promoteRun refuses a run of another project's model, so a draft is promoted only
+            // into the live schema of the project that compiled it.
+            return promoteRun(tenant, projectId, owner.get().id(), actor);
         }
-        promoteGuard.check(tenant, draftVersionId, null, actor);
-        GraphVersion promoted = graphStore.promote(tenant, draftVersionId, new AuditedActor(actor));
-        dataProducts.markStaleForVersionChange(tenant);
+        GraphVersion promoted = graphStore.promote(tenant, projectId, draftVersionId, new AuditedActor(actor));
+        dataProducts.markStaleForVersionChange(tenant, projectId);
         return promoted;
     }
 
@@ -1414,9 +1631,42 @@ public class IntegrationModelService {
         for (UUID id : deferred) {
             repository.upsertMappingApplicationPending(tenant, modelId, id);
         }
-        if (!deferred.isEmpty()) {
-            repository.markMappingsDeferred(tenant, runId, deferred, "deferred by integration run");
+        // Each row keeps the compiler's own reason (J4-F8), grouped so one write covers every row
+        // that waits for the same thing; a row the report gives no reason for keeps the old sentence.
+        Map<UUID, String> reasons = deferralReasons(operatorData.get("unusedAlignments"));
+        Map<String, List<UUID>> byReason = new LinkedHashMap<>();
+        for (UUID id : deferred) {
+            byReason.computeIfAbsent(reasons.getOrDefault(id, DEFAULT_DEFERRAL_REASON), r -> new ArrayList<>())
+                    .add(id);
         }
+        byReason.forEach((reason, ids) -> repository.markMappingsDeferred(tenant, runId, ids, reason));
+    }
+
+    /** What a deferred row says when the compile report named no reason for it. */
+    static final String DEFAULT_DEFERRAL_REASON = "deferred by integration run";
+
+    /**
+     * The per-mapping reasons in the operator's {@code unusedAlignments} report — rows without a
+     * mapping id (an untracked alignment) or a reason are skipped; a malformed report yields none,
+     * which leaves every row on {@link #DEFAULT_DEFERRAL_REASON} rather than failing the compile.
+     */
+    private Map<UUID, String> deferralReasons(@Nullable String unusedJson) {
+        Map<UUID, String> out = new LinkedHashMap<>();
+        if (unusedJson == null || unusedJson.isBlank()) {
+            return out;
+        }
+        try {
+            for (JsonNode row : objectMapper.readTree(unusedJson)) {
+                String id = row.path("mappingId").asText("");
+                String reason = row.path("reason").asText("");
+                if (!id.isBlank() && !reason.isBlank()) {
+                    out.put(UUID.fromString(id), reason);
+                }
+            }
+        } catch (com.fasterxml.jackson.core.JacksonException | IllegalArgumentException e) {
+            log.warn("compile report's unusedAlignments could not be read; deferred rows keep the default reason", e);
+        }
+        return out;
     }
 
     private static List<UUID> parseIdList(@Nullable String csv) {
@@ -1433,9 +1683,6 @@ public class IntegrationModelService {
         return out;
     }
 
-    private static final String NX_PROVENANCE = "http://www.essi.upc.edu/DTIM/NextiaDI/provenance";
-    private static final String NX_DATASET_ID = "http://www.essi.upc.edu/DTIM/NextiaDI/datasetId";
-
     /**
      * The dataset ids already represented in the active integrated graph.
      *
@@ -1448,22 +1695,9 @@ public class IntegrationModelService {
      * ended up beneath an integrated class, so a source integrated with no accepted alignment is
      * absent from it and the UI would offer it again, producing a doomed job.
      */
-    public List<UUID> integratedDatasetIds(TenantContext tenant) {
-        return integratedDatasetIds(activeSchemaGraph(tenant));
-    }
-
-    /**
-     * The active schema graph, read once so a caller needing more than one answer from it pays for
-     * one Fuseki round trip rather than one per answer — see {@link #activeModelFacts}.
-     */
-    private Model activeSchemaGraph(TenantContext tenant) {
-        return graphStore.query(tenant,
-                "CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <urn:aran:schema> { ?s ?p ?o } }");
-    }
-
     private static List<UUID> integratedDatasetIds(Model active) {
         List<UUID> out = new ArrayList<>();
-        for (String predicate : List.of(NX_PROVENANCE, NX_DATASET_ID)) {
+        for (String predicate : List.of(NxVocab.PROVENANCE, NxVocab.DATASET_ID)) {
             Property p = active.createProperty(predicate);
             for (Statement st : active.listStatements(
                     null, p, (org.apache.jena.rdf.model.RDFNode) null).toList()) {
@@ -1509,8 +1743,8 @@ public class IntegrationModelService {
      * both {@code subClassOf} spellings to climb to their integrated class, and {@code rdf:type}
      * for the {@code nx:IntegratedResource} test.
      */
-    public Set<String> activeIntegratedClassIris(TenantContext tenant) {
-        return IntegrationLinks.servedIntegratedClasses(graphStore.query(tenant, ACTIVE_CLASS_QUERY));
+    public Set<String> activeIntegratedClassIris(TenantContext tenant, UUID projectId) {
+        return IntegrationLinks.servedIntegratedClasses(graphStore.query(tenant, activeClassQuery(projectId)));
     }
 
     /**
@@ -1525,14 +1759,14 @@ public class IntegrationModelService {
      * unconditional re-seed is the defect and is fixed where it lives; this is the other half:
      * the endpoint should never have paid for two reads of the same graph to begin with.
      *
-     * <p>The narrowed {@link #ACTIVE_CLASS_QUERY} still earns its place for
+     * <p>The narrowed {@link #activeClassQuery} still earns its place for
      * {@code addConstraint}, which wants only this answer and would otherwise pull the whole
      * graph for it. Here the full graph is already being read for the dataset ids, and
      * {@link IntegrationLinks#servedIntegratedClasses} consults only the four predicates that
      * query selects — extra triples are never looked at — so the two spellings cannot disagree.
      */
-    public ActiveModelFacts activeModelFacts(TenantContext tenant) {
-        Model active = activeSchemaGraph(tenant);
+    public ActiveModelFacts activeModelFacts(TenantContext tenant, UUID projectId) {
+        Model active = graphs.activeSchemaGraph(tenant, projectId);
         return new ActiveModelFacts(integratedDatasetIds(active),
                 IntegrationLinks.servedIntegratedClasses(active));
     }
@@ -1542,30 +1776,26 @@ public class IntegrationModelService {
 
     /**
      * Package-private so a test can run it against a real Jena dataset. Every other graph query in
-     * this service is inlined at its call site, and this one is not for a specific reason: the test
-     * graph stores ({@code FakeGraphStore}, {@code BaseIntegrationTest.InMemoryGraphStore}) resolve
-     * a query by pattern-matching its graph URI and never execute the SPARQL, so a syntax error or
-     * a missing predicate in a shaped CONSTRUCT like this one would pass every test and fail only
-     * against Fuseki.
+     * this service is a whole-graph CONSTRUCT built in one place ({@link SchemaGraphReader}), and
+     * this one is not for a specific reason: the test graph stores ({@code FakeGraphStore},
+     * {@code InMemoryGraphStore}) resolve a query by pattern-matching its graph URI and never
+     * execute the SPARQL, so a syntax error or a missing predicate in a shaped CONSTRUCT like this
+     * one would pass every test and fail only against Fuseki.
      */
-    static final String ACTIVE_CLASS_QUERY = """
+    static String activeClassQuery(UUID projectId) {
+        return """
             PREFIX rdf:  <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
             PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
-            PREFIX nx:   <http://www.essi.upc.edu/DTIM/NextiaDI/>
+            PREFIX nx:   <%s>
             CONSTRUCT { ?s ?p ?o }
-            WHERE { GRAPH <urn:aran:schema> {
+            WHERE { GRAPH <%s> {
               ?s ?p ?o .
               FILTER (?p IN (nx:wrapperSql, nx:subClassOf, rdfs:subClassOf, rdf:type))
             } }
-            """;
+            """.formatted(NxVocab.NS, SchemaGraphs.active(projectId));
+    }
 
     // ─── helpers ──────────────────────────────────────────────────────────────
-
-    private Model constructSourceGraph(TenantContext tenant, UUID datasetId) {
-        String graphUri = "urn:aran:source:" + datasetId;
-        return graphStore.query(tenant,
-                "CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <" + graphUri + "> { ?s ?p ?o } }");
-    }
 
     private String toJson(Object value) {
         try {
@@ -1588,74 +1818,25 @@ public class IntegrationModelService {
         return node;
     }
 
-    private static UUID tenantUuid(TenantContext tenant) {
-        return UUID.fromString(tenant.value());
-    }
+    // ─── Phase 3B: compiled wrapper facts (profiled by WrapperOutputProfiler) ──
 
-    // ─── Phase 3B (Task 3): compile-tail wrapper-output profiling ──────────────
-
-    /** One compiled source class's wrapper fact, read straight from the just-compiled draft graph. */
-    private record CompiledWrapperFact(String classIri, String wrapperSql, String datasetIdRaw,
-                                       @Nullable String expansionStatus) {}
-
-    /**
-     * After a successful compile, invoke wrapper-output profiling (query-engine's {@code profile}
-     * operation, {@code subject=WRAPPER_OUTPUT}) for every source class in the just-compiled draft
-     * whose verdict is NOT EXPANDED — today, simply every class the draft carries no
-     * {@code nx:wrapperExpansion}{@code =EXPANDED} triple for, i.e. every OPAQUE one.
-     *
-     * <p>Reads the DRAFT graph directly ({@link GraphStore#readVersion}), not the active promoted
-     * graph {@code MappingCatalogOperator} serves: a compile produces a draft that has not
-     * necessarily been promoted yet, and profiling should not wait on that — by the time someone
-     * promotes it, the evidence should already be there.
-     *
-     * <p>Every failure along the way — a bad draft id, a dataset with no recorded snapshot, an
-     * unreachable freyja, freyja's own 400 for an unprofilable wrapper output — is logged WARN and
-     * swallowed, never rethrown. A compile must never fail, or even report a degraded result,
-     * because profiling hiccuped: the compiled schema is already correct and usable without it,
-     * and the next compile (or a later wrapper edit) tries again.
-     */
-    private void triggerWrapperOutputProfiling(TenantContext tenant, @Nullable UUID actor,
-                                               @Nullable String draftVersionIdRaw) {
-        if (draftVersionIdRaw == null || draftVersionIdRaw.isBlank()) {
-            return;
-        }
-        List<CompiledWrapperFact> facts;
-        try {
-            UUID draftVersionId = UUID.fromString(draftVersionIdRaw);
-            Model draft = graphStore.readVersion(tenant, draftVersionId);
-            facts = readCompiledWrapperFacts(draft);
-        } catch (RuntimeException e) {
-            log.warn("Wrapper-output profiling skipped for draft '{}': {}", draftVersionIdRaw,
-                    e.getMessage(), e);
-            return;
-        }
-        // Per-fact, not around the whole loop: the loop's own body used to share one catch, so one
-        // class's profiling blowing up silently starved every class after it in the same compile
-        // of the profiling this call exists to trigger for them too.
-        for (CompiledWrapperFact fact : facts) {
-            try {
-                profileOneWrapperOutput(tenant, actor, fact);
-            } catch (RuntimeException e) {
-                log.warn("Wrapper-output profiling failed for class '{}' (dataset '{}'): {}",
-                        fact.classIri(), fact.datasetIdRaw(), e.getMessage(), e);
-            }
-        }
-    }
+    /** One compiled source class's wrapper fact, read straight from a compiled schema graph. */
+    record CompiledWrapperFact(String classIri, String wrapperSql, String datasetIdRaw,
+                               @Nullable String expansionStatus) {}
 
     /**
      * Every source class in {@code draft} carrying {@code nx:wrapperSql} — the same per-class
-     * facts {@code MappingCatalogOperator}'s QUERY 1 reads, narrowed to just what this task needs
-     * (no property/join traversal: this only decides which classes to profile). {@code datasetId}
-     * resolves the same way QUERY 1's does: {@code nx:datasetId} first, {@code nx:provenance} as
-     * the pre-that fallback — a class with neither is skipped, not defaulted, since there is no
-     * dataset to resolve a snapshot from.
+     * facts {@code MappingCatalogOperator}'s QUERY 1 reads, narrowed to just what profiling and
+     * discovery need (no property/join traversal: this only decides which classes to visit).
+     * {@code datasetId} resolves the same way QUERY 1's does: {@code nx:datasetId} first,
+     * {@code nx:provenance} as the pre-that fallback — a class with neither is skipped, not
+     * defaulted, since there is no dataset to resolve a snapshot from.
      */
-    private List<CompiledWrapperFact> readCompiledWrapperFacts(Model draft) {
-        Property wrapperSqlProp = draft.createProperty(WRAPPER_SQL_IRI);
-        Property datasetIdProp = draft.createProperty(NX_DATASET_ID);
-        Property provenanceProp = draft.createProperty(NX_PROVENANCE);
-        Property expansionProp = draft.createProperty(WRAPPER_EXPANSION_IRI);
+    static List<CompiledWrapperFact> readCompiledWrapperFacts(Model draft) {
+        Property wrapperSqlProp = draft.createProperty(NxVocab.WRAPPER_SQL);
+        Property datasetIdProp = draft.createProperty(NxVocab.DATASET_ID);
+        Property provenanceProp = draft.createProperty(NxVocab.PROVENANCE);
+        Property expansionProp = draft.createProperty(NxVocab.WRAPPER_EXPANSION);
 
         List<CompiledWrapperFact> facts = new ArrayList<>();
         for (Statement st : draft.listStatements(null, wrapperSqlProp, (RDFNode) null).toList()) {
@@ -1684,118 +1865,6 @@ public class IntegrationModelService {
         return st != null && st.getObject().isLiteral() ? st.getString() : null;
     }
 
-    /**
-     * Screens, resolves the dataset's snapshot, and invokes the profiling orchestrator for one
-     * NOT-EXPANDED class. Every early return is a WARN, never an exception — see
-     * {@link #triggerWrapperOutputProfiling}'s own javadoc for why.
-     */
-    private void profileOneWrapperOutput(TenantContext tenant, @Nullable UUID actor, CompiledWrapperFact fact) {
-        if ("EXPANDED".equals(fact.expansionStatus())) {
-            return; // already verified to plan over its own src_ relation; SNAPSHOT profiles suffice.
-        }
-        if (fact.wrapperSql().isBlank()) {
-            return;
-        }
-
-        // Defence in depth, same discipline as QueryEngineOperator.verifyWrapper: this text is
-        // about to run against a real, unrestricted DuckDB connection (via freyja/the lake), so it
-        // gets the same fail-closed screen every other SQL-executing path applies here, ahead of
-        // the orchestrator call, independent of whatever screening it may already have passed when
-        // it was first saved (setWrapper, or a trusted bootstrap-generated wrapper).
-        String forbidden = WrapperSqlValidator.findForbiddenConstruct(fact.wrapperSql());
-        if (forbidden != null) {
-            log.warn("Skipping wrapper-output profiling for class '{}' (dataset '{}'): {}",
-                    fact.classIri(), fact.datasetIdRaw(), forbidden);
-            return;
-        }
-
-        UUID datasetId;
-        try {
-            datasetId = UUID.fromString(fact.datasetIdRaw());
-        } catch (IllegalArgumentException e) {
-            log.warn("Skipping wrapper-output profiling for class '{}': dataset id '{}' is not a UUID",
-                    fact.classIri(), fact.datasetIdRaw());
-            return;
-        }
-
-        Dataset dataset = datasetRepository.findById(tenant, datasetId).orElse(null);
-        if (dataset == null) {
-            log.warn("Skipping wrapper-output profiling for class '{}': dataset '{}' not found",
-                    fact.classIri(), datasetId);
-            return;
-        }
-        if (dataset.snapshotId() == null) {
-            // Gap 2 follow-up: no lake snapshot is not "nothing to profile" — a FEDERATED dataset
-            // is profiled by executing the suite over the same live binding queries use. Anything
-            // else (a registered-but-never-materialized dataset) keeps the honest WARN-skip.
-            profileFederatedWrapperOutput(tenant, actor, fact, dataset, datasetId);
-            return;
-        }
-
-        Map<String, String> params = new LinkedHashMap<>();
-        params.put("snapshotId", dataset.snapshotId());
-        params.put("datasetId", datasetId.toString());
-        params.put("wrapperSql", fact.wrapperSql());
-        params.put("classIri", fact.classIri());
-        params.put("subject", "WRAPPER_OUTPUT");
-        params.put("varcharOnly", "false");
-
-        OperatorRequest request = new OperatorRequest(tenant.value(), actor, "profile", params);
-        OperatorResult result = orchestrator.execute("profiling", request);
-        if (!result.success()) {
-            // Surfaces freyja's own reason verbatim (e.g. its 400 for a wrapper output column
-            // literally named "snapshot") rather than a generic failure message.
-            log.warn("Wrapper-output profiling failed for class '{}' (dataset '{}'): {}",
-                    fact.classIri(), datasetId,
-                    result.errorMessage() != null ? result.errorMessage() : result.errorCode());
-        }
-    }
-
-    /**
-     * Profile a FEDERATED class's wrapper output (Gap 2 follow-up, per the design ruling):
-     * profiling is a suite of SQL over the wrapper-as-view, so it executes over the <b>same live
-     * binding queries use</b> — the profiling operator builds the dataset's scan
-     * ({@code FederatedProfilingBinding}: the {@code iceberg_scan}/{@code postgres_scan} plus its
-     * connection setup), freyja runs the suite against the source in place, and only aggregate
-     * results cross the wire. Nothing is staged to the lake, whatever the source's size, and the
-     * persisted evidence ({@code ColumnProfile.SUBJECT_FEDERATED_LIVE}) is exact over the full
-     * relation at profile time.
-     *
-     * <p>Same best-effort contract as the snapshot path: every early exit is a WARN, never an
-     * exception — a compile must not fail because profiling could not run.
-     */
-    private void profileFederatedWrapperOutput(TenantContext tenant, @Nullable UUID actor,
-            CompiledWrapperFact fact, Dataset dataset, UUID datasetId) {
-        if (dataRepositoryRepository == null) {
-            log.warn("Skipping federated wrapper-output profiling for class '{}': this build has"
-                    + " no repository store wired", fact.classIri());
-            return;
-        }
-        DataRepository repo = dataRepositoryRepository
-                .findById(tenant, dataset.repositoryId()).orElse(null);
-        if (edu.upc.dtak.aran.core.source.SourceAccess.resolve(repo, dataset.name(), false)
-                != edu.upc.dtak.aran.core.source.AccessMode.FEDERATED) {
-            log.warn("Skipping wrapper-output profiling for class '{}': dataset '{}' has no"
-                    + " recorded snapshot and is not served federated", fact.classIri(), datasetId);
-            return;
-        }
-
-        Map<String, String> params = new LinkedHashMap<>();
-        params.put("federated", "true");
-        params.put("datasetId", datasetId.toString());
-        params.put("wrapperSql", fact.wrapperSql());
-        params.put("classIri", fact.classIri());
-        params.put("subject", ColumnProfile.SUBJECT_FEDERATED_LIVE);
-        params.put("varcharOnly", "false");
-        OperatorResult result = orchestrator.execute("profiling",
-                new OperatorRequest(tenant.value(), actor, "profile", params));
-        if (!result.success()) {
-            log.warn("Federated wrapper-output profiling failed for class '{}' (dataset '{}'): {}",
-                    fact.classIri(), datasetId,
-                    result.errorMessage() != null ? result.errorMessage() : result.errorCode());
-        }
-    }
-
     // ─── Phase 3B (Task 5): DC discovery candidates ────────────────────────────
 
     /** The {@code limit} every discover request carries — see where it is put on the params map. */
@@ -1818,9 +1887,9 @@ public class IntegrationModelService {
      * on-demand action over a class that is presumably already live, not a step inside compile.
      *
      * <p>{@code classIri} accepts <b>either namespace</b>, because its two real callers disagree:
-     * {@link #setWrapper}/{@link #verifyWrapper} (and every earlier test here) use the SOURCE
-     * class IRI, but the constraints tab's "Discover constraints" button — its only production
-     * caller — sends {@code selCls.iri}, which the catalog payload populates from {@code
+     * {@link #setWrapper}/{@code WrapperVerdicts.verifyWrapper} (and every earlier test here) use
+     * the SOURCE class IRI, but the constraints tab's "Discover constraints" button — its only
+     * production caller — sends {@code selCls.iri}, which the catalog payload populates from {@code
      * MappingCatalog.IntegratedClass.iri} ({@code QueryEngineOperator}'s class listing exposes
      * only that, never a source class IRI). The two namespaces are disjoint by construction
      * (see below), so a filter that only matched the source IRI made the UI's own button a
@@ -1845,20 +1914,21 @@ public class IntegrationModelService {
      * local names, not the wrapper's own bootstrap-time property names.</b> When a source
      * property is aligned, {@code MappingCatalog.SourceView.columnMap()} keys on the integrated
      * property (QUERY 1's {@code targetProp = COALESCE(?ip, ?srcProp)}), and that is exactly the
-     * vocabulary {@code DuckDbExecutor}'s {@code collectGlobalColumns}/{@code localToGlobal}
-     * build the constraint-rewrite table from — so an expression naming a source property's own
-     * (pre-alignment) local name either rewrites to nothing (a bare identifier the {@code int_}
-     * view has no column for — broken DDL at enforce time) or, worse, happens to match a
+     * vocabulary {@code MappingCatalog.IntegratedClass.globalColumns} and {@code DuckDbExecutor}'s
+     * {@code localToGlobal} build the constraint-rewrite table from — so an expression naming a
+     * source property's own (pre-alignment) local name either rewrites to nothing (a bare
+     * identifier the {@code int_} view has no column for — broken DDL at enforce time) or, worse,
+     * happens to match a
      * different property's local name (a silent wrong-column collision). See
      * {@link #wrapperOutputLocalNames}/{@link #resolveTargetProperty}.
      *
      * <p>Every early return degrades to a zero-candidate summary, logged WARN when it reflects an
      * actual problem (no wrapperSql found, a forbidden construct, no snapshot, the operator
-     * failing) — mirroring {@link #profileOneWrapperOutput}'s "never break the caller" discipline,
+     * failing) — mirroring {@link WrapperOutputProfiler}'s "never break the caller" discipline,
      * even though this caller is a foreground request rather than a swallowed compile-tail step:
      * a user re-running discovery on an unpromising class should see "0 discovered", not a 500.
      *
-     * <p>An EXPANDED class is skipped exactly like {@link #profileOneWrapperOutput} skips one for
+     * <p>An EXPANDED class is skipped exactly like {@link WrapperOutputProfiler} skips one for
      * profiling: its wrapper is already a verified relational rewrite of the raw snapshot, but
      * LIMA has no equivalent of Volcano's "derive through the operators" for denial constraints —
      * it can only sample an actual materialized table — so v1 does not attempt a different
@@ -1875,8 +1945,7 @@ public class IntegrationModelService {
                                                     UUID datasetId, String classIri) {
         IntegrationModel model = repository.getOrCreate(tenant, projectId);
 
-        Model active = graphStore.query(tenant,
-                "CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <urn:aran:schema> { ?s ?p ?o } }");
+        Model active = graphs.activeSchemaGraph(tenant, projectId);
 
         // classIri may be the SOURCE class IRI (setWrapper/verifyWrapper's convention) or the
         // INTEGRATED class IRI (the constraints tab's actual, only production caller — see the
@@ -1924,7 +1993,7 @@ public class IntegrationModelService {
                         fact.classIri(), datasetId);
                 continue;
             }
-            if ("EXPANDED".equals(fact.expansionStatus())) {
+            if (ModelSource.EXPANDED.equals(fact.expansionStatus())) {
                 continue;
             }
 
@@ -1947,7 +2016,7 @@ public class IntegrationModelService {
             OperatorRequest request = new OperatorRequest(tenant.value(), null, "discover", params);
             OperatorResult result = orchestrator.execute("constraint-discovery", request);
             if (!result.success()) {
-                String reason = result.errorMessage() != null ? result.errorMessage() : result.errorCode();
+                String reason = result.errorMessageOr(result.errorCode());
                 log.warn("Constraint discovery failed for class '{}' (dataset '{}'): {}",
                         fact.classIri(), datasetId, reason);
                 if (degradedReason == null) {
@@ -1984,7 +2053,15 @@ public class IntegrationModelService {
                             fact.classIri(), limaExpression);
                     continue;
                 }
-                String guard = rejectDiscoveredConstraintExpression(translated);
+                // The safety screen validate-constraint applies, without its EXPLAIN half: that
+                // needs a DuckDB connection per candidate, and a run can produce many. It judges
+                // SAFETY only, never meaning. Meaning is defended twice over, by two mechanisms
+                // designed apart and both kept: rejectSelfComparisonCandidate below refuses to
+                // PERSIST a candidate that cannot filter a row (V43), and setConstraintEnforced
+                // refuses to ENFORCE any DISCOVERED row at all (audit CONSTRAINT_DISCOVERY-1) — the
+                // load-bearing one, since it holds for every candidate, including the shapes the
+                // first is deliberately loose about.
+                String guard = WrapperSqlValidator.rejectUnsafeConstraintExpression(translated);
                 if (guard != null) {
                     screened++;
                     log.warn("Dropped a discovered constraint candidate for class '{}': {} ({})",
@@ -2008,8 +2085,8 @@ public class IntegrationModelService {
                     continue; // duplicate of an existing (or already-persisted-this-run) expression
                 }
                 ModelConstraint candidate = new ModelConstraint(
-                        UUID.randomUUID(), tenantUuid(tenant), model.id(),
-                        integratedClassIri, translated, false, Instant.now(), "DISCOVERED");
+                        UUID.randomUUID(), tenant.uuid(), model.id(),
+                        integratedClassIri, translated, false, Instant.now(), ModelConstraint.DISCOVERED);
                 repository.addConstraint(tenant, candidate);
                 persisted++;
             }
@@ -2079,7 +2156,7 @@ public class IntegrationModelService {
             return "Discovery found " + pairOnly + (pairOnly == 1 ? " dependency" : " dependencies")
                     + " that hold between PAIRS of rows, but none of them can be expressed as a"
                     + " constraint on a single row yet, so nothing was added. Support for"
-                    + " row-pair constraints is future work (V43).";
+                    + " row-pair constraints is future work.";
         }
         if (discovered > 0) {
             return "Discovery found " + discovered
@@ -2097,9 +2174,10 @@ public class IntegrationModelService {
      *
      * <p>Mirrors {@code MappingCatalogOperator}'s QUERY 1 {@code targetProp = COALESCE(?ip,
      * ?srcProp)} exactly (via {@link #resolveTargetProperty}) — that {@code targetProp} is what
-     * {@code MappingCatalog.SourceView.columnMap()} keys on, what {@code DuckDbExecutor
-     * .collectGlobalColumns}/{@code localToGlobal} build the authoring vocabulary from, and what
-     * the {@code int_} view's own columns are named by ({@code DuckDbExecutor}'s projection emits
+     * {@code MappingCatalog.SourceView.columnMap()} keys on, what {@code MappingCatalog
+     * .IntegratedClass.globalColumns}/{@code DuckDbExecutor.localToGlobal} build the authoring
+     * vocabulary from, and what the {@code int_} view's own columns are named by
+     * ({@code DuckDbExecutor}'s projection emits
      * {@code srcCol AS "<targetProp>"}). Using the source property's own local name instead — this
      * method's first version did — silently disagreed with that vocabulary for every ALIGNED
      * property: the rewrite either leaves the wrong bare identifier untouched (a column that does
@@ -2110,8 +2188,9 @@ public class IntegrationModelService {
      * <p>Skips any IRI whose resolved local name is not a bare SQL identifier ({@code Names
      * .localName} keeps a property's raw fragment, dots and dashes included, since it never
      * sanitizes beyond stripping the namespace). Such a property cannot be referenced in the
-     * local-name authoring convention at all — {@link ConstraintRewriter}'s own tokenizer only
-     * recognises letters/digits/underscore as identifier characters — which is a pre-existing
+     * local-name authoring convention at all —
+     * {@link edu.upc.dtak.aran.core.util.ConstraintRewriter}'s own tokenizer only recognises
+     * letters/digits/underscore as identifier characters — which is a pre-existing
      * limitation a hand-authored constraint runs into identically, not a regression this mapping
      * introduces. Excluding the entry here means a candidate mentioning that column is left with
      * an untranslated IRI, which {@link #translateLimaExpression} then rejects as an incomplete
@@ -2164,14 +2243,15 @@ public class IntegrationModelService {
      * Translate one LIMA-discovered denial-constraint string from wrapper-output-column namespace
      * (its terms are the exact {@code AS "<iri>"} aliases the wrapper's CSV export carried — source
      * property IRIs in production) and LIMA's own predicate syntax into the class's local-name SQL
-     * authoring convention — the same one {@link ConstraintRewriter} expects to invert and
-     * {@code rejectConstraintExpression} screens.
+     * authoring convention — the same one {@link edu.upc.dtak.aran.core.util.ConstraintRewriter}
+     * expects to invert and {@link WrapperSqlValidator#rejectUnsafeConstraintExpression} screens.
      *
      * <p>LIMA's shape is fixed and simple ({@code edu.upc.data.schema.Predicate}/{@code Scheduler
      * .populatePredicates}, constraint-discovery module): always exactly {@code "!(" + terms joined
      * by " & " + ")"}, each term {@code "<colX> <OP> <colY>"} with {@code OP} one of {@code
      * EQ,NE,GT,LT,GE,LE}. That lets this be a handful of literal substitutions rather than a parser
-     * — the same proportionate choice {@link ConstraintRewriter#rewriteToIriColumns} makes for the
+     * — the same proportionate choice
+     * {@link edu.upc.dtak.aran.core.util.ConstraintRewriter#rewriteToIriColumns} makes for the
      * inverse direction ("a small hand-tokeniser (no SQL parser) — v1 constraints are simple
      * boolean predicates").
      *
@@ -2180,8 +2260,8 @@ public class IntegrationModelService {
      * {@code Predicate.toString} renders no {@code t1}/{@code t2} — {@code Schema.buildColumnPairs}
      * only ever pairs a column with itself — so there is no tuple identity in the input for this to
      * preserve. As a ROW filter the output is therefore decided by its operators alone: constant
-     * TRUE or FALSE on non-NULL rows, and NULL (hence dropped from both the {@code int_} view and
-     * the {@code q_} quarantine) on any NULL-bearing row. That is why {@link #setConstraintEnforced}
+     * TRUE or FALSE on non-NULL rows, and NULL (hence moved from the {@code int_} view to the
+     * {@code q_} quarantine) on any NULL-bearing row. That is why {@link #setConstraintEnforced}
      * refuses to enforce what this produces; it is fit to display as evidence, and nothing more.
      *
      * <p>Every column IRI is substituted (longest first, so one IRI can never be swallowed as a
@@ -2246,17 +2326,14 @@ public class IntegrationModelService {
      * three-valued logic {@code NOT (a = a AND b <> b)} is TRUE for every row <em>except</em> one
      * where {@code b} — the column of the {@code <>} term — IS NULL. {@code b <> b} is then
      * UNKNOWN, and {@code X AND UNKNOWN} is UNKNOWN whatever {@code a} is (so {@code a}'s own
-     * nullity is irrelevant: the row drops whenever {@code b} is NULL), and the negation of
-     * UNKNOWN is UNKNOWN.
+     * nullity is irrelevant: the row leaves the class whenever {@code b} is NULL), and the
+     * negation of UNKNOWN is UNKNOWN.
      *
-     * <p>Such a row is <b>not quarantined — it disappears from both views.</b>
-     * {@code DuckDbExecutor.buildDdl} filters {@code int_} with {@code WHERE (c)} and fills
-     * {@code q_} with {@code WHERE NOT ((c))}; UNKNOWN satisfies neither, which that method's own
-     * javadoc states ("A NULL constraint column lands in neither view"). So an enforced
-     * "tautology" silently <em>deletes</em> every row with a NULL in the {@code <>} column — not
-     * into quarantine where someone could find it, but out of the class entirely. That is the
-     * half of V43 that makes never persisting these the right call rather than a tidiness
-     * preference.
+     * <p>{@code DuckDbExecutor.buildDdl} filters {@code int_} with {@code WHERE (c)} and fills
+     * {@code q_} with {@code WHERE (c) IS NOT TRUE}, so such a row is quarantined. An enforced
+     * "tautology" therefore moves every row with a NULL in the {@code <>} column out of the class,
+     * while it reads as a rule that keeps everything. That is the half of V43 that makes never
+     * persisting these the right call rather than a tidiness preference.
      *
      * <p><b>This is deliberately NOT total, and that is load-bearing.</b> It rejects only what it
      * can prove trivial: every recognised term must have textually identical operands. A term
@@ -2297,52 +2374,6 @@ public class IntegrationModelService {
      */
     private static final Pattern COMPARISON_TERM =
             Pattern.compile("([^\\s<>=!]+)\\s*(=|<>|>=|<=|>|<)\\s*([^\\s<>=!]+)");
-
-    /**
-     * {@code QueryEngineOperator.rejectConstraintExpression}'s screen, duplicated rather than
-     * shared: {@code query-engine} is a Calcite/DuckDB module aran-core cannot depend on (same
-     * reason {@link #WRAPPER_SQL_IRI} above is a second copy of a query-engine constant), and this
-     * is the security-relevant half only — the injection guard plus {@link WrapperSqlValidator}'s
-     * forbidden-construct check — not the EXPLAIN-based column/syntax check {@code
-     * validateConstraint} also runs. Skipping EXPLAIN here is deliberate: it would need a real
-     * DuckDB connection per candidate, and a discovery run can produce many. If either copy of the
-     * security screen changes, change both — {@code ConstraintInjectionTest} pins the twin in
-     * query-engine.
-     *
-     * <p><b>This screen judges SAFETY only, never meaning</b> — meaning is screened separately, and
-     * a DISCOVERED row is defended twice over, by two independent mechanisms that were designed
-     * apart and are both kept:
-     *
-     * <ol>
-     *   <li>{@link #rejectSelfComparisonCandidate} refuses to PERSIST a candidate whose every term
-     *       compares a column with itself (V43). <b>Trivial is not harmless</b> — as a row filter
-     *       the single-row instantiation is TRUE or FALSE for every non-NULL row and NULL for every
-     *       NULL-bearing one, so it would either filter nothing, quarantine the whole class, or
-     *       silently drop the NULL-bearing rows from BOTH the {@code int_} and {@code q_} views.
-     *       A review list must not offer an enforce checkbox the row cannot honour.</li>
-     *   <li>{@link #setConstraintEnforced} refuses to ENFORCE any {@code DISCOVERED} row at all
-     *       (audit CONSTRAINT_DISCOVERY-1, decision 2) — a class-wide gate that does not depend on
-     *       this method reading any particular expression shape correctly.</li>
-     * </ol>
-     *
-     * <p>The second is the load-bearing one: it holds for every candidate, including the ones the
-     * first is deliberately loose about. The first exists so the review list stays honest rather
-     * than full of rows whose only possible answer is "no".</p>
-     */
-    private static @Nullable String rejectDiscoveredConstraintExpression(String expression) {
-        if (expression.isBlank()) {
-            return "Constraint expression is empty.";
-        }
-        if (expression.contains(";") || expression.contains("--") || expression.contains("/*")) {
-            return "Constraint may not contain ';', '--' or '/*'.";
-        }
-        String forbidden = WrapperSqlValidator.findForbiddenConstruct(expression);
-        if (forbidden != null) {
-            return "Forbidden construct — " + forbidden
-                    + ". A constraint may only reference the class's own columns.";
-        }
-        return null;
-    }
 
     /**
      * {@code constraint-discovery}'s {@code discover} result carries {@code constraints} as a

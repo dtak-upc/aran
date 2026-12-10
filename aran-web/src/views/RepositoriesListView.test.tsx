@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { MemoryRouter } from 'react-router-dom'
+import { withQueryClient } from '@/test/withQueryClient'
 
 vi.mock('@/services/keycloak', () => ({ ensureFreshToken: async () => 'token', tokenParsed: () => undefined }))
 
@@ -14,11 +15,9 @@ vi.mock('@/services/keycloak', () => ({ ensureFreshToken: async () => 'token', t
 describe('RepositoriesListView before its data has loaded', () => {
   it('renders the Register button disabled, saying why', async () => {
     const { RepositoriesListView } = await import('./RepositoriesListView')
-    const html = renderToStaticMarkup(
-      <MemoryRouter initialEntries={['/repositories']}>
+    const html = renderToStaticMarkup(withQueryClient(<MemoryRouter initialEntries={['/repositories']}>
         <RepositoriesListView />
-      </MemoryRouter>,
-    )
+      </MemoryRouter>))
 
     const button = html.match(/<button[^>]*data-testid="repos-new-button"[^>]*>/)?.[0] ?? ''
     expect(button, 'the Register button is rendered').not.toBe('')
@@ -32,10 +31,10 @@ describe('RepositoriesListView before its data has loaded', () => {
 
 /** Review of UA2 (MAJOR) — see DatasetsListView.loading.test.tsx for why this reads the source. */
 describe('RepositoriesListView empty state', () => {
-  it('is rendered through ListEmptyBody, whose claim counts the projects that failed', () => {
+  it('is rendered through ListEmptyBody, whose claim is the list\'s load state', () => {
     const source = readFileSync(new URL('./RepositoriesListView.tsx', import.meta.url), 'utf8')
     const body = source.slice(source.indexOf('<ListEmptyBody'), source.indexOf('</ListEmptyBody>'))
-    expect(body).toContain('claim={emptyListClaim({ loading, error, failures: projectFailures, loaded: repositories.length })}')
+    expect(body).toContain('claim={emptyListClaim({ loading, error, loaded: repositories.length })}')
     expect(body).toContain('No repositories yet')
   })
 })

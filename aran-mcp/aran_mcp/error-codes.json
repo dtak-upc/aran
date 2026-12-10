@@ -1,0 +1,1159 @@
+{
+  "$comment": "The one register of the codes Aran answers a refusal or a failure with. Read by the server's, the web client's, the Python client's and the MCP server's tests, and rendered as a reference page by docs-site/scripts/error-codes.mjs.",
+  "statuses": {
+    "job": "Not an HTTP answer: the code is on a job's row.",
+    "operator result": "Carried inside a successful answer: a check's result, a statement's entry, or a finished job's result.",
+    "error frame": "Not an HTTP answer: the code is in an error frame on the JDBC route, in square brackets in the message, beside a standard SQLState."
+  },
+  "doors": {
+    "REST": "The errorCode member of an error body on the REST routes under /api.",
+    "operations": "The errorCode of a failed operation result on /api/operators/{operatorId}/invoke, the query operations included.",
+    "jobs": "The errorCode of a failed job, or a code inside a finished job's result.",
+    "Iceberg": "The errorCode member beside message, type and code in an Iceberg REST error body.",
+    "JDBC": "The code in square brackets in an error frame's message on /api/jdbc, beside a standard SQLState: a JDBC client reads them with SQLException.getMessage and getSQLState, and finds the code after the words its driver puts in front of the message. The codes listed here have a SQLState of their own; any other code Aran answers can reach a JDBC client too, under the general state HY000."
+  },
+  "codes": [
+    {
+      "code": "ACCESS_DENIED",
+      "status": [
+        422,
+        "job"
+      ],
+      "doors": [
+        "operations",
+        "jobs"
+      ],
+      "meaning": "The operation or job reached something your account is not allowed to use.",
+      "remedy": "Ask an organization owner or a project admin for the access you need, then try again."
+    },
+    {
+      "code": "ACCOUNT_EXISTS",
+      "status": [
+        409
+      ],
+      "doors": [
+        "REST"
+      ],
+      "meaning": "The sign-in service already holds an account for that email, so a new member could not be created with it.",
+      "remedy": "Reload the member list in case an earlier attempt finished; if the person is not listed, their account belongs to another organization or was removed from this one, and it cannot be restored from here."
+    },
+    {
+      "code": "ACCOUNT_NEVER_SIGNED_IN",
+      "status": [
+        409
+      ],
+      "doors": [
+        "REST"
+      ],
+      "meaning": "An account for that email exists but has never signed in to Aran, so it cannot be added as a member yet.",
+      "remedy": "Ask the person to sign in to Aran once, then add them again."
+    },
+    {
+      "code": "ALREADY_A_MEMBER",
+      "status": [
+        409
+      ],
+      "doors": [
+        "REST"
+      ],
+      "meaning": "The email already belongs to a member of this organization.",
+      "remedy": "Change that member's role instead of adding them again."
+    },
+    {
+      "code": "BOOTSTRAP_FAILED",
+      "status": [
+        422,
+        "job"
+      ],
+      "doors": [
+        "operations",
+        "jobs"
+      ],
+      "meaning": "Aran could not read the dataset's structure or generate its wrappers, so no schema was written for it.",
+      "remedy": "Read the message for the part of the file or table that could not be read, fix the source, and bootstrap the dataset again."
+    },
+    {
+      "code": "CATALOG_ERROR",
+      "status": [
+        422,
+        "job"
+      ],
+      "doors": [
+        "operations",
+        "jobs"
+      ],
+      "meaning": "The integrated schema's catalog could not be read for this project.",
+      "remedy": "Try again; if it keeps failing, check that the schema store is running and that the project has a promoted schema version."
+    },
+    {
+      "code": "COMPILE_ALREADY_RUNNING",
+      "status": [
+        409
+      ],
+      "doors": [
+        "REST"
+      ],
+      "meaning": "A compile of this integration model is already running; the answer names its job.",
+      "remedy": "Wait for that job to finish and use its result, or compile again after it ends."
+    },
+    {
+      "code": "COMPILE_FAILED",
+      "status": [
+        "job"
+      ],
+      "doors": [
+        "jobs"
+      ],
+      "meaning": "A compile of the integration model failed without a more specific reason.",
+      "remedy": "Read the job's message, fix the alignment or source it names, and compile again."
+    },
+    {
+      "code": "CONFLICT",
+      "status": [
+        409
+      ],
+      "doors": [
+        "REST"
+      ],
+      "meaning": "The change collides with something that already exists, most often a name already in use.",
+      "remedy": "Reload to see the current state, then try again with a different name or after the other change."
+    },
+    {
+      "code": "DATASET_BUSY",
+      "status": [
+        409
+      ],
+      "doors": [
+        "REST"
+      ],
+      "meaning": "Another job is still working on this dataset (its bootstrap, an upload, a refresh or an import), so nothing was done.",
+      "remedy": "Wait for that job to finish, then try again."
+    },
+    {
+      "code": "DATASET_GONE",
+      "status": [
+        "job"
+      ],
+      "doors": [
+        "jobs"
+      ],
+      "meaning": "The dataset was deleted while a job was importing or replacing its data.",
+      "remedy": "Nothing needs to be done for the deleted dataset; register the data again if you still need it."
+    },
+    {
+      "code": "DATASET_HAS_UPSTREAM",
+      "status": [
+        409
+      ],
+      "doors": [
+        "REST"
+      ],
+      "meaning": "The dataset is copied from an upstream source and refreshed from it, so an uploaded file would be overwritten at the next refresh. Nothing was uploaded.",
+      "remedy": "Use Refresh now to take a new copy from the source instead of uploading a file."
+    },
+    {
+      "code": "DATASET_IDENTIFIER_IMMUTABLE",
+      "status": [
+        409
+      ],
+      "doors": [
+        "REST"
+      ],
+      "meaning": "A dataset's name is its identifier, which its classes and properties are named from, so it cannot change after registration. Nothing was changed.",
+      "remedy": "Give the dataset a display label instead."
+    },
+    {
+      "code": "DATASET_NOT_FOUND",
+      "status": [
+        422,
+        "job"
+      ],
+      "doors": [
+        "operations",
+        "jobs"
+      ],
+      "meaning": "The operation names a dataset that does not exist in this organization.",
+      "remedy": "Check the dataset id; the dataset may have been deleted."
+    },
+    {
+      "code": "DATASET_OF_ANOTHER_PROJECT",
+      "status": [
+        "job"
+      ],
+      "doors": [
+        "jobs"
+      ],
+      "meaning": "The integration model enrolls a dataset that belongs to another project, and a compile reads only its own project's datasets.",
+      "remedy": "Remove that dataset from the model and compile again."
+    },
+    {
+      "code": "DATASET_READ_LIVE",
+      "status": [
+        409
+      ],
+      "doors": [
+        "REST"
+      ],
+      "meaning": "The dataset is read live from its source, so an uploaded file would not be what queries read. Nothing was uploaded.",
+      "remedy": "Change the data at its source, or register the file as a dataset of its own."
+    },
+    {
+      "code": "DEMONSTRATION_ACCOUNT",
+      "status": [
+        409
+      ],
+      "doors": [
+        "REST"
+      ],
+      "meaning": "The account is the built-in demonstration account, whose password is published, so it cannot join an organization.",
+      "remedy": "Add a real account for the person instead."
+    },
+    {
+      "code": "DEPENDENCY_UNAVAILABLE",
+      "status": [
+        503,
+        "job",
+        "error frame"
+      ],
+      "doors": [
+        "REST",
+        "operations",
+        "jobs",
+        "Iceberg",
+        "JDBC"
+      ],
+      "meaning": "A service Aran depends on (the database, the graph store, the lake storage service or the sign-in service) could not be reached; the answer names which one.",
+      "remedy": "Try again later; if it keeps happening, ask your administrator to check that service."
+    },
+    {
+      "code": "DISCOVERY_FAILED",
+      "status": [
+        422,
+        "job"
+      ],
+      "doors": [
+        "operations",
+        "jobs"
+      ],
+      "meaning": "Constraint discovery stopped before it could finish.",
+      "remedy": "Read the message for the cause and run discovery again; it is optional, so the model works without it."
+    },
+    {
+      "code": "DRAFT_SUPERSEDED",
+      "status": [
+        409
+      ],
+      "doors": [
+        "REST"
+      ],
+      "meaning": "A newer compile of the same integration model replaced this draft and returned its alignments to pending.",
+      "remedy": "Promote the newest draft, or compile again."
+    },
+    {
+      "code": "FEDERATED_BINDING_FAILED",
+      "status": [
+        422,
+        "job"
+      ],
+      "doors": [
+        "operations",
+        "jobs"
+      ],
+      "meaning": "Aran could not build the live read it uses to profile a dataset at its source.",
+      "remedy": "Test the repository's connection and check its settings, then compile again."
+    },
+    {
+      "code": "FEDERATED_PROFILING_UNAVAILABLE",
+      "status": [
+        422,
+        "job"
+      ],
+      "doors": [
+        "operations",
+        "jobs"
+      ],
+      "meaning": "This installation cannot profile a dataset at its live source.",
+      "remedy": "Import a copy of the dataset to profile it, or ask your administrator about the installation."
+    },
+    {
+      "code": "FEDERATED_PROFILING_UNSUPPORTED",
+      "status": [
+        422,
+        "job"
+      ],
+      "doors": [
+        "operations",
+        "jobs"
+      ],
+      "meaning": "The dataset's kind of repository has no way to be profiled where it lives.",
+      "remedy": "Import a copy of the dataset into Aran to profile it."
+    },
+    {
+      "code": "IMPORT_FAILED",
+      "status": [
+        "job"
+      ],
+      "doors": [
+        "jobs"
+      ],
+      "meaning": "Copying the dataset from its source failed; the message says why.",
+      "remedy": "Fix what the message names (a connection, a table, a tap setting) and import or refresh again."
+    },
+    {
+      "code": "INCREMENTAL_BASE_MODEL_MISMATCH",
+      "status": [
+        422,
+        "job"
+      ],
+      "doors": [
+        "operations",
+        "jobs"
+      ],
+      "meaning": "The active schema was not built by this integration model, so a source cannot be added to it incrementally.",
+      "remedy": "Run a full rebuild of this model and promote it, then add the source."
+    },
+    {
+      "code": "INCREMENTAL_FAILED",
+      "status": [
+        "job"
+      ],
+      "doors": [
+        "jobs"
+      ],
+      "meaning": "Adding one source to the promoted schema failed without a more specific reason.",
+      "remedy": "Read the job's message, then run a full rebuild instead."
+    },
+    {
+      "code": "INVALID_ALIGNMENT",
+      "status": [
+        422,
+        "job",
+        "operator result"
+      ],
+      "doors": [
+        "operations",
+        "jobs",
+        "REST"
+      ],
+      "meaning": "An accepted alignment cannot be integrated as written; the message names it and why.",
+      "remedy": "Edit or reject that alignment, then compile again."
+    },
+    {
+      "code": "INVALID_CONSTRAINT",
+      "status": [
+        422
+      ],
+      "doors": [
+        "operations"
+      ],
+      "meaning": "The rule cannot be checked as written: it does not plan against the class, or it holds a construct a rule may not use.",
+      "remedy": "Correct the rule's expression, using only that class's properties and no subquery, and save it again."
+    },
+    {
+      "code": "INVALID_FORMAT",
+      "status": [
+        422
+      ],
+      "doors": [
+        "operations"
+      ],
+      "meaning": "The export format asked for is not one Aran writes.",
+      "remedy": "Ask for PARQUET or CSV."
+    },
+    {
+      "code": "INVALID_LIMIT",
+      "status": [
+        422
+      ],
+      "doors": [
+        "operations"
+      ],
+      "meaning": "The row limit given is not a whole number.",
+      "remedy": "Send the limit as an integer, or leave it out."
+    },
+    {
+      "code": "INVALID_OQL",
+      "status": [
+        422,
+        "job",
+        "operator result",
+        "error frame"
+      ],
+      "doors": [
+        "operations",
+        "REST",
+        "jobs",
+        "JDBC"
+      ],
+      "meaning": "The path query could not be parsed or planned; the answer says at which stage, where in the text and what was expected.",
+      "remedy": "Correct the query at the line and column given, then run it again."
+    },
+    {
+      "code": "INVALID_PARAMETER",
+      "status": [
+        422,
+        "job",
+        "error frame"
+      ],
+      "doors": [
+        "operations",
+        "jobs",
+        "JDBC"
+      ],
+      "meaning": "A parameter of the operation has a value it cannot use; the message names the parameter.",
+      "remedy": "Correct that parameter and send the request again."
+    },
+    {
+      "code": "INVALID_SNAPSHOT",
+      "status": [
+        422
+      ],
+      "doors": [
+        "operations"
+      ],
+      "meaning": "The request names no stored copy to read.",
+      "remedy": "Send the snapshot id of the dataset's stored copy."
+    },
+    {
+      "code": "INVALID_SQL",
+      "status": [
+        422,
+        "job",
+        "error frame"
+      ],
+      "doors": [
+        "operations",
+        "REST",
+        "jobs",
+        "JDBC"
+      ],
+      "meaning": "The SQL statement was refused: it reads something outside what the statement may read, it is not a single read-only query, or it names a table that does not exist.",
+      "remedy": "Rewrite the statement as one SELECT over the tables the message lists, then run it again."
+    },
+    {
+      "code": "INVALID_WRAPPER_SQL",
+      "status": [
+        422,
+        "job"
+      ],
+      "doors": [
+        "operations",
+        "jobs"
+      ],
+      "meaning": "The wrapper SQL holds a construct a wrapper may not use; the message names it.",
+      "remedy": "Rewrite the wrapper as a single SELECT over ${SNAPSHOT} without file, network or copy functions."
+    },
+    {
+      "code": "JOB_TIMEOUT",
+      "status": [
+        "job"
+      ],
+      "doors": [
+        "jobs"
+      ],
+      "meaning": "The job ran past the job time limit and was stopped; what it held was released.",
+      "remedy": "Run it again; if it keeps timing out, work on less data at once or ask your administrator to raise the limit."
+    },
+    {
+      "code": "JSON_ERROR",
+      "status": [
+        422,
+        "job"
+      ],
+      "doors": [
+        "operations",
+        "jobs"
+      ],
+      "meaning": "The alignment suggestions were computed but could not be written into the answer.",
+      "remedy": "Try again; if it keeps failing, tell your administrator when it happened."
+    },
+    {
+      "code": "LAKE_DOWNLOAD_FAILED",
+      "status": [
+        422,
+        "job"
+      ],
+      "doors": [
+        "operations",
+        "jobs"
+      ],
+      "meaning": "The dataset's stored copy could not be read from the lake.",
+      "remedy": "Try again; if it keeps failing, upload the data again or ask your administrator to check the lake."
+    },
+    {
+      "code": "LAKE_IMPORT_FAILED",
+      "status": [
+        "job"
+      ],
+      "doors": [
+        "jobs"
+      ],
+      "meaning": "The lake could not copy the table from its source; the message gives the lake's reason.",
+      "remedy": "Fix the cause the message names, such as access to the table, and import again."
+    },
+    {
+      "code": "LAKE_IMPORT_INTERRUPTED",
+      "status": [
+        "job"
+      ],
+      "doors": [
+        "jobs"
+      ],
+      "meaning": "Aran stopped waiting for the lake's copy of the table, usually because the server was shutting down.",
+      "remedy": "Import the table again."
+    },
+    {
+      "code": "LAKE_IMPORT_TIMEOUT",
+      "status": [
+        "job"
+      ],
+      "doors": [
+        "jobs"
+      ],
+      "meaning": "The lake did not finish copying the table within the time Aran waits; the copy may still be running.",
+      "remedy": "Wait and refresh the dataset list; if the table is legitimately that large, ask your administrator to raise the lake import timeout."
+    },
+    {
+      "code": "LAKE_POLL_FAILED",
+      "status": [
+        "job"
+      ],
+      "doors": [
+        "jobs"
+      ],
+      "meaning": "Aran lost contact with the lake while waiting for a copy; the copy itself may have finished.",
+      "remedy": "Check the dataset before importing again; if the lake is down, ask your administrator."
+    },
+    {
+      "code": "LAST_PROJECT_ADMIN",
+      "status": [
+        409
+      ],
+      "doors": [
+        "REST"
+      ],
+      "meaning": "Removing or demoting this member would leave the project without an admin.",
+      "remedy": "Make another member an admin first."
+    },
+    {
+      "code": "LICENSE_EXPIRED",
+      "status": [
+        402,
+        422,
+        "job",
+        "error frame"
+      ],
+      "doors": [
+        "REST",
+        "operations",
+        "jobs",
+        "Iceberg",
+        "JDBC"
+      ],
+      "meaning": "The organization's license has expired or been suspended, so it is read-only; the answer says since when.",
+      "remedy": "Ask your administrator to install a renewed license."
+    },
+    {
+      "code": "LICENSE_LIMIT_EXCEEDED",
+      "status": [
+        402,
+        422,
+        "job",
+        "error frame"
+      ],
+      "doors": [
+        "REST",
+        "operations",
+        "jobs",
+        "Iceberg",
+        "JDBC"
+      ],
+      "meaning": "The change would go past a limit of the organization's license; the answer names the limit, the current usage and the maximum.",
+      "remedy": "Free some of what the limit counts, or ask your administrator for a license with a higher limit."
+    },
+    {
+      "code": "LICENSE_REQUIRED",
+      "status": [
+        402,
+        422,
+        "job",
+        "error frame"
+      ],
+      "doors": [
+        "REST",
+        "operations",
+        "jobs",
+        "Iceberg",
+        "JDBC"
+      ],
+      "meaning": "No license is installed for this organization.",
+      "remedy": "Ask your administrator to install a license."
+    },
+    {
+      "code": "LIVE_DATASET_RENAME",
+      "status": [
+        409
+      ],
+      "doors": [
+        "REST"
+      ],
+      "meaning": "The dataset is read live and its name is the table every query reads, so renaming it would break those queries. Nothing was changed.",
+      "remedy": "Give it a display label instead, or register the new table as a dataset of its own."
+    },
+    {
+      "code": "MATERIALIZE_FAILED",
+      "status": [
+        "job"
+      ],
+      "doors": [
+        "jobs"
+      ],
+      "meaning": "Building the data product failed without a more specific reason; a copy it already had keeps serving.",
+      "remedy": "Read the job's message, fix the query or source it names, and refresh the product."
+    },
+    {
+      "code": "MEMBER_OF_ANOTHER_ORGANIZATION",
+      "status": [
+        409
+      ],
+      "doors": [
+        "REST"
+      ],
+      "meaning": "The email's account belongs to another organization, and an account can belong to one organization only.",
+      "remedy": "Ask the person to use a different account for this organization."
+    },
+    {
+      "code": "MISSING_PARAMETER",
+      "status": [
+        422,
+        "job"
+      ],
+      "doors": [
+        "operations",
+        "jobs"
+      ],
+      "meaning": "A parameter the operation requires was not sent; the message names it.",
+      "remedy": "Send that parameter and try again."
+    },
+    {
+      "code": "NAME_TAKEN",
+      "status": [
+        409
+      ],
+      "doors": [
+        "REST"
+      ],
+      "meaning": "Another dataset or data product in the same place already has that name.",
+      "remedy": "Choose another name."
+    },
+    {
+      "code": "NOT_A_DRAFT",
+      "status": [
+        409
+      ],
+      "doors": [
+        "REST"
+      ],
+      "meaning": "The compile run is no longer a draft, usually because it was already promoted, perhaps by an earlier attempt.",
+      "remedy": "Reload to see the current schema version."
+    },
+    {
+      "code": "NOT_FEDERATED",
+      "status": [
+        422,
+        "job"
+      ],
+      "doors": [
+        "operations",
+        "jobs"
+      ],
+      "meaning": "The operation reads a dataset at its live source, but this dataset is not read live.",
+      "remedy": "Use its stored copy instead: profile or check the snapshot."
+    },
+    {
+      "code": "NOT_FOUND",
+      "status": [
+        422,
+        "job",
+        "error frame"
+      ],
+      "doors": [
+        "operations",
+        "jobs",
+        "JDBC"
+      ],
+      "meaning": "The operation or job names something that does not exist, or that you cannot see.",
+      "remedy": "Check the id; the object may have been deleted or belong to a project you cannot read."
+    },
+    {
+      "code": "NOT_REMOVED_FROM_THIS_ORGANIZATION",
+      "status": [
+        409
+      ],
+      "doors": [
+        "REST"
+      ],
+      "meaning": "An account for that email exists and was not removed from this organization, so it cannot be added from here.",
+      "remedy": "Ask your administrator to move the account."
+    },
+    {
+      "code": "NO_BASELINE",
+      "status": [
+        "job"
+      ],
+      "doors": [
+        "jobs"
+      ],
+      "meaning": "The integration model has no promoted version to add a source to.",
+      "remedy": "Run a full rebuild and promote it first."
+    },
+    {
+      "code": "NO_PENDING_VERSION",
+      "status": [
+        409
+      ],
+      "doors": [
+        "REST"
+      ],
+      "meaning": "The dataset has no new version waiting for review.",
+      "remedy": "Reload; the held version may already have been applied or discarded."
+    },
+    {
+      "code": "NO_SCHEMA",
+      "status": [
+        422,
+        "error frame"
+      ],
+      "doors": [
+        "operations",
+        "REST",
+        "JDBC"
+      ],
+      "meaning": "The project has no promoted schema, so there is nothing to query yet.",
+      "remedy": "Compile the project's integration model and promote it, then query again."
+    },
+    {
+      "code": "NO_SNAPSHOT",
+      "status": [
+        409,
+        422,
+        "job"
+      ],
+      "doors": [
+        "REST",
+        "operations",
+        "jobs"
+      ],
+      "meaning": "The dataset has no stored copy: it is read live from its source, or its data has not been uploaded yet.",
+      "remedy": "Upload the dataset's data, or read it through a query instead of a preview."
+    },
+    {
+      "code": "NO_UPSTREAM",
+      "status": [
+        409
+      ],
+      "doors": [
+        "REST"
+      ],
+      "meaning": "The dataset was created from an uploaded file, so it has no source to refresh from.",
+      "remedy": "Upload a new version instead, or import the table from a repository to make it refreshable."
+    },
+    {
+      "code": "OPERATOR_EXECUTION_FAILURE",
+      "status": [
+        500,
+        "job",
+        "error frame"
+      ],
+      "doors": [
+        "operations",
+        "REST",
+        "jobs",
+        "JDBC"
+      ],
+      "meaning": "The operation failed on the server in a way nobody anticipated; the message carries a reference to the server's log.",
+      "remedy": "Try again; if it keeps failing, give your administrator the reference in the message."
+    },
+    {
+      "code": "OPERATOR_FAILED",
+      "status": [
+        "job"
+      ],
+      "doors": [
+        "jobs"
+      ],
+      "meaning": "An operation run as a job failed without naming a reason.",
+      "remedy": "Read the job's message and run the operation again."
+    },
+    {
+      "code": "OPERATOR_NOT_FOUND",
+      "status": [
+        "job"
+      ],
+      "doors": [
+        "jobs"
+      ],
+      "meaning": "A job needed an operator that this installation does not run.",
+      "remedy": "Ask your administrator to check the installation."
+    },
+    {
+      "code": "ORIGIN_NOT_SAVED",
+      "status": [
+        400
+      ],
+      "doors": [
+        "REST"
+      ],
+      "meaning": "The worksheet or tab named as the product's origin is not a saved worksheet of this project.",
+      "remedy": "Save the worksheet first, or create the product without an origin."
+    },
+    {
+      "code": "ORPHANED_ON_RESTART",
+      "status": [
+        "job"
+      ],
+      "doors": [
+        "jobs"
+      ],
+      "meaning": "The server restarted while the job was waiting or running, so the job could not finish.",
+      "remedy": "Run the job again."
+    },
+    {
+      "code": "OUTBOUND_TARGET_REFUSED",
+      "status": [
+        400,
+        422,
+        "job"
+      ],
+      "doors": [
+        "REST",
+        "operations",
+        "jobs"
+      ],
+      "meaning": "Aran refused to connect to the host given, because it is one of Aran's own services or an address it does not dial.",
+      "remedy": "Use the address of the source system itself."
+    },
+    {
+      "code": "PREVIEW_FAILED",
+      "status": [
+        502,
+        422,
+        "job"
+      ],
+      "doors": [
+        "REST",
+        "operations",
+        "jobs"
+      ],
+      "meaning": "The preview could not be produced: the source refused the connection, the file is unreadable or the wrapper SQL is invalid; the message gives the cause.",
+      "remedy": "Fix the cause the message names, then preview again."
+    },
+    {
+      "code": "PROBE_UNAVAILABLE",
+      "status": [
+        422,
+        "job"
+      ],
+      "doors": [
+        "operations",
+        "jobs"
+      ],
+      "meaning": "The live source's columns could not be read to check it for changes.",
+      "remedy": "Test the repository's connection, then check the dataset again."
+    },
+    {
+      "code": "PROFILE_PERSISTENCE_FAILED",
+      "status": [
+        422,
+        "job",
+        "operator result"
+      ],
+      "doors": [
+        "operations",
+        "jobs"
+      ],
+      "meaning": "Profiling ran but its results could not be stored for the dataset the message names.",
+      "remedy": "Run profiling again; if it keeps failing, tell your administrator."
+    },
+    {
+      "code": "PROFILING_ERROR",
+      "status": [
+        422,
+        "job",
+        "operator result"
+      ],
+      "doors": [
+        "operations",
+        "jobs"
+      ],
+      "meaning": "The profiling service answered with an error; the message gives its status.",
+      "remedy": "Try again; if it keeps failing, ask your administrator to check the profiling service."
+    },
+    {
+      "code": "PROFILING_FAILED",
+      "status": [
+        "operator result"
+      ],
+      "doors": [
+        "jobs"
+      ],
+      "meaning": "The dataset is usable, but profiling it failed without naming a reason, so joins and costs fall back to guesses.",
+      "remedy": "Run profiling again from the dataset's Profile tab."
+    },
+    {
+      "code": "PROFILING_INVOCATION_FAILED",
+      "status": [
+        422,
+        "job",
+        "operator result"
+      ],
+      "doors": [
+        "operations",
+        "jobs"
+      ],
+      "meaning": "Aran could not run profiling, most often because the profiling service could not be reached.",
+      "remedy": "Check that the profiling service is running, then profile the dataset again."
+    },
+    {
+      "code": "PROJECT_ROLE_REQUIRED",
+      "status": [
+        403,
+        422,
+        "job"
+      ],
+      "doors": [
+        "REST",
+        "operations",
+        "jobs",
+        "Iceberg"
+      ],
+      "meaning": "You can read this project but your role in it does not allow this change.",
+      "remedy": "Ask a project admin for the editor or admin role."
+    },
+    {
+      "code": "QUERY_ENGINE_ERROR",
+      "status": [
+        422,
+        "job",
+        "error frame"
+      ],
+      "doors": [
+        "operations",
+        "REST",
+        "jobs",
+        "JDBC"
+      ],
+      "meaning": "The query was accepted but failed while it ran; the message gives the engine's reason.",
+      "remedy": "Read the message, adjust the query or check the source it names, and run it again."
+    },
+    {
+      "code": "REBUILD_REQUIRED",
+      "status": [
+        "job"
+      ],
+      "doors": [
+        "jobs"
+      ],
+      "meaning": "The model's integrated material changed, so a source cannot be added incrementally.",
+      "remedy": "Run a full rebuild of the model instead."
+    },
+    {
+      "code": "REFRESH_BLOCKED_BY_DRIFT",
+      "status": [
+        "job"
+      ],
+      "doors": [
+        "jobs"
+      ],
+      "meaning": "The refresh found a breaking change in the source's schema and kept the dataset as it was.",
+      "remedy": "Review the drift on the dataset's page, repair the affected wrappers or alignments, then refresh again."
+    },
+    {
+      "code": "SOURCE_ALREADY_INTEGRATED",
+      "status": [
+        422,
+        "job"
+      ],
+      "doors": [
+        "operations",
+        "jobs"
+      ],
+      "meaning": "The dataset is already part of the promoted schema, so it cannot be added again incrementally.",
+      "remedy": "Run a full rebuild if the dataset changed."
+    },
+    {
+      "code": "SOURCE_CLASS_WITHOUT_WRAPPER",
+      "status": [
+        422,
+        "job",
+        "operator result"
+      ],
+      "doors": [
+        "operations",
+        "jobs",
+        "REST"
+      ],
+      "meaning": "A class of an enrolled dataset has columns but no wrapper, so the integrated schema could not read it; the message names the class.",
+      "remedy": "Bootstrap that dataset again or write a wrapper for the class, then compile again."
+    },
+    {
+      "code": "SOURCE_GRAPH_MISSING",
+      "status": [
+        422,
+        "job",
+        "operator result"
+      ],
+      "doors": [
+        "operations",
+        "jobs",
+        "REST"
+      ],
+      "meaning": "A dataset the operation needs has no bootstrapped schema yet.",
+      "remedy": "Bootstrap the dataset first, then try again."
+    },
+    {
+      "code": "STALE_INCREMENTAL_BASE",
+      "status": [
+        422,
+        "job"
+      ],
+      "doors": [
+        "operations",
+        "jobs"
+      ],
+      "meaning": "The schema the model was built on is no longer the active version, so a source cannot be added to it.",
+      "remedy": "Run a full rebuild and promote it, then add the source."
+    },
+    {
+      "code": "SUGGEST_FAILED",
+      "status": [
+        "job"
+      ],
+      "doors": [
+        "jobs"
+      ],
+      "meaning": "Suggesting alignments between two datasets failed without a more specific reason.",
+      "remedy": "Check that both datasets are bootstrapped and run the suggestion again."
+    },
+    {
+      "code": "TEMP_FILE_FAILED",
+      "status": [
+        422,
+        "job"
+      ],
+      "doors": [
+        "operations",
+        "jobs"
+      ],
+      "meaning": "Constraint discovery could not write its working copy on the server.",
+      "remedy": "Try again; if it keeps failing, ask your administrator to check the server's free disk space."
+    },
+    {
+      "code": "UNAUTHENTICATED",
+      "status": [
+        422,
+        "job"
+      ],
+      "doors": [
+        "operations",
+        "jobs"
+      ],
+      "meaning": "The integration ran without a signed-in user to record as its author.",
+      "remedy": "Sign in and run it again."
+    },
+    {
+      "code": "UNKNOWN_FORMAT",
+      "status": [
+        422,
+        "job"
+      ],
+      "doors": [
+        "operations",
+        "jobs"
+      ],
+      "meaning": "Aran could not tell the uploaded file's format from its content or its name.",
+      "remedy": "Give the file a .json, .csv or .parquet extension, or pass the format, and bootstrap again."
+    },
+    {
+      "code": "UNKNOWN_OPERATION",
+      "status": [
+        422
+      ],
+      "doors": [
+        "operations"
+      ],
+      "meaning": "The query engine has no operation by that name; the message lists the ones it has.",
+      "remedy": "Use one of the operations the message lists."
+    },
+    {
+      "code": "UNSUPPORTED_IMPORT_SOURCE",
+      "status": [
+        400,
+        422,
+        "job"
+      ],
+      "doors": [
+        "REST",
+        "operations",
+        "jobs"
+      ],
+      "meaning": "The repository's database engine offers no way for Aran to copy a table from it.",
+      "remedy": "Read the table live instead of importing it, or export it to a file and upload that."
+    },
+    {
+      "code": "UNSUPPORTED_OPERATION",
+      "status": [
+        422
+      ],
+      "doors": [
+        "operations"
+      ],
+      "meaning": "The operator has no operation by that name.",
+      "remedy": "Use one of the operations in the operator's manifest."
+    },
+    {
+      "code": "UNSUPPORTED_STATEMENT",
+      "status": [
+        "error frame"
+      ],
+      "doors": [
+        "JDBC"
+      ],
+      "meaning": "The JDBC endpoint does not run this kind of statement: it is read-only and has no prepared statements with parameters.",
+      "remedy": "Send one SELECT through a plain Statement."
+    },
+    {
+      "code": "VERSION_CONFLICT",
+      "status": [
+        409
+      ],
+      "doors": [
+        "REST"
+      ],
+      "meaning": "The worksheet was saved elsewhere after the version you opened.",
+      "remedy": "Load the saved version, or save yours as a copy."
+    },
+    {
+      "code": "VERSION_UNREADABLE",
+      "status": [
+        "job"
+      ],
+      "doors": [
+        "jobs"
+      ],
+      "meaning": "The new version of the dataset could not be read, so the dataset was left as it was.",
+      "remedy": "Check the file's format and content, then upload it again."
+    },
+    {
+      "code": "WRAPPER_STALE",
+      "status": [
+        "job"
+      ],
+      "doors": [
+        "jobs"
+      ],
+      "meaning": "An edited wrapper reads columns its source no longer has; the message lists them and the source's current columns.",
+      "remedy": "Edit the wrapper to use the current columns, then compile again."
+    }
+  ]
+}

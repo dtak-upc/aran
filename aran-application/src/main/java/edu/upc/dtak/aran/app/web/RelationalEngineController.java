@@ -1,5 +1,7 @@
 package edu.upc.dtak.aran.app.web;
 
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.tags.Tag;
 import edu.upc.dtak.aran.core.source.RelationalEngine;
 import edu.upc.dtak.aran.core.source.RelationalEngines;
 import java.util.List;
@@ -18,6 +20,7 @@ import org.springframework.web.bind.annotation.RestController;
  * <p>Publishes no scan expressions and no connection strings: a form needs to know what an engine
  * can do and which port to prefill, not how Aran would talk to it.
  */
+@Tag(name = "Repositories")
 @RestController
 @RequestMapping("/api/relational-engines")
 public class RelationalEngineController {
@@ -34,9 +37,10 @@ public class RelationalEngineController {
      */
     private final RelationalEngines engines = RelationalEngines.defaults();
 
+    @Operation(operationId = "listRelationalEngines")
     @GetMapping
     public List<RelationalEngineResponse> listEngines() {
-        return engines.all().stream()
+        return engines.offered().stream()
                 .map(e -> new RelationalEngineResponse(
                         e.id(),
                         e.displayName(),

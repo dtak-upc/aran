@@ -11,12 +11,9 @@ import edu.upc.dtak.aran.core.domain.JobStatus;
 import edu.upc.dtak.aran.core.domain.RelationalDatabaseRepository;
 import edu.upc.dtak.aran.core.domain.TenantRole;
 import edu.upc.dtak.aran.core.fake.CapturingLakeClient;
-import edu.upc.dtak.aran.core.fake.RecordingUsageEventRepository;
-import edu.upc.dtak.aran.core.fake.UncappedLicenses;
+import edu.upc.dtak.aran.core.fake.StubOperator;
 import edu.upc.dtak.aran.core.identity.AuthenticatedUser;
 import edu.upc.dtak.aran.core.operator.Operator;
-import edu.upc.dtak.aran.core.operator.OperatorOrchestrator;
-import edu.upc.dtak.aran.core.operator.OperatorRequest;
 import edu.upc.dtak.aran.core.operator.OperatorResult;
 import edu.upc.dtak.aran.core.operator.ProgressReporter;
 import java.time.Instant;
@@ -56,14 +53,10 @@ class DatasetLiveEnrolmentBootstrapTest {
     private final Map<UUID, Dataset> stored = new HashMap<>();
     private final List<String> bootstrapped = new ArrayList<>();
 
-    private final Operator bootstrapping = new Operator() {
-        @Override public String getOperatorId() { return "bootstrapping"; }
-        @Override public String getDisplayName() { return "recording bootstrap"; }
-        @Override public OperatorResult execute(OperatorRequest request) {
-            bootstrapped.add(request.parameters().get("datasetId"));
-            return OperatorResult.success(Map.of());
-        }
-    };
+    private final Operator bootstrapping = StubOperator.of("bootstrapping", request -> {
+        bootstrapped.add(request.parameters().get("datasetId"));
+        return OperatorResult.success(Map.of());
+    });
 
     @BeforeEach
     void setUp() {
@@ -75,7 +68,7 @@ class DatasetLiveEnrolmentBootstrapTest {
         when(datasetRepository.findById(any(), any()))
                 .thenAnswer(inv -> Optional.ofNullable(stored.get(inv.<UUID>getArgument(1))));
         // The job body runs inline, so the bootstrap it submits is observable here.
-        when(jobService.submit(any(), any(), any(), any(), any(), any())).thenAnswer(inv -> {
+        when(jobService.submit(any(), any(), any(), any(), any(), any(), any())).thenAnswer(inv -> {
             JobService.JobTask task = inv.getArgument(5);
             task.run(ProgressReporter.NOOP);
             return new Job(UUID.randomUUID(), TENANT, PROJECT, inv.getArgument(2), JobStatus.PENDING,
@@ -84,13 +77,9 @@ class DatasetLiveEnrolmentBootstrapTest {
     }
 
     private DatasetService service() {
-        return new DatasetService(
-                datasetRepository, repositoryService, new CapturingLakeClient(),
-                new OperatorOrchestrator(List.of(bootstrapping)), jobService,
-                new UsageService(new RecordingUsageEventRepository()),
-                UncappedLicenses.create(), Optional.empty(), Optional.empty(),
-                Optional.empty(), Optional.empty(),
-                mock(IntegrationModelService.class), Optional.empty());
+        return DatasetServiceFixture.over(datasetRepository, repositoryService, new CapturingLakeClient())
+                .operators(bootstrapping).jobService(jobService)
+                .build();
     }
 
     private static AuthenticatedUser caller() {
@@ -98,7 +87,7 @@ class DatasetLiveEnrolmentBootstrapTest {
     }
 
     private void repositoryIs(DataRepository repository) {
-        when(repositoryService.getRepository(any(), any(), any())).thenReturn(repository);
+        when(repositoryService.getRepository(any(), any(), any(), any())).thenReturn(repository);
     }
 
     private static RelationalDatabaseRepository postgres(boolean federated) {
@@ -132,7 +121,7 @@ class DatasetLiveEnrolmentBootstrapTest {
 
         assertThat(registration.bootstrapJobId()).isNull();
         assertThat(bootstrapped).isEmpty();
-        verify(jobService, never()).submit(any(), any(), any(), any(), any(), any());
+        verify(jobService, never()).submit(any(), any(), any(), any(), any(), any(), any());
     }
 
     @Test

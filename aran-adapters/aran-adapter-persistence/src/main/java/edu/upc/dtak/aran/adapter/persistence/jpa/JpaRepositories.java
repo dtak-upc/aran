@@ -1,11 +1,13 @@
 package edu.upc.dtak.aran.adapter.persistence.jpa;
 
 import edu.upc.dtak.aran.adapter.persistence.entity.AuditEventEntity;
+import edu.upc.dtak.aran.adapter.persistence.entity.ColumnProfileRunEntity;
 import edu.upc.dtak.aran.adapter.persistence.entity.CubeDefinitionEntity;
 import edu.upc.dtak.aran.adapter.persistence.entity.TenantGraphVersionEntity;
 import edu.upc.dtak.aran.adapter.persistence.entity.DataProductEntity;
 import edu.upc.dtak.aran.adapter.persistence.entity.DataRepositoryEntity;
 import edu.upc.dtak.aran.adapter.persistence.entity.DatasetEntity;
+import edu.upc.dtak.aran.adapter.persistence.entity.DatasetPendingVersionEntity;
 import edu.upc.dtak.aran.adapter.persistence.entity.DatasetRefreshEntity;
 import edu.upc.dtak.aran.adapter.persistence.entity.DatasetSchemaFingerprintEntity;
 import edu.upc.dtak.aran.adapter.persistence.entity.DeclaredForeignKeyEntity;
@@ -23,7 +25,11 @@ import edu.upc.dtak.aran.adapter.persistence.entity.ProjectMemberEntity;
 import edu.upc.dtak.aran.adapter.persistence.entity.RepositoryConnectionCheckEntity;
 import edu.upc.dtak.aran.adapter.persistence.entity.TenantEntity;
 import edu.upc.dtak.aran.adapter.persistence.entity.UserEntity;
+import edu.upc.dtak.aran.adapter.persistence.entity.WorksheetEntity;
+import edu.upc.dtak.aran.core.domain.ProjectRole;
+import edu.upc.dtak.aran.core.domain.worksheet.WorksheetSummary;
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -31,7 +37,9 @@ import java.util.UUID;
 import edu.upc.dtak.aran.core.domain.DataProductStatus;
 import edu.upc.dtak.aran.core.domain.TenantRole;
 import org.springframework.data.domain.Limit;
+import jakarta.persistence.LockModeType;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
@@ -45,6 +53,10 @@ import org.springframework.data.repository.query.Param;
  *
  * <p>Kept in one file because they are small, closely related, and only ever
  * used together by the port adapters next to them.
+ *
+ * <p>Every query on a tenant-scoped entity names the tenant, and the adapters never
+ * call an inherited by-id or whole-table method on one; {@code TenantScopedFinderTest}
+ * fails on either, outside the exceptions it lists with their reasons.
  */
 public final class JpaRepositories {
 
@@ -61,6 +73,20 @@ public final class JpaRepositories {
         Optional<UserEntity> findBySubject(String subject);
 
         /**
+         * Whether an account that holds a membership has ever made an authenticated request (the
+         * first-run signal). The membership is part of the question: any identity-provider account
+         * is stamped on its first request, member or not, and a stranger's stamp must not withdraw
+         * the card meant for the owner (C6 round 2). One outer {@code EXISTS} over a correlated inner
+         * one, so the database stops at the first row that answers it — a {@code COUNT(u) > 0} would
+         * have counted every matching account first.
+         */
+        @org.springframework.data.jpa.repository.Query(
+                "SELECT CASE WHEN EXISTS (SELECT 1 FROM UserEntity u WHERE u.lastSeenAt IS NOT NULL "
+                        + "AND EXISTS (SELECT 1 FROM MembershipEntity m WHERE m.userId = u.id)) "
+                        + "THEN true ELSE false END")
+        boolean existsMemberWithLastSeen();
+
+        /**
          * Stamp last-seen without loading the row. A modifying query rather than a read-then-save
          * because this runs on the authentication path: loading and re-persisting a user to write
          * one timestamp would double the cost of the thing being throttled.
@@ -72,7 +98,7 @@ public final class JpaRepositories {
                            @org.springframework.data.repository.query.Param("at") java.time.Instant at);
     }
 
-    /** Tenants — the isolation boundary; not itself tenant-filtered. */
+    /** Tenants — the isolation boundary; not itself tenant-scoped. */
     public interface TenantJpaRepository extends JpaRepository<TenantEntity, UUID> {
         Optional<TenantEntity> findBySlug(String slug);
     }
@@ -93,39 +119,29 @@ public final class JpaRepositories {
     }
 
     /**
-     * Projects. List queries go through the {@code tenantFilter} Hibernate filter
-     * (enabled per request); the visibility-aware queries additionally join
-     * {@code project_member}.
-     *
-     * <p><b>By-id reads name the tenant explicitly</b> — see the note on
-     * {@link #findByIdAndTenantId}: the filter does not apply to a load by primary
-     * key, so {@code findById} alone is not a tenant boundary.
+     * Projects. Every finder names {@code tenantId} in its own predicate; the
+     * visibility-aware queries additionally join {@code project_member}.
      */
     public interface ProjectJpaRepository extends JpaRepository<ProjectEntity, UUID> {
 
         /**
-         * The tenant-safe by-id read.
-         *
-         * <p>Hibernate consults {@code @Filter} when it plans a <em>query</em>, but a
-         * load by primary key is resolved through the persistence context and the
-         * entity loader, which never see the filter. A plain {@code findById(id)}
-         * therefore returns whichever row holds that id, whoever owns it. Naming
-         * {@code tenantId} in the predicate turns the read back into a query, and the
-         * boundary becomes real. {@code CrossTenantByIdIT} pins this.
+         * The tenant-safe by-id read. A plain {@code findById(id)} returns whichever row
+         * holds that id, whoever owns it; naming {@code tenantId} in the predicate is what
+         * makes the read a boundary. {@code CrossTenantByIdIT} pins this.
          */
         Optional<ProjectEntity> findByIdAndTenantId(UUID id, UUID tenantId);
 
+        boolean existsByIdAndTenantId(UUID id, UUID tenantId);
+
         /**
-         * Both visibility queries name {@code tenantId} themselves rather than leaving it
-         * to the {@code tenantFilter}.
+         * Both visibility queries name {@code tenantId} themselves.
          *
-         * <p>Membership is user-to-tenant, and a user may belong to more than one tenant
-         * (see {@code /api/me}), so filtering on membership alone answers "every project
-         * this person can see anywhere" — not "every project they can see in the tenant
-         * this request is bound to". The JWT's {@code tenant_id} is authoritative, so the
-         * second is the only correct answer. That the filter usually supplies it is not
-         * enough: it demonstrably was not in force on at least one path, which is how a
-         * tenant's promote came to read another tenant's graph version.
+         * <p>{@code project_member} carries no tenant, so filtering on it alone answers
+         * "every project this person can see anywhere" — not "every project they can see
+         * in the tenant this request is bound to". A user holds one membership (V23), but
+         * nothing ties a visibility row's project to that membership's tenant. The tenant
+         * bound from the caller's membership row is authoritative, so the second is the
+         * only correct answer.
          */
         @Query("""
                 select p from ProjectEntity p
@@ -152,25 +168,46 @@ public final class JpaRepositories {
         List<ProjectEntity> findAllVisibleToUser(@Param("userId") UUID userId,
                                                  @Param("tenantId") UUID tenantId);
 
+        /** Every project of the tenant — what an organization owner reads. */
+        List<ProjectEntity> findAllByTenantIdOrderByCreatedAtDesc(UUID tenantId);
+
         /**
-         * Count projects in a tenant — backs {@code UsageCounter.countProjects}.
-         * Bypasses the @Filter (no session-bound filter inside this query path)
-         * by explicit tenant_id predicate.
+         * The project's row, locked until the transaction ends. A member change takes it before
+         * counting the project's admins, so two admins demoting each other at once are served one
+         * after the other and the second sees that it would leave no admin.
          */
+        @Lock(LockModeType.PESSIMISTIC_WRITE)
+        @Query("select p from ProjectEntity p where p.id = :projectId and p.tenantId = :tenantId")
+        Optional<ProjectEntity> lockForMemberChange(@Param("projectId") UUID projectId,
+                                                    @Param("tenantId") UUID tenantId);
+
+        /** Count projects in a tenant — backs {@code UsageCounter.countProjects}. */
         long countByTenantId(UUID tenantId);
     }
 
-    /** Project-member visibility rows. */
+    /**
+     * Project-member visibility rows. {@code project_member} carries no tenant column of its own,
+     * so every query reaches the tenant through a subquery on its project: that is what keeps a
+     * guessed project id from another tenant out of reach (M-5).
+     */
     public interface ProjectMemberJpaRepository extends JpaRepository<ProjectMemberEntity, UUID> {
-        List<ProjectMemberEntity> findByProjectId(UUID projectId);
+        @Query("""
+                SELECT m FROM ProjectMemberEntity m
+                WHERE m.projectId = :projectId
+                  AND m.projectId IN (SELECT p.id FROM ProjectEntity p WHERE p.tenantId = :tenantId)
+                """)
+        List<ProjectMemberEntity> findAllInProject(@Param("projectId") UUID projectId,
+                                                   @Param("tenantId") UUID tenantId);
 
-        Optional<ProjectMemberEntity> findByProjectIdAndUserId(UUID projectId, UUID userId);
+        @Query("""
+                SELECT m FROM ProjectMemberEntity m
+                WHERE m.projectId = :projectId AND m.userId = :userId
+                  AND m.projectId IN (SELECT p.id FROM ProjectEntity p WHERE p.tenantId = :tenantId)
+                """)
+        Optional<ProjectMemberEntity> findInProject(@Param("projectId") UUID projectId,
+                                                    @Param("userId") UUID userId,
+                                                    @Param("tenantId") UUID tenantId);
 
-        /**
-         * One visibility row, scoped through its project's tenant: {@code project_member} carries
-         * no tenant column of its own, so the subquery is what keeps a guessed project id from
-         * another tenant out of reach.
-         */
         @Modifying(clearAutomatically = true, flushAutomatically = true)
         @Query("""
                 DELETE FROM ProjectMemberEntity m
@@ -179,6 +216,23 @@ public final class JpaRepositories {
                 """)
         int deleteMembership(@Param("projectId") UUID projectId, @Param("userId") UUID userId,
                              @Param("tenantId") UUID tenantId);
+
+        @Query("""
+                SELECT m FROM ProjectMemberEntity m
+                WHERE m.userId = :userId
+                  AND m.projectId IN (SELECT p.id FROM ProjectEntity p WHERE p.tenantId = :tenantId)
+                """)
+        List<ProjectMemberEntity> findAllForUserInTenant(@Param("userId") UUID userId,
+                                                         @Param("tenantId") UUID tenantId);
+
+        @Modifying(clearAutomatically = true, flushAutomatically = true)
+        @Query("""
+                UPDATE ProjectMemberEntity m SET m.role = :role
+                WHERE m.projectId = :projectId AND m.userId = :userId
+                  AND m.projectId IN (SELECT p.id FROM ProjectEntity p WHERE p.tenantId = :tenantId)
+                """)
+        int updateRole(@Param("projectId") UUID projectId, @Param("userId") UUID userId,
+                       @Param("role") ProjectRole role, @Param("tenantId") UUID tenantId);
 
         /** Every visibility row a user holds in one tenant's projects — tenant removal (UI-OD9). */
         @Modifying(clearAutomatically = true, flushAutomatically = true)
@@ -193,38 +247,16 @@ public final class JpaRepositories {
     /**
      * Audit-event entries. Append-only — no update or delete is exposed.
      *
-     * <p>The read names {@code tenant_id} itself. It previously did not, on the stated
-     * grounds that the {@code tenantFilter} made "even findAll-style queries
-     * tenant-scoped" — the same assumption that held for graph versions right up until
-     * it did not, letting one tenant's promote read another's version. An audit log is
-     * the last place to leave that resting on an aspect: an unscoped read returns the
-     * most recent events across every tenant in the installation.
+     * <p>The read names {@code tenant_id} itself: an unscoped read returns the most recent
+     * events across every tenant in the installation.
      */
     public interface AuditEventJpaRepository extends JpaRepository<AuditEventEntity, UUID> {
         List<AuditEventEntity> findAllByTenantIdOrderByOccurredAtDesc(UUID tenantId, Limit limit);
 
         /**
-         * The dashboard feed for a member (UI-OD11): lines that target one of the projects, or
-         * carry one as their {@code projectId} metadata. Native because JPQL cannot read a JSONB
-         * key; {@code idx_audit_event_tenant_occurred} still serves the tenant + order.
-         */
-        @Query(value = """
-                SELECT * FROM audit_event e
-                WHERE e.tenant_id = :tenantId
-                  AND ((e.target_type = 'project' AND e.target_id IN (:projectIds))
-                       OR (e.metadata ->> 'projectId') IN (:projectIdTexts))
-                ORDER BY e.occurred_at DESC
-                LIMIT :limit
-                """, nativeQuery = true)
-        List<AuditEventEntity> findRecentForProjects(@Param("tenantId") UUID tenantId,
-                                                     @Param("projectIds") java.util.Collection<UUID> projectIds,
-                                                     @Param("projectIdTexts") java.util.Collection<String> projectIdTexts,
-                                                     @Param("limit") int limit);
-
-        /**
          * Whether the tenant recorded {@code action} with one metadata key equal to a value — the
-         * reinstatement gate's "did this organization remove that user?" (UI-OD9). Native for the
-         * same JSONB reason as the feed; tenant-scoped in its own predicate.
+         * reinstatement gate's "did this organization remove that user?" (UI-OD9). Native because
+         * JPQL cannot read a JSONB key; tenant-scoped in its own predicate.
          */
         @Query(value = """
                 SELECT EXISTS (
@@ -244,12 +276,13 @@ public final class JpaRepositories {
     }
 
     /**
-     * Data Repositories. Every finder names {@code tenantId}, list queries included —
-     * the {@code tenantFilter} Hibernate filter is defence in depth behind them, not the
-     * guarantee (see {@link DatasetJpaRepository} for why).
+     * Data Repositories. Every finder names {@code tenantId}, list queries included (see
+     * {@link DatasetJpaRepository} for why).
      */
     public interface DataRepositoryJpaRepository extends JpaRepository<DataRepositoryEntity, UUID> {
         List<DataRepositoryEntity> findAllByProjectIdAndTenantId(UUID projectId, UUID tenantId);
+
+        List<DataRepositoryEntity> findAllByProjectIdInAndTenantId(Collection<UUID> projectIds, UUID tenantId);
 
         Optional<DataRepositoryEntity> findByIdAndTenantId(UUID id, UUID tenantId);
     }
@@ -257,48 +290,59 @@ public final class JpaRepositories {
     /**
      * Datasets. Every finder names {@code tenantId} explicitly, by-id and list alike.
      *
-     * <p>By-id, because Hibernate never applies a {@code @Filter} to a load by primary key.
-     * By list, because the filter is only reliably enabled inside a transaction: audit
-     * AUTH_IDENTITY-3 — {@code TenantFilterAspect} enables it on a {@code Session} unwrapped from
-     * the shared {@code EntityManager}, and with {@code open-in-view: false} and no ambient
-     * transaction that is a throwaway {@code EntityManager}, not the one the query then runs on.
-     * {@code DashboardController.summary} calls both list paths with no transaction.
-     * {@code CrossTenantListWithoutTransactionIT} is what pins it.
+     * <p>By list too, because a list keyed by a parent id is only as scoped as that id: no
+     * foreign key ties a dataset's tenant to its repository's, so a repository id alone can
+     * reach another tenant's rows. {@code DashboardController.summary} calls both list paths
+     * with no transaction; {@code CrossTenantListWithoutTransactionIT} pins them (audit
+     * AUTH_IDENTITY-3).
      */
     public interface DatasetJpaRepository extends JpaRepository<DatasetEntity, UUID> {
         List<DatasetEntity> findAllByRepositoryIdAndTenantId(UUID repositoryId, UUID tenantId);
 
+        List<DatasetEntity> findAllByRepositoryIdInAndTenantId(Collection<UUID> repositoryIds, UUID tenantId);
+
         Optional<DatasetEntity> findByIdAndTenantId(UUID id, UUID tenantId);
+
+        /**
+         * {@code [id, snapshotAt]} per dataset, without hydrating the rows: loading the entities
+         * would pull every column profile (the collection is EAGER) to read one timestamp each.
+         */
+        @Query("SELECT d.id, d.snapshotAt FROM DatasetEntity d WHERE d.id IN :ids AND d.tenantId = :tenantId")
+        List<Object[]> findSnapshotTimes(@Param("ids") Collection<UUID> ids, @Param("tenantId") UUID tenantId);
+
+        /**
+         * The startup sweep's dataset half: every PENDING row becomes FAILED. Tenant-blind for the
+         * same reason as {@link JobJpaRepository#failNonTerminal}: nothing is bound at startup.
+         */
+        @Modifying(clearAutomatically = true, flushAutomatically = true)
+        @Query("""
+                update DatasetEntity d
+                   set d.bootstrapStatus = edu.upc.dtak.aran.core.domain.DatasetStatus.FAILED
+                 where d.bootstrapStatus = edu.upc.dtak.aran.core.domain.DatasetStatus.PENDING
+                """)
+        int failPending();
     }
 
     /**
-     * Jobs.
-     *
-     * <p>Every finder here names {@code tenantId} explicitly rather than leaning on
-     * the {@code tenantFilter} Hibernate filter. The filter is applied to queries,
-     * but <em>not</em> to a load by primary key (Hibernate resolves those through
-     * the session/second-level cache before any filter is consulted), so a plain
-     * {@code findById} would happily hand back another tenant's job. The
-     * {@code @Filter} on {@code JobEntity} stays as defence in depth for the list
-     * queries; these predicates are the actual guarantee.
+     * Jobs. Every finder here names {@code tenantId} explicitly: a plain
+     * {@code findById} would happily hand back another tenant's job.
      */
     public interface JobJpaRepository extends JpaRepository<JobEntity, UUID> {
         Optional<JobEntity> findByIdAndTenantId(UUID id, UUID tenantId);
 
-        List<JobEntity> findAllByTenantIdOrderByCreatedAtDesc(UUID tenantId, Limit limit);
+        List<JobEntity> findAllByTenantIdAndProjectIdInOrderByCreatedAtDesc(
+                UUID tenantId, Collection<UUID> projectIds, Limit limit);
 
-        List<JobEntity> findAllByTenantIdAndProjectIdOrderByCreatedAtDesc(
-                UUID tenantId, UUID projectId, Limit limit);
+        List<JobEntity> findAllByTenantIdAndProjectIdAndJobTypeInAndStatusInOrderByCreatedAtDesc(
+                UUID tenantId, UUID projectId, Collection<String> jobTypes,
+                Collection<edu.upc.dtak.aran.core.domain.JobStatus> statuses);
 
         /**
          * The startup sweep — the first and only reader of V15's {@code idx_job_status}.
          *
          * <p>Deliberately tenant-blind, unlike every other finder here: it runs before any request,
          * so there is no tenant to scope by, and an orphan left standing in some other tenant is an
-         * orphan the UI spins on forever. That is safe from the {@code tenantFilter} on
-         * {@code JobEntity} twice over — Hibernate does not apply filters to bulk HQL updates, and
-         * {@code TenantFilterAspect} only enables the filter when a tenant is bound or is the first
-         * argument, neither of which holds at startup.
+         * orphan the UI spins on forever.
          */
         @Modifying(clearAutomatically = true, flushAutomatically = true)
         @Query("""
@@ -313,12 +357,51 @@ public final class JpaRepositories {
         int failNonTerminal(@Param("errorCode") String errorCode,
                             @Param("errorMessage") String errorMessage,
                             @Param("finishedAt") Instant finishedAt);
+
+        /**
+         * Every write after the insert: the row moves only while it is PENDING or RUNNING, so a
+         * terminal outcome — the body's or the deadline sweep's, whichever lands first — is final.
+         */
+        @Modifying(clearAutomatically = true, flushAutomatically = true)
+        @Query("""
+                update JobEntity j
+                   set j.status = :status,
+                       j.progressStage = :progressStage,
+                       j.progressPercent = :progressPercent,
+                       j.result = :result,
+                       j.errorCode = :errorCode,
+                       j.errorMessage = :errorMessage,
+                       j.startedAt = :startedAt,
+                       j.finishedAt = :finishedAt
+                 where j.id = :id
+                   and j.tenantId = :tenantId
+                   and j.status in (edu.upc.dtak.aran.core.domain.JobStatus.PENDING,
+                                    edu.upc.dtak.aran.core.domain.JobStatus.RUNNING)
+                """)
+        int updateIfLive(@Param("id") UUID id,
+                         @Param("tenantId") UUID tenantId,
+                         @Param("status") edu.upc.dtak.aran.core.domain.JobStatus status,
+                         @Param("progressStage") String progressStage,
+                         @Param("progressPercent") Integer progressPercent,
+                         @Param("result") String result,
+                         @Param("errorCode") String errorCode,
+                         @Param("errorMessage") String errorMessage,
+                         @Param("startedAt") Instant startedAt,
+                         @Param("finishedAt") Instant finishedAt);
+
+        /** The deadline sweep's read; tenant-blind for the same reason as {@link #failNonTerminal}. */
+        @Query("""
+                select j from JobEntity j
+                 where j.status in (edu.upc.dtak.aran.core.domain.JobStatus.PENDING,
+                                    edu.upc.dtak.aran.core.domain.JobStatus.RUNNING)
+                   and j.createdAt < :cutoff
+                """)
+        List<JobEntity> findLiveCreatedBefore(@Param("cutoff") Instant cutoff);
     }
 
     /**
      * Data products (V18). Every finder names {@code tenantId} explicitly for the same
-     * reason {@link JobJpaRepository}'s do; the {@code @Filter} on the entity stays as
-     * defence in depth for the list queries.
+     * reason {@link JobJpaRepository}'s do.
      */
     public interface DataProductJpaRepository extends JpaRepository<DataProductEntity, UUID> {
         Optional<DataProductEntity> findByIdAndTenantId(UUID id, UUID tenantId);
@@ -333,8 +416,8 @@ public final class JpaRepositories {
 
         /**
          * The startup sweep's product half: every MATERIALIZING row becomes FAILED. Tenant-blind
-         * for the same reason as {@link JobJpaRepository#failNonTerminal} — nothing is bound at
-         * startup, and a bulk HQL update is not subject to the tenant filter.
+         * for the same reason as {@link JobJpaRepository#failNonTerminal}: nothing is bound at
+         * startup.
          */
         @Modifying(clearAutomatically = true, flushAutomatically = true)
         @Query("""
@@ -344,12 +427,21 @@ public final class JpaRepositories {
                  where p.status = edu.upc.dtak.aran.core.domain.DataProductStatus.MATERIALIZING
                 """)
         int failMaterializing(@Param("error") String error);
+
+        /**
+         * Whose products the startup re-record of virtual columns should look at (UD3.B3).
+         * Tenant-blind like {@link #failMaterializing}: nothing is bound at startup.
+         */
+        @Query("""
+                select distinct p.tenantId from DataProductEntity p
+                 where p.accessMode = edu.upc.dtak.aran.core.domain.ProductAccessMode.VIRTUAL
+                """)
+        List<UUID> tenantIdsWithVirtualProducts();
     }
 
     /**
      * Cubes (V40). Every finder names {@code tenantId} explicitly for the same reason
-     * {@link DataProductJpaRepository}'s do — the {@code tenantFilter} Hibernate filter is not
-     * consulted on a load by primary key, and is only reliably enabled inside a transaction.
+     * {@link DataProductJpaRepository}'s do.
      */
     public interface CubeDefinitionJpaRepository extends JpaRepository<CubeDefinitionEntity, UUID> {
         Optional<CubeDefinitionEntity> findByIdAndTenantId(UUID id, UUID tenantId);
@@ -357,6 +449,44 @@ public final class JpaRepositories {
         /** A project's cubes, newest first — the order {@code CubeRepository.list} promises. */
         List<CubeDefinitionEntity> findAllByTenantIdAndProjectIdOrderByCreatedAtDesc(
                 UUID tenantId, UUID projectId);
+    }
+
+    /**
+     * Saved worksheets (V48). Every finder names {@code tenantId}, like the products' and cubes'.
+     */
+    public interface WorksheetJpaRepository extends JpaRepository<WorksheetEntity, UUID> {
+        Optional<WorksheetEntity> findByIdAndTenantId(UUID id, UUID tenantId);
+
+        /** Several worksheets in one query — a products listing's origins (W-B10). */
+        List<WorksheetEntity> findByIdInAndTenantId(Collection<UUID> ids, UUID tenantId);
+
+        /** A project's worksheets without their tabs document — a listing never reads it. */
+        @Query("""
+                select new edu.upc.dtak.aran.core.domain.worksheet.WorksheetSummary(
+                       w.id, w.projectId, w.ownerId, w.title, w.version, w.createdAt, w.updatedAt)
+                  from WorksheetEntity w
+                 where w.tenantId = :tenantId and w.projectId = :projectId
+                 order by w.updatedAt desc
+                """)
+        List<WorksheetSummary> summaries(@Param("tenantId") UUID tenantId, @Param("projectId") UUID projectId);
+
+        /**
+         * One save, as a compare-and-set on {@code version}: the row is replaced only while it is
+         * still at {@code expected}, so two saves that read the same version cannot both land.
+         *
+         * @return 1 when it was replaced, 0 when the version moved on (or the row is gone)
+         */
+        @Modifying(clearAutomatically = true, flushAutomatically = true)
+        @Query("""
+                update WorksheetEntity w
+                   set w.title = :title, w.tabsJson = :tabsJson, w.version = :version,
+                       w.updatedAt = :updatedAt, w.updatedBy = :updatedBy
+                 where w.id = :id and w.tenantId = :tenantId and w.version = :expected
+                """)
+        int compareAndSet(@Param("id") UUID id, @Param("tenantId") UUID tenantId,
+                          @Param("expected") long expected, @Param("version") long version,
+                          @Param("title") String title, @Param("tabsJson") String tabsJson,
+                          @Param("updatedAt") Instant updatedAt, @Param("updatedBy") UUID updatedBy);
     }
 
     /** API tokens (V21). */
@@ -381,39 +511,71 @@ public final class JpaRepositories {
     }
 
     /**
-     * Tenant graph versions. Every read names {@code tenant_id} in its own predicate
-     * rather than trusting the {@code tenantFilter} Hibernate filter to be in force.
+     * Tenant graph versions. Every read names {@code tenant_id} in its own predicate.
      *
      * <p>The unscoped forms these replace — {@code findByStatus},
      * {@code findFirstByOrderByVersionNumberDesc} and
      * {@code findAllByOrderByVersionNumberDesc} — returned whichever tenant's row sorted
-     * first across the whole table on any path where the filter was not applied, and
-     * promotion turned out to be exactly such a path: one tenant's promote read another
-     * tenant's graph version, caught only by the write-side guard in
-     * {@code EntityMapper.toEntity}. A cross-tenant read is not something to leave
-     * resting on an aspect being active.
+     * first across the whole table, and promotion read through them: one tenant's promote
+     * read another tenant's graph version, caught only by the write-side guard in
+     * {@code EntityMapper.toEntity}.
      */
     public interface TenantGraphVersionJpaRepository extends JpaRepository<TenantGraphVersionEntity, UUID> {
         Optional<TenantGraphVersionEntity> findByIdAndTenantId(UUID id, UUID tenantId);
 
-        Optional<TenantGraphVersionEntity> findByTenantIdAndStatus(UUID tenantId, String status);
+        Optional<TenantGraphVersionEntity> findByTenantIdAndProjectIdAndStatus(UUID tenantId, UUID projectId,
+                                                                               String status);
 
-        Optional<TenantGraphVersionEntity> findFirstByTenantIdOrderByVersionNumberDesc(UUID tenantId);
+        Optional<TenantGraphVersionEntity> findFirstByTenantIdAndProjectIdOrderByVersionNumberDesc(UUID tenantId,
+                                                                                                   UUID projectId);
 
-        /** All of this tenant's versions, newest number first. */
-        List<TenantGraphVersionEntity> findAllByTenantIdOrderByVersionNumberDesc(UUID tenantId);
+        /** All of this project's versions, newest number first. */
+        List<TenantGraphVersionEntity> findAllByTenantIdAndProjectIdOrderByVersionNumberDesc(UUID tenantId,
+                                                                                            UUID projectId);
     }
 
     /**
-     * Integration models. The by-id and by-project reads name the tenant explicitly,
-     * because the {@code tenantFilter} Hibernate filter does not apply to a load by
-     * primary key (see {@link ProjectJpaRepository#findByIdAndTenantId}); the child
-     * finders scope by {@code (tenantId, modelId)} for the same reason.
+     * Integration models. The by-id and by-project reads name the tenant explicitly (see
+     * {@link ProjectJpaRepository#findByIdAndTenantId}); the child finders scope by
+     * {@code (tenantId, modelId)} for the same reason.
      */
     public interface IntegrationModelJpaRepository extends JpaRepository<IntegrationModelEntity, UUID> {
+        Optional<IntegrationModelEntity> findByIdAndTenantId(UUID id, UUID tenantId);
+
         Optional<IntegrationModelEntity> findByTenantIdAndProjectId(UUID tenantId, UUID projectId);
 
         List<IntegrationModelEntity> findAllByTenantId(UUID tenantId);
+
+        /** One more model edit counted; the mark set when {@code requireRebuild}, else kept. */
+        @Modifying(clearAutomatically = true, flushAutomatically = true)
+        @Query("""
+                update IntegrationModelEntity m
+                   set m.rebuildSeq = m.rebuildSeq + 1,
+                       m.rebuildRequired = (case when :requireRebuild = true then true
+                                                 else m.rebuildRequired end),
+                       m.updatedAt = :now
+                 where m.id = :modelId and m.tenantId = :tenantId
+                """)
+        int recordChange(@Param("modelId") UUID modelId, @Param("tenantId") UUID tenantId,
+                         @Param("requireRebuild") boolean requireRebuild, @Param("now") Instant now);
+
+        @Modifying(clearAutomatically = true, flushAutomatically = true)
+        @Query("""
+                update IntegrationModelEntity m
+                   set m.rebuildRequired = false, m.updatedAt = :now
+                 where m.id = :modelId and m.tenantId = :tenantId and m.rebuildSeq = :seq
+                """)
+        int clearIfUnchanged(@Param("modelId") UUID modelId, @Param("tenantId") UUID tenantId,
+                             @Param("seq") long seq, @Param("now") Instant now);
+
+        @Modifying(clearAutomatically = true, flushAutomatically = true)
+        @Query("""
+                update IntegrationModelEntity m
+                   set m.rebuildRequired = :value, m.updatedAt = :now
+                 where m.id = :modelId and m.tenantId = :tenantId
+                """)
+        int setRebuildRequired(@Param("modelId") UUID modelId, @Param("tenantId") UUID tenantId,
+                               @Param("value") boolean value, @Param("now") Instant now);
     }
 
     public interface ModelSourceJpaRepository extends JpaRepository<ModelSourceEntity, UUID> {
@@ -474,6 +636,8 @@ public final class JpaRepositories {
 
         List<DatasetRefreshEntity> findAllByTenantIdAndRepositoryId(UUID tenantId, UUID repositoryId);
 
+        List<DatasetRefreshEntity> findAllByTenantIdAndRepositoryIdIn(UUID tenantId, Collection<UUID> repositoryIds);
+
         /**
          * The due rows, locked for this transaction and skipped by any other one.
          *
@@ -499,7 +663,7 @@ public final class JpaRepositories {
 
     /**
      * Each repository's last connection check (V46). Keyed by repository id; every finder still
-     * names the tenant, since a load by primary key never consults the tenant filter.
+     * names the tenant, since a load by primary key alone would reach another tenant's row.
      */
     public interface RepositoryConnectionCheckJpaRepository
             extends JpaRepository<RepositoryConnectionCheckEntity, UUID> {
@@ -523,6 +687,37 @@ public final class JpaRepositories {
                 java.util.Collection<UUID> repositoryIds);
     }
 
+    /** A held new version of an upload, one per dataset (V50). Every finder names the tenant. */
+    public interface DatasetPendingVersionJpaRepository
+            extends JpaRepository<DatasetPendingVersionEntity, UUID> {
+        Optional<DatasetPendingVersionEntity> findByDatasetIdAndTenantId(UUID datasetId, UUID tenantId);
+
+        List<DatasetPendingVersionEntity> findAllByTenantIdAndDatasetIdIn(UUID tenantId, Collection<UUID> datasetIds);
+
+        /** The row for these bytes only — {@code PendingDatasetVersionRepository#deleteIfSnapshot}. */
+        @Modifying(clearAutomatically = true, flushAutomatically = true)
+        @Query("DELETE FROM DatasetPendingVersionEntity v WHERE v.datasetId = :datasetId"
+                + " AND v.tenantId = :tenantId AND v.snapshotId = :snapshotId")
+        int deleteHeld(@Param("datasetId") UUID datasetId, @Param("tenantId") UUID tenantId,
+                       @Param("snapshotId") String snapshotId);
+    }
+
+    /**
+     * What a profiling run observed per generation (V51). Every finder names the tenant; the
+     * generation lookup is a query rather than a derived finder because {@code class_iri} is NULL
+     * for the snapshot generation and a derived {@code classIri = ?} would never match it.
+     */
+    public interface ColumnProfileRunJpaRepository extends JpaRepository<ColumnProfileRunEntity, UUID> {
+        List<ColumnProfileRunEntity> findAllByDatasetIdAndTenantId(UUID datasetId, UUID tenantId);
+
+        @Query("SELECT r FROM ColumnProfileRunEntity r WHERE r.datasetId = :datasetId AND r.tenantId = :tenantId"
+                + " AND r.subject = :subject AND ((:classIri IS NULL AND r.classIri IS NULL) OR r.classIri = :classIri)")
+        Optional<ColumnProfileRunEntity> findGeneration(@Param("datasetId") UUID datasetId,
+                                                        @Param("tenantId") UUID tenantId,
+                                                        @Param("subject") String subject,
+                                                        @Param("classIri") String classIri);
+    }
+
     /** Declared foreign keys harvested from a live relational catalog (V33, Phase 4B). */
     public interface DeclaredForeignKeyJpaRepository extends JpaRepository<DeclaredForeignKeyEntity, UUID> {
 
@@ -534,12 +729,13 @@ public final class JpaRepositories {
     }
 
     public interface ModelConstraintJpaRepository extends JpaRepository<ModelConstraintEntity, UUID> {
-        List<ModelConstraintEntity> findAllByTenantIdAndModelId(UUID tenantId, UUID modelId);
+        /** Oldest first: a list in heap order moved on the page each time a rule was updated. */
+        List<ModelConstraintEntity> findAllByTenantIdAndModelIdOrderByCreatedAtAscIdAsc(UUID tenantId, UUID modelId);
 
         Optional<ModelConstraintEntity> findByIdAndTenantId(UUID id, UUID tenantId);
 
-        /** Every enforced constraint the tenant owns, across all its models (M6 enforcement). */
-        List<ModelConstraintEntity> findAllByTenantIdAndEnforcedTrue(UUID tenantId);
+        /** Every enforced constraint of one model: a project's queries apply its own model's rules. */
+        List<ModelConstraintEntity> findAllByTenantIdAndModelIdAndEnforcedTrue(UUID tenantId, UUID modelId);
     }
 
     /** Integration runs (V19). By-id reads name the tenant explicitly, like the other adapters. */
@@ -549,8 +745,32 @@ public final class JpaRepositories {
         List<IntegrationRunEntity> findAllByTenantIdAndModelIdAndStatusOrderByUpdatedAtDesc(
                 UUID tenantId, UUID modelId, String status);
 
+        /** The model's most recently updated run in {@code status}, without loading the rest. */
+        Optional<IntegrationRunEntity> findFirstByTenantIdAndModelIdAndStatusOrderByUpdatedAtDesc(
+                UUID tenantId, UUID modelId, String status);
+
         /** At most one run records a given draft version — each run writes its own draft. */
         Optional<IntegrationRunEntity> findFirstByTenantIdAndDraftVersionId(UUID tenantId, UUID draftVersionId);
+
+        /**
+         * The startup sweep's integration-run half: every RUNNING run becomes FAILED, as a failed
+         * compile leaves it. Tenant-blind for the same reason as
+         * {@link JobJpaRepository#failNonTerminal}: nothing is bound at startup.
+         */
+        @Modifying(clearAutomatically = true, flushAutomatically = true)
+        @Query("""
+                update IntegrationRunEntity r
+                   set r.status = :failed,
+                       r.errorCode = :errorCode,
+                       r.errorMessage = :errorMessage,
+                       r.updatedAt = :updatedAt
+                 where r.status = :running
+                """)
+        int failRunning(@Param("running") String running,
+                        @Param("failed") String failed,
+                        @Param("errorCode") String errorCode,
+                        @Param("errorMessage") String errorMessage,
+                        @Param("updatedAt") Instant updatedAt);
     }
 
     /** Mapping application state (V19). One row per mapping. */
@@ -566,11 +786,13 @@ public final class JpaRepositories {
         /**
          * ACCEPTED mappings whose application row is in {@code state}, for a model — the
          * join the incremental payload builder reads (accepted-PENDING and accepted-DEFERRED).
+         * Both sides name the tenant: the foreign key from an application row to its mapping is
+         * not composite with {@code tenant_id}, so nothing makes the two rows' tenants agree.
          */
         @Query("""
                 select m from ModelMappingEntity m, ModelMappingApplicationEntity a
                 where m.id = a.mappingId
-                  and a.tenantId = :tenantId and a.modelId = :modelId
+                  and a.tenantId = :tenantId and m.tenantId = :tenantId and a.modelId = :modelId
                   and a.state = :state and m.status = 'ACCEPTED'
                 """)
         List<ModelMappingEntity> findAcceptedMappingsInState(

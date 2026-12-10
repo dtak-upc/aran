@@ -2,17 +2,21 @@ package edu.upc.dtak.aran.app.web;
 
 import edu.upc.dtak.aran.app.BaseIntegrationTest;
 import edu.upc.dtak.aran.app.JwtTestHelper;
+import edu.upc.dtak.aran.core.domain.ConnectionCause;
 import edu.upc.dtak.aran.core.domain.DataRepositoryRepository;
 import edu.upc.dtak.aran.core.domain.DriverDownloader;
 import edu.upc.dtak.aran.core.domain.Membership;
 import edu.upc.dtak.aran.core.domain.Project;
 import edu.upc.dtak.aran.core.domain.ProjectMember;
+import edu.upc.dtak.aran.core.domain.ProjectRole;
 import edu.upc.dtak.aran.core.domain.ProjectRepository;
 import edu.upc.dtak.aran.core.domain.RelationalDatabaseRepository;
 import edu.upc.dtak.aran.core.domain.TenantRepository;
 import edu.upc.dtak.aran.core.domain.TenantRole;
 import edu.upc.dtak.aran.core.domain.User;
 import edu.upc.dtak.aran.core.domain.UserRepository;
+import edu.upc.dtak.aran.core.identity.AuthenticatedUser;
+import edu.upc.dtak.aran.core.service.DataRepositoryService;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
 import jakarta.persistence.EntityManager;
 import java.net.URI;
@@ -20,6 +24,8 @@ import java.sql.Driver;
 import java.sql.DriverManager;
 import java.time.Instant;
 import java.util.UUID;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -33,7 +39,9 @@ import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.transaction.annotation.Transactional;
+import org.testcontainers.containers.PostgreSQLContainer;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
@@ -51,8 +59,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * posted back to the body-only route — the list's old path — is refused instead of dialing the
  * {@code ********} mask. J2-F19: the list reads the recorded check and dials nothing.
  *
- * <p>The source is this suite's own database (its coordinates come from the Spring environment, so
- * both container modes work): it has a real password, which is all the finding is about.
+ * <p>The source is a PostgreSQL server of its own with a real password, which is all the finding
+ * is about.
  * {@link ClasspathDriverConfig} hands back the driver already on the test classpath instead of the
  * pinned Maven Central download, as {@code SchemaQualifiedJdbcPreviewIT} does.
  */
@@ -73,9 +81,6 @@ class RepositoryConnectionCheckIT extends BaseIntegrationTest {
                 @Override public Driver loadDriver(String engine) throws Exception {
                     return DriverManager.getDriver(url);
                 }
-                @Override public void unloadDriver(String engine) {
-                    // Nothing to release: no sandboxed classloader here.
-                }
             };
         }
     }
@@ -87,13 +92,38 @@ class RepositoryConnectionCheckIT extends BaseIntegrationTest {
     @Autowired DataRepositoryRepository repositoryStore;
     @Autowired JdbcTemplate jdbc;
     @Autowired EntityManager entityManager;
+    @Autowired DataRepositoryService repositoryService;
 
-    @Value("${spring.datasource.url}") String datasourceUrl;
-    @Value("${spring.datasource.username}") String datasourceUser;
-    @Value("${spring.datasource.password}") String datasourcePassword;
+    /**
+     * A source server of its own: the suite's own database is one of Aran's own services, which
+     * the outbound guard refuses as a data source ({@code OwnServiceRepositoryTargetIT}).
+     */
+    private static final PostgreSQLContainer<?> SOURCE = new PostgreSQLContainer<>("postgres:17")
+            .withDatabaseName("srcdb")
+            .withUsername("src")
+            .withPassword("src-pw");
+
+    @BeforeAll
+    static void startSource() throws Exception {
+        SOURCE.start();
+        // One table, so a passing test has something to count.
+        try (var conn = DriverManager.getConnection(SOURCE.getJdbcUrl(), SOURCE.getUsername(), SOURCE.getPassword());
+             var statement = conn.createStatement()) {
+            statement.execute("CREATE TABLE public.events (id INT)");
+        }
+    }
+
+    @AfterAll
+    static void stopSource() {
+        SOURCE.stop();
+    }
+
+    private final String datasourceUser = SOURCE.getUsername();
+    private final String datasourcePassword = SOURCE.getPassword();
 
     private UUID repoId;
     private URI source;
+    private AuthenticatedUser caller;
 
     @BeforeEach
     void setUp() {
@@ -110,11 +140,12 @@ class RepositoryConnectionCheckIT extends BaseIntegrationTest {
             projectRepository.save(tenant, new Project(PROJECT_ID, TENANT_ID,
                     "Connection check project", "", alice.id(), Instant.now()));
             projectRepository.addMember(tenant,
-                    new ProjectMember(UUID.randomUUID(), PROJECT_ID, alice.id(), Instant.now()));
+                    new ProjectMember(UUID.randomUUID(), PROJECT_ID, alice.id(), Instant.now(), ProjectRole.ADMIN));
         }
 
+        caller = new AuthenticatedUser(alice.id(), JwtTestHelper.ALICE_SUBJECT, TENANT_ID, TenantRole.OWNER);
         // jdbc:postgresql://host:port/db?… — the part after "jdbc:" parses as a URI.
-        source = URI.create(datasourceUrl.substring("jdbc:".length()));
+        source = URI.create(SOURCE.getJdbcUrl().substring("jdbc:".length()));
         repoId = UUID.randomUUID();
         repositoryStore.save(tenant, new RelationalDatabaseRepository(repoId, PROJECT_ID, TENANT_ID,
                 "password-protected-pg", "", "POSTGRESQL", source.getHost(), source.getPort(),
@@ -144,7 +175,9 @@ class RepositoryConnectionCheckIT extends BaseIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.success").value(true))
                 .andExpect(jsonPath("$.message").value(containsString("Connected")))
-                .andExpect(jsonPath("$.testedAt").value(notNullValue()));
+                .andExpect(jsonPath("$.testedAt").value(notNullValue()))
+                .andExpect(jsonPath("$.cause").value(nullValue()))
+                .andExpect(jsonPath("$.fields").isEmpty());
 
         mockMvc.perform(get("/api/projects/{p}/repositories", PROJECT_ID).with(JwtTestHelper.alice(TENANT_ID)))
                 .andExpect(status().isOk())
@@ -161,7 +194,24 @@ class RepositoryConnectionCheckIT extends BaseIntegrationTest {
                         .content(relationalBody(source.getHost(), "********")))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.success").value(false))
-                .andExpect(jsonPath("$.message").value("Password not provided"));
+                .andExpect(jsonPath("$.message").value("Password not provided"))
+                .andExpect(jsonPath("$.cause").value("SETTINGS_REFUSED"))
+                .andExpect(jsonPath("$.fields[0]").value("password"));
+    }
+
+    @Test
+    @DisplayName("a failed test answers 200 with its cause and the fields it concerns")
+    void failedTestCarriesCauseAndFields() throws Exception {
+        mockMvc.perform(post("/api/projects/{p}/repositories/test-connection", PROJECT_ID)
+                        .with(JwtTestHelper.alice(TENANT_ID))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(relationalBody(source.getHost(), "wrong-pw-7")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.cause").value("AUTHENTICATION"))
+                .andExpect(jsonPath("$.fields[0]").value("username"))
+                .andExpect(jsonPath("$.fields[1]").value("password"))
+                .andExpect(jsonPath("$.message").value("The server did not accept this Username and Password. Check both."));
     }
 
     @Test
@@ -263,7 +313,7 @@ class RepositoryConnectionCheckIT extends BaseIntegrationTest {
         projectRepository.save(tenant, new Project(otherProject, TENANT_ID, "Other project " + otherProject,
                 "", alice.id(), Instant.now()));
         projectRepository.addMember(tenant,
-                new ProjectMember(UUID.randomUUID(), otherProject, alice.id(), Instant.now()));
+                new ProjectMember(UUID.randomUUID(), otherProject, alice.id(), Instant.now(), ProjectRole.ADMIN));
         UUID otherRepo = UUID.randomUUID();
         repositoryStore.save(tenant, new RelationalDatabaseRepository(otherRepo, otherProject, TENANT_ID,
                 "other-pg", "", "POSTGRESQL", source.getHost(), source.getPort(),
@@ -272,7 +322,7 @@ class RepositoryConnectionCheckIT extends BaseIntegrationTest {
 
         mockMvc.perform(post("/api/projects/{p}/repositories/{r}/test-connection", PROJECT_ID, otherRepo)
                         .with(JwtTestHelper.alice(TENANT_ID)))
-                .andExpect(status().isForbidden());
+                .andExpect(status().isNotFound());
         entityManager.flush();
         Integer rows = jdbc.queryForObject(
                 "SELECT COUNT(*) FROM repository_connection_check WHERE repository_id = ?", Integer.class, otherRepo);
@@ -284,4 +334,72 @@ class RepositoryConnectionCheckIT extends BaseIntegrationTest {
                 "SELECT COUNT(*) FROM repository_connection_check WHERE repository_id = ?", Integer.class, repoId);
         return rows == null ? 0 : rows;
     }
+
+    private RelationalDatabaseRepository variant(int port, String database, String password, String schema) {
+        return new RelationalDatabaseRepository(UUID.randomUUID(), PROJECT_ID, TENANT_ID,
+                "variant", "", "POSTGRESQL", source.getHost(), port, database, datasourceUser, password,
+                schema, false);
+    }
+
+    private DataRepositoryService.ConnectionTestResult test(RelationalDatabaseRepository repository) {
+        var result = repositoryService.testConnection(caller, PROJECT_ID, repository);
+        // Whatever the cause, the answer never carries a password or the connection string.
+        String shown = result.message() + " " + result.details();
+        assertThat(shown).doesNotContain(datasourcePassword).doesNotContain("wrong-pw-7").doesNotContain("jdbc:");
+        return result;
+    }
+
+    @Test
+    @DisplayName("a real PostgreSQL: a passing test counts the tables of the schema it names")
+    void passCountsTheSchemasTables() {
+        var result = test(variant(source.getPort(), "srcdb", datasourcePassword, "public"));
+
+        assertThat(result.success()).isTrue();
+        assertThat(result.message()).startsWith("Connected to POSTGRESQL at ")
+                .endsWith("Schema 'public' has 1 table or view Aran can list.");
+    }
+
+    @Test
+    @DisplayName("a real PostgreSQL: a wrong password is AUTHENTICATION on the Username and Password")
+    void wrongPassword() {
+        var result = test(variant(source.getPort(), "srcdb", "wrong-pw-7", "public"));
+
+        assertThat(result.cause()).isEqualTo(ConnectionCause.AUTHENTICATION);
+        assertThat(result.fields()).containsExactly("username", "password");
+        assertThat(result.details()).contains("28P01");
+    }
+
+    @Test
+    @DisplayName("a real PostgreSQL: an unknown database is DATABASE_NOT_FOUND on the Database Name")
+    void unknownDatabase() {
+        var result = test(variant(source.getPort(), "nodb", datasourcePassword, "public"));
+
+        assertThat(result.cause()).isEqualTo(ConnectionCause.DATABASE_NOT_FOUND);
+        assertThat(result.fields()).containsExactly("database");
+        assertThat(result.message()).isEqualTo("The server has no database named 'nodb'. Check the Database Name.");
+    }
+
+    @Test
+    @DisplayName("a real PostgreSQL: a port nothing listens on is CONNECTION_REFUSED on the Port")
+    void refusedPort() throws Exception {
+        int closed;
+        try (var socket = new java.net.ServerSocket(0)) {
+            closed = socket.getLocalPort();
+        }
+        var result = test(variant(closed, "srcdb", datasourcePassword, "public"));
+
+        assertThat(result.cause()).isEqualTo(ConnectionCause.CONNECTION_REFUSED);
+        assertThat(result.fields()).containsExactly("port", "host");
+    }
+
+    @Test
+    @DisplayName("a real PostgreSQL: a schema that does not exist fails on the Schema field instead of passing empty")
+    void unknownSchema() {
+        var result = test(variant(source.getPort(), "srcdb", datasourcePassword, "pubic"));
+
+        assertThat(result.success()).isFalse();
+        assertThat(result.cause()).isEqualTo(ConnectionCause.SCHEMA_NOT_FOUND);
+        assertThat(result.fields()).containsExactly("schema");
+    }
 }
+

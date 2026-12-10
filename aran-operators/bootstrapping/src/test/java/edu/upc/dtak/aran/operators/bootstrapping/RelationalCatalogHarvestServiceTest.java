@@ -1,13 +1,12 @@
 package edu.upc.dtak.aran.operators.bootstrapping;
 
-import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.spi.ILoggingEvent;
-import ch.qos.logback.core.read.ListAppender;
 import edu.upc.dtak.aran.core.domain.DriverDownloader;
 import edu.upc.dtak.aran.core.domain.RelationalDatabaseRepository;
 import edu.upc.dtak.aran.core.source.Harvest;
 import edu.upc.dtak.aran.core.source.Harvest.ColKey;
 import edu.upc.dtak.aran.core.source.Harvest.ForeignKey;
+import edu.upc.dtak.aran.core.testing.LogCapture;
 import java.sql.Connection;
 import java.sql.Driver;
 import java.sql.DriverManager;
@@ -20,7 +19,6 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
-import org.slf4j.LoggerFactory;
 import org.testcontainers.containers.PostgreSQLContainer;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -68,11 +66,6 @@ class RelationalCatalogHarvestServiceTest {
         @Override
         public Driver loadDriver(String engine) throws Exception {
             return DriverManager.getDriver(POSTGRES.getJdbcUrl());
-        }
-
-        @Override
-        public void unloadDriver(String engine) {
-            // No sandboxed classloader to release — see the class javadoc.
         }
     };
 
@@ -227,13 +220,13 @@ class RelationalCatalogHarvestServiceTest {
     @Test
     @DisplayName("a rejected password degrades to an empty harvest behind a WARN, never a throw")
     void connection_failure_is_warn_and_empty() {
-        List<ILoggingEvent> events = capturingWarnings(() -> {
+        List<ILoggingEvent> events = LogCapture.capture(RelationalCatalogHarvestService.class, () -> {
             Harvest harvest = service.harvest(repo(POSTGRES.getUsername(), "definitely-wrong-password"));
 
             assertThat(harvest).isEqualTo(Harvest.EMPTY);
         });
 
-        assertWarned(events, "POSTGRESQL");
+        LogCapture.assertWarned(events, "POSTGRESQL");
     }
 
     @Test
@@ -245,7 +238,7 @@ class RelationalCatalogHarvestServiceTest {
         // refused" in milliseconds — silently drops every packet. Confirmed against a raw socket in
         // this exact environment: an unbounded connect() to it takes ~75s (the OS's own TCP retry
         // schedule), not milliseconds, so this is a faithful stand-in for the production scenario
-        // CONNECT_TIMEOUT_SECONDS exists for. The 25s bound is comfortably above the configured 10s
+        // the connect timeout exists for. The 25s bound is comfortably above the configured 10s
         // and far below that ~75s default — this is the end-to-end proof that a harvest against a
         // dead database returns EMPTY within a bound, whatever the mechanism.
         //
@@ -270,28 +263,5 @@ class RelationalCatalogHarvestServiceTest {
                 Duration.ofSeconds(25), () -> service.harvest(blackholed));
 
         assertThat(harvest).isEqualTo(Harvest.EMPTY);
-    }
-
-    /** Runs {@code body} with {@link RelationalCatalogHarvestService}'s WARNs captured. */
-    private static List<ILoggingEvent> capturingWarnings(Runnable body) {
-        ch.qos.logback.classic.Logger logger = (ch.qos.logback.classic.Logger)
-                LoggerFactory.getLogger(RelationalCatalogHarvestService.class);
-        ListAppender<ILoggingEvent> captured = new ListAppender<>();
-        captured.start();
-        logger.addAppender(captured);
-        try {
-            body.run();
-        } finally {
-            logger.detachAppender(captured);
-            captured.stop();
-        }
-        return captured.list;
-    }
-
-    private static void assertWarned(List<ILoggingEvent> events, String... fragments) {
-        assertThat(events).anySatisfy(event -> {
-            assertThat(event.getLevel()).isEqualTo(Level.WARN);
-            assertThat(event.getFormattedMessage()).contains(fragments);
-        });
     }
 }

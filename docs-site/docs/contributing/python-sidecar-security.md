@@ -1,7 +1,6 @@
 ---
 title: 'Python sidecar security contract'
 sidebar_label: 'Python sidecar security'
-sidebar_position: 6
 description: 'The authentication rules every Python service Aran calls over HTTP must follow, and why each one is not optional.'
 # Diátaxis mode: explanation
 ---
@@ -13,7 +12,7 @@ future one will too, because that is what being Aran's data plane means.
 This page is the contract those services follow. A new sidecar must
 implement all four rules before it is merged, not before it is deployed.
 
-:::tip The contract is executable
+:::tip[The contract is executable]
 `tests/sidecar_contract/` runs one suite against every registered
 sidecar. `scripts/validate.sh` runs it in both the full and `--offline`
 paths. Add your service to `registry.py`, and it is held to the same rules
@@ -166,7 +165,7 @@ needs no redesign.
 - [ ] Registered in `tests/sidecar_contract/registry.py`, the step that
       makes the rest enforced rather than aspirational
 - [ ] The launch path in `Makefile` and `scripts/startup.sh` sets the variables
-- [ ] Documented in the [configuration reference](../administration/configuration-reference.md)
+- [ ] Documented in the [configuration reference](../reference/configuration-reference.md)
 
 Copy `freyja/api/security.py` as the starting point. It is written to be
 copied, and its module docstring states the contract.
@@ -223,5 +222,5 @@ form is legacy.
 
 ## Related
 
-- [Configuration reference](../administration/configuration-reference.md)
-- [Multi-tenancy](../deep-dives/multi-tenancy.md): the boundary these services can cross
+- [Configuration reference](../reference/configuration-reference.md)
+- [Multi-tenancy](../how-it-works/multi-tenancy.md): the boundary these services can cross

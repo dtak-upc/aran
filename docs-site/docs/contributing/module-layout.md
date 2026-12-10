@@ -1,7 +1,6 @@
 ---
 title: 'Module layout and dependency rules'
 sidebar_label: 'Module layout'
-sidebar_position: 1
 description: 'Every Gradle and Python module, what belongs in it, and the direction dependencies are allowed to point.'
 # Diátaxis mode: reference
 ---
@@ -62,7 +61,7 @@ controllers call its metadata generator by type. `ArchitectureTest` in
 `aran-application` also freezes a few dependency counts in `aran-core` (Jena,
 `java.sql`, Calcite, `java.net.http`) so they cannot grow. The diagram and
 the full reasoning are in
-[Architecture](../overview/architecture.mdx#the-hexagonal-boundary).
+[Architecture](../how-it-works/architecture.mdx#the-hexagonal-boundary).
 
 ## Where new code goes
 
@@ -70,7 +69,7 @@ the full reasoning are in
 | --- | --- |
 | A domain record or a port | `aran-core` |
 | A port implementation | The relevant adapter module, never the core |
-| A capability | A new module under `aran-operators/`, see [Write a new operator](../how-to/write-a-new-operator.md) |
+| A capability | A new module under `aran-operators/`, see [Write a new operator](./write-a-new-operator.md) |
 | An HTTP endpoint | `aran-application/.../web` |
 | A schema change | A Flyway migration in the persistence adapter |
 | A lake endpoint | `aran-lake/src/aran_lake/api/` |
@@ -114,5 +113,6 @@ Do not create a second environment for FREYJA. The Makefile and
 
 ## Related
 
-- [Architecture](../overview/architecture.mdx): the dependency diagram, and why the boundaries are where they are.
-- [Write a new operator](../how-to/write-a-new-operator.md)
+- [Design rules](./design-rules.md): the other settled rules a change must keep, and what holds each.
+- [Architecture](../how-it-works/architecture.mdx): the dependency diagram, and why the boundaries are where they are.
+- [Write a new operator](./write-a-new-operator.md)

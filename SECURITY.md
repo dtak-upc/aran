@@ -46,15 +46,14 @@ find ourselves.
 
 ## Supported versions
 
-Aran has no released version yet. The project is pre-1.0, and the only
-supported target is the current `main` branch. There are no back-ports.
+Aran is pre-1.0. Security fixes go to the `main` branch and to the latest
+`0.x` release. There are no back-ports to older releases.
 
 | Version | Supported |
 |---|---|
 | `main` | Yes |
-| Anything else | No (nothing else has been released) |
-
-The support window will be defined when the first `0.x` release is tagged.
+| The latest `0.x` release | Yes |
+| Older releases | No |
 
 ## Scope
 
@@ -64,8 +63,8 @@ under `deploy/`). We are particularly interested in:
 
 - Tenant isolation failures. One tenant must not reach another tenant's
   data, metadata, or schema graph. A crossing of that boundary through the query
-  engine, the JDBC endpoint, the lake, Fuseki, or a Hibernate filter that does not
-  apply is the highest-severity class of bug in this project.
+  engine, the JDBC endpoint, the lake, Fuseki, or a database query that does not
+  name its tenant is the highest-severity class of bug in this project.
 - SQL or OQL injection, including anything that escapes
   `WrapperSqlValidator`'s whitelist or reaches DuckDB with attacker-controlled
   text.

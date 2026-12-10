@@ -1,16 +1,59 @@
-const HISTORY_KEY = 'aran:qhist';
-const WORKSPACE_KEY = 'aran:ws';
+import type { QueryLang } from './workbenchRun';
+import { readStoredJson, writeStored } from './browserStorage';
 
+/**
+ * The pre-worksheet history: one list for the whole browser, whoever was signed in. Read once —
+ * moved under the signed-in user's own key and removed — so it is migrated exactly once and never
+ * handed to a second account on the same machine.
+ */
+const LEGACY_HISTORY_KEY = 'aran:qhist';
+const HISTORY_PREFIX = 'aran:wb:history';
+const HISTORY_CAP = 20;
+
+/**
+ * One run, as History lists it (audit §4.3 S9, J5-F18): the text and its tier, how it ended, how
+ * many rows came back (and whether there were more), the two timings and the schema version it
+ * ran on. Never a row of the result — a worksheet keeps text and run metadata only.
+ *
+ * Every field after `lang` is absent on an entry written before the worksheet (they were all OQL
+ * successes, with no counts kept); the list then says only what it knows.
+ */
 export interface HistoryEntry {
   query: string;
   ts: number;
   label: string;
+  lang?: QueryLang;
+  status?: 'ok' | 'error';
+  rowCount?: number;
+  hasMore?: boolean;
+  plannedMs?: number | null;
+  ranMs?: number;
+  schemaVersion?: number | null;
+  /** A failed run's heading ("Syntax error", "Unknown name"…). */
+  error?: string;
 }
 
-export interface WorkspaceState {
-  query: string;
-  layout: string;
-  queryLimit: number;
+export type HistoryInput = Omit<HistoryEntry, 'ts' | 'label'>;
+
+/** Whose history (and worksheet tabs): per user AND tenant, under the frozen `aran:` prefix. */
+export interface HistoryOwner {
+  tenantId?: string | null;
+  userId?: string | null;
+}
+
+/**
+ * `<prefix>:<tenant>:<user>`, or null while the user or the tenant is not known. There is no
+ * browser-wide fallback: what is kept under one would be handed to whoever signs in next on the
+ * same machine — the very thing per-owner keys exist to stop. History and the worksheet's tabs
+ * both take their key from here, so they cannot disagree about whose they are.
+ */
+export function ownerKey(prefix: string, owner?: HistoryOwner | null): string | null {
+  return owner?.tenantId && owner?.userId ? `${prefix}:${owner.tenantId}:${owner.userId}` : null;
+}
+
+/** The owner's history key, or null while the owner is not known ({@link ownerKey}). */
+export function historyKey(owner?: HistoryOwner): string | null {
+  return ownerKey(HISTORY_PREFIX, owner);
 }
 
 function firstLine(q: string): string {
@@ -35,127 +78,151 @@ function decodeQuery(s: string): string {
   } catch { return ''; }
 }
 
-export function saveHistory(query: string): void {
-  if (!query.trim()) return;
+function readList(raw: string | null): HistoryEntry[] {
+  if (!raw) return [];
+  const v: unknown = JSON.parse(raw);
+  if (!Array.isArray(v)) return [];
+  return v.filter((e): e is HistoryEntry => !!e && typeof e === 'object' && typeof (e as HistoryEntry).query === 'string');
+}
+
+/**
+ * This user's history, newest first. The first read under a user's key with nothing there yet
+ * takes the legacy browser-wide list (`aran:qhist`) — once: it is moved, then removed. Storage
+ * that is blocked or corrupt is an empty history, never an error: history is a convenience. With
+ * no known owner it is empty and nothing is migrated — the legacy list waits for its owner.
+ */
+export function loadHistory(owner?: HistoryOwner): HistoryEntry[] {
   try {
-    const prev = loadHistory();
-    const deduped = prev.filter(e => e.query !== query);
-    const next: HistoryEntry[] = [{ query, ts: Date.now(), label: firstLine(query) }, ...deduped].slice(0, 20);
-    localStorage.setItem(HISTORY_KEY, JSON.stringify(next));
+    const key = historyKey(owner);
+    if (key === null) return [];
+    const own = localStorage.getItem(key);
+    if (own !== null) return readList(own);
+    const legacy = localStorage.getItem(LEGACY_HISTORY_KEY);
+    if (legacy === null) return [];
+    const moved = readList(legacy).map((e) => ({ ...e, lang: e.lang ?? 'oql' as QueryLang }));
+    localStorage.setItem(key, JSON.stringify(moved));
+    localStorage.removeItem(LEGACY_HISTORY_KEY);
+    return moved;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Record a run at the top of the history; the same text in the same tier moves up, not twice.
+ * Nothing is written while the owner is not known (see {@link historyKey}).
+ */
+export function saveHistory(entry: HistoryInput, owner?: HistoryOwner): void {
+  const key = historyKey(owner);
+  if (!entry.query.trim() || key === null) return;
+  try {
+    const lang = entry.lang ?? 'oql';
+    const prev = loadHistory(owner);
+    const deduped = prev.filter((e) => !(e.query === entry.query && (e.lang ?? 'oql') === lang));
+    const next: HistoryEntry[] = [{ ...entry, lang, ts: Date.now(), label: firstLine(entry.query) }, ...deduped].slice(0, HISTORY_CAP);
+    localStorage.setItem(key, JSON.stringify(next));
   } catch {
     // localStorage is unavailable or full; history is a convenience, not state we owe the user.
   }
 }
 
-export function loadHistory(): HistoryEntry[] {
-  try { return JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]') as HistoryEntry[]; }
-  catch { return []; }
-}
-
 /**
- * Whether putting `incoming` into the editor would lose text the user wrote — the condition for
- * offering Undo on a gesture that replaces the editor (rule R2). An empty editor, or one already
- * holding `incoming`, has nothing to lose, and an Undo there would only restore the same text.
+ * A shared link's query, its tier and the schema version it was shared from (`?q=`, `&lang=`,
+ * `&v=` — audit §4.3 S9). A link without `lang` is OQL, as every link was before the SQL tier had
+ * its own buffer (J5-F18's "reopens in OQL mode" was a SQL link opened as OQL); a link without
+ * `v` says nothing about its version, and nothing is warned.
  */
-export function replacesDraft(editorText: string, incoming: string): boolean {
-  return editorText.trim() !== '' && editorText.trim() !== incoming.trim();
-}
-
-export function saveWorkspace(state: WorkspaceState): void {
-  try { localStorage.setItem(WORKSPACE_KEY, JSON.stringify(state)); }
-  catch {
-    // localStorage is unavailable or full; the workspace is restored best-effort.
-  }
-}
-
-export function loadWorkspace(): WorkspaceState | null {
+export function getSharedQuery(search: string = window.location.search): { text: string; lang: QueryLang; version: number | null; title?: string } | null {
   try {
-    const raw = localStorage.getItem(WORKSPACE_KEY);
-    if (!raw) return null;
-    return JSON.parse(raw) as WorkspaceState;
-  } catch { return null; }
-}
-
-export function getUrlQuery(): string | null {
-  try {
-    const q = new URLSearchParams(window.location.search).get('q');
+    const params = new URLSearchParams(search);
+    const q = params.get('q');
     if (!q) return null;
-    const decoded = decodeQuery(q);
-    return decoded || null;
+    const text = decodeQuery(q);
+    if (!text) return null;
+    const v = Number(params.get('v'));
+    // `t` names the tab a link opens — "Open in workbench" from a data product sends its name.
+    const title = params.get('t')?.trim().slice(0, 200) || undefined;
+    return {
+      text, lang: params.get('lang') === 'sql' ? 'sql' : 'oql', version: Number.isInteger(v) && v > 0 ? v : null,
+      ...(title ? { title } : {}),
+    };
   } catch { return null; }
 }
 
 /**
- * What the editor opens with, given a shared link's query and the saved draft (J5-F7).
- *
- * A shared link used to win outright on every load: reloading after twenty minutes of edits put
- * the shared text back, and the debounced save then overwrote the draft with it. Now a draft that
- * differs stays in the editor and the shared query waits for the user's choice (`pendingShared`).
- */
-export function initialEditorText(
-  shared: string | null,
-  draft: string | null | undefined,
-): { text: string; pendingShared: string | null } {
-  const d = draft ?? '';
-  if (shared === null) return { text: d, pendingShared: null };
-  if (d.trim() === '' || d.trim() === shared.trim()) return { text: d.trim() === '' ? shared : d, pendingShared: null };
-  return { text: d, pendingShared: shared };
-}
-
-/**
- * Drop `?q=` from the address once it has been read, without a navigation, so a reload does not
- * apply the shared query again (J5-F7). The rest of the URL — path, other parameters — is kept.
+ * Drop `?q=` (with its `lang` and `v`) from the address once it has been read, without a
+ * navigation, so a reload does not open the shared query again (J5-F7). The rest of the URL is kept.
  */
 export function clearShareParam(): void {
+  dropParams('q', ['q', 'lang', 'v', 't']);
+}
+
+/** Drop `keys` from the address, without a navigation, when `guard` is among them. */
+function dropParams(guard: string, keys: string[]): void {
   try {
     const url = new URL(window.location.href);
-    if (!url.searchParams.has('q')) return;
-    url.searchParams.delete('q');
+    if (!url.searchParams.has(guard)) return;
+    for (const k of keys) url.searchParams.delete(k);
     window.history.replaceState(window.history.state, '', url.pathname + url.search + url.hash);
   } catch {
     // No history API (an embedded or test context): the link simply stays in the address.
   }
 }
 
-export function buildShareUrl(query: string): string {
+/** A link to `query` in its tier, stamped with the schema version it ran on when known. */
+export function buildShareUrl(query: string, lang: QueryLang = 'oql', version: number | null = null): string {
   const url = new URL(window.location.href);
-  url.search = '';
-  url.searchParams.set('q', encodeQuery(query));
+  url.search = shareSearch(query, lang, version);
   return url.toString();
 }
 
-export function savePositions(key: string, pos: Record<string, { x: number; y: number }>): void {
-  try { localStorage.setItem('aran:pos:' + key, JSON.stringify(pos)); } catch {
-    // localStorage is unavailable or full; node positions fall back to the computed layout.
-  }
+function shareSearch(query: string, lang: QueryLang, version: number | null, title?: string): string {
+  const params = new URLSearchParams();
+  params.set('q', encodeQuery(query));
+  if (lang === 'sql') params.set('lang', 'sql');
+  if (version !== null) params.set('v', String(version));
+  if (title) params.set('t', title);
+  return `?${params.toString()}`;
 }
 
-export function loadPositions(key: string): Record<string, { x: number; y: number }> | null {
+/**
+ * The workbench path that opens `query` in a new tab named `title` (R2: a gesture from outside the
+ * editor opens a tab) — a data product's "Open in workbench" (§4.3 S10). The share-link machinery,
+ * so the link is consumed once and warns when `version` is not the ACTIVE one.
+ */
+export function workbenchQueryPath(query: string, title: string, version: number | null = null): string {
+  return `/oql${shareSearch(query, 'oql', version, title)}`;
+}
+
+/** The workbench path that opens a saved worksheet on one of its tabs — "From worksheet X" (W-B10). */
+export function worksheetPath(projectId: string, worksheetId: string, tabId?: string | null): string {
+  const params = new URLSearchParams({ worksheet: worksheetId, project: projectId });
+  if (tabId) params.set('tab', tabId);
+  return `/oql?${params.toString()}`;
+}
+
+/** A saved worksheet the address asks the workbench to open (`?worksheet=&project=&tab=`). */
+export function getWorksheetLink(search: string = window.location.search): { worksheetId: string; projectId: string; tabId: string | null } | null {
   try {
-    const raw = localStorage.getItem('aran:pos:' + key);
-    return raw ? JSON.parse(raw) as Record<string, { x: number; y: number }> : null;
+    const params = new URLSearchParams(search);
+    const worksheetId = params.get('worksheet');
+    const projectId = params.get('project');
+    if (!worksheetId || !projectId) return null;
+    return { worksheetId, projectId, tabId: params.get('tab') };
   } catch { return null; }
 }
 
-export function relTime(ts: number): string {
-  const d = Date.now() - ts;
-  if (d < 60_000) return 'just now';
-  if (d < 3_600_000) return `${Math.floor(d / 60_000)}m ago`;
-  if (d < 86_400_000) return `${Math.floor(d / 3_600_000)}h ago`;
-  return `${Math.floor(d / 86_400_000)}d ago`;
+/** Drop the worksheet link from the address once read, so a reload does not reopen it over later work. */
+export function clearWorksheetLink(): void {
+  dropParams('worksheet', ['worksheet', 'project', 'tab']);
 }
 
-
-/**
- * Map a persisted workspace layout onto one the workbench still has.
- *
- * The page used to offer three: `split`, `query` and `canvas`. The first two were the same
- * panels re-proportioned and both ran the graph in explore mode, so they merged into one
- * `explore` layout with a collapsible graph — which is what query-first was really for. A
- * workspace saved before that holds a value the view no longer knows, and an unrecognised
- * layout must not leave the page rendering nothing, so anything unknown lands on `explore`
- * too.
- */
-export function migrateLayout(stored: string | undefined): 'explore' | 'canvas' {
-  return stored === 'canvas' ? 'canvas' : 'explore';
+/** Unavailable or full storage only means the node positions fall back to the computed layout. */
+export function savePositions(key: string, pos: Record<string, { x: number; y: number }>): void {
+  writeStored('aran:pos:' + key, JSON.stringify(pos));
 }
+
+export function loadPositions(key: string): Record<string, { x: number; y: number }> | null {
+  return readStoredJson('aran:pos:' + key) as Record<string, { x: number; y: number }> | null;
+}
+

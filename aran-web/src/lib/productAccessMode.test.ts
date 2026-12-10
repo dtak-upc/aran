@@ -81,7 +81,9 @@ describe('what a product mode and version mean', () => {
     expect(note).not.toMatch(/always fresh/i)
     expect(note).toContain('active schema (v3)')
     expect(note).toContain('not served over Iceberg')
-    expect(note).toContain('stays READY')
+    // C1 (J6-F12): a promote re-checks it, so a broken query is a status, not a READY with failing reads.
+    expect(note).toContain('turns it FAILED')
+    expect(note).not.toContain('stays READY')
   })
 
   it('says so when no version is active rather than printing a placeholder', () => {

@@ -16,22 +16,26 @@ import jakarta.servlet.http.HttpServletResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.jspecify.annotations.Nullable;
 import org.springframework.web.filter.OncePerRequestFilter;
+import org.springframework.web.servlet.HandlerExceptionResolver;
+import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.Enumeration;
+import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 
 /**
- * Authenticates {@code Authorization: Bearer aran_pat_…} requests.
+ * Authenticates requests carrying an Aran token: {@code Authorization: Bearer aran_pat_…}, or the
+ * token inside HTTP Basic, which is how a JDBC client presents it (see {@link #presentedToken}).
  *
  * <h2>Ordering, and why the header is hidden</h2>
  *
@@ -48,9 +52,10 @@ import java.util.Set;
  *
  * <h2>Scope</h2>
  *
- * <p>{@link ApiTokenScope#READ} allows safe methods plus the two POST routes that read rather than
- * write. A read-scoped token cannot promote a schema, delete a dataset or edit a model, which is
- * the point of it being the default for a credential that lives for months.
+ * <p>{@link ApiTokenScope#READ} allows safe methods plus the three POST routes that read rather
+ * than write ({@link TokenScopePolicy#isAllowedByScope}). A read-scoped token cannot promote a
+ * schema, delete a dataset or edit a model, which is the point of it being the default for a
+ * credential that lives for months.
  */
 public class ApiTokenAuthenticationFilter extends OncePerRequestFilter {
 
@@ -58,35 +63,20 @@ public class ApiTokenAuthenticationFilter extends OncePerRequestFilter {
 
     private static final String BEARER = "Bearer ";
     private static final String BASIC = "Basic ";
-
-    /** HTTP methods that cannot change state. */
-    private static final Set<String> SAFE_METHODS = Set.of("GET", "HEAD", "OPTIONS");
-
-    /**
-     * POST routes a READ token may still use, because they read despite the verb.
-     *
-     * <p>Both are POST only because their input does not belong in a URL: an OQL query is
-     * unbounded in length and has no business in an access log. Listed individually rather than by
-     * prefix — {@code /api/operators/*} as a pattern would hand a read-only token the
-     * bootstrapping and schema-integration operators.
-     */
-    private static final List<String> READ_ONLY_POSTS = List.of(
-            "/api/query/export",
-            "/api/operators/query-engine/invoke",
-            // Avatica speaks one POST route for everything, including reads. Every operation
-            // behind it runs OQL or answers a catalog question — AranMeta has no write path at
-            // all — so a read-only token is the right credential for a JDBC client.
-            "/api/jdbc");
+    private static final JsonMapper JSON = JsonMapper.builder().build();
 
     private final ApiTokenService tokens;
     private final UserRepository users;
     private final TenantRepository tenants;
+    private final HandlerExceptionResolver exceptionResolver;
 
     public ApiTokenAuthenticationFilter(ApiTokenService tokens, UserRepository users,
-                                        TenantRepository tenants) {
+                                        TenantRepository tenants,
+                                        HandlerExceptionResolver exceptionResolver) {
         this.tokens = tokens;
         this.users = users;
         this.tenants = tenants;
+        this.exceptionResolver = exceptionResolver;
     }
 
     @Override
@@ -98,7 +88,16 @@ public class ApiTokenAuthenticationFilter extends OncePerRequestFilter {
             return;
         }
 
-        Optional<ApiToken> resolved = tokens.authenticate(presented);
+        Optional<ApiToken> resolved;
+        try {
+            resolved = tokens.authenticate(presented);
+        } catch (RuntimeException e) {
+            // The token lookup needs the database; a lost one is the 503, not the container's 500.
+            if (FilterOutages.answered(exceptionResolver, request, response, e)) {
+                return;
+            }
+            throw e;
+        }
         if (resolved.isEmpty()) {
             // Unknown, revoked or expired — indistinguishable on purpose. Fall through
             // unauthenticated; the chain answers 401.
@@ -113,18 +112,25 @@ public class ApiTokenAuthenticationFilter extends OncePerRequestFilter {
         if (TokenScopePolicy.isAdminRoute(request)) {
             log.warn("API token {} attempted an administrative route ({}) — rejecting",
                     token.id(), request.getRequestURI());
-            response.sendError(HttpServletResponse.SC_FORBIDDEN,
+            forbidden(request, response,
                     "Administration requires an interactive session; API tokens cannot be used here.");
             return;
         }
 
-        if (!isAllowedByScope(token.scope(), request)) {
-            response.sendError(HttpServletResponse.SC_FORBIDDEN,
-                    "This API token is read-only.");
+        if (!TokenScopePolicy.isAllowedByScope(token.scope(), request)) {
+            forbidden(request, response, "This API token is read-only.");
             return;
         }
 
-        Optional<AuthenticatedUser> caller = resolveCaller(token);
+        Optional<AuthenticatedUser> caller;
+        try {
+            caller = resolveCaller(token);
+        } catch (RuntimeException e) {
+            if (FilterOutages.answered(exceptionResolver, request, response, e)) {
+                return;
+            }
+            throw e;
+        }
         if (caller.isEmpty()) {
             // The token is valid but its owner no longer belongs to the tenant — revoking access
             // by removing a membership has to invalidate the person's tokens too, or the
@@ -138,6 +144,29 @@ public class ApiTokenAuthenticationFilter extends OncePerRequestFilter {
         SecurityContextHolder.getContext().setAuthentication(
                 new ApiTokenAuthentication(caller.get(), token.scope(), token.id()));
         chain.doFilter(withoutAuthorizationHeader(request), response);
+    }
+
+    /**
+     * Writes the 403 here, as RFC 7807 with the fields {@code ApiExceptionHandler} gives every
+     * other refusal.
+     *
+     * <p>setStatus, not sendError: sendError hands the response to the container's error dispatch,
+     * which runs {@code /error} through the browser chain, and that chain answers an
+     * unauthenticated request with a 302 to the sign-in page. A script then saw a redirect where it
+     * should have seen a refusal, and the sentence passed here never reached it.
+     */
+    private static void forbidden(HttpServletRequest request, HttpServletResponse response,
+                                  String detail) throws IOException {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("type", "about:blank");
+        body.put("title", "Access denied");
+        body.put("status", HttpServletResponse.SC_FORBIDDEN);
+        body.put("detail", detail);
+        body.put("instance", request.getRequestURI());
+        response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+        response.setContentType(MediaType.APPLICATION_PROBLEM_JSON_VALUE);
+        response.setCharacterEncoding(StandardCharsets.UTF_8.name());
+        response.getWriter().write(JSON.writeValueAsString(body));
     }
 
     /**
@@ -181,20 +210,6 @@ public class ApiTokenAuthenticationFilter extends OncePerRequestFilter {
     private static @Nullable String aranToken(String value) {
         String trimmed = value.trim();
         return trimmed.startsWith(ApiTokenService.TOKEN_PREFIX) ? trimmed : null;
-    }
-
-    static boolean isAllowedByScope(ApiTokenScope scope, HttpServletRequest request) {
-        if (scope == ApiTokenScope.FULL) {
-            return true;
-        }
-        if (SAFE_METHODS.contains(request.getMethod().toUpperCase(Locale.ROOT))) {
-            return true;
-        }
-        if (!"POST".equalsIgnoreCase(request.getMethod())) {
-            return false;
-        }
-        String path = request.getRequestURI();
-        return READ_ONLY_POSTS.contains(path);
     }
 
     private Optional<AuthenticatedUser> resolveCaller(ApiToken token) {

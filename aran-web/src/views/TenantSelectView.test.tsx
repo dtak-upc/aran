@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { MemoryRouter } from 'react-router-dom'
 import { LicensePanel, OrganizationSummary, TenantSelectView } from './TenantSelectView'
-import { UNLIMITED } from '../lib/licenseDisplay'
-import type { LicenseSummary, TenantMembership } from '../services/types'
+import { UNLIMITED } from '../lib/licence'
+import type { TenantMembership } from '../services/types'
+import { withQueryClient } from '@/test/withQueryClient'
+import { licenseFixture } from '@/test/license'
 
 /**
  * UI audit J1-F19 = J7-F19: Account › Organization read "Your organizations — Select or
@@ -20,22 +22,14 @@ const TENANT: TenantMembership = {
   joinedAt: '2026-08-01T00:00:00Z',
 }
 
-const UNLIMITED_LICENSE = {
-  tenantId: TENANT.tenantId,
-  plan: 'ENTERPRISE',
-  status: 'ACTIVE',
-  mutationsAllowed: true,
-  maxUsers: UNLIMITED,
-  currentUsers: 3,
-  maxProjects: UNLIMITED,
-  currentProjects: 2,
-  features: [],
-  expiresAt: null,
-} as unknown as LicenseSummary
+const UNLIMITED_LICENSE = licenseFixture({
+  tenantId: TENANT.tenantId, mode: 'unlimited', plan: 'ENTERPRISE',
+  maxUsers: UNLIMITED, currentUsers: 3, maxProjects: UNLIMITED, currentProjects: 2,
+})
 
 describe('the Organization page (J1-F19, J7-F19)', () => {
   it('is titled "Organization" and says there is nothing to switch', () => {
-    const html = renderToStaticMarkup(<MemoryRouter><TenantSelectView /></MemoryRouter>)
+    const html = renderToStaticMarkup(withQueryClient(<MemoryRouter><TenantSelectView /></MemoryRouter>))
     expect(html).toContain('>Organization<')
     expect(html).not.toContain('Your organizations')
     expect(html).not.toMatch(/Select or review/)

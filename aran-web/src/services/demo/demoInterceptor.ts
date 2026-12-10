@@ -8,14 +8,29 @@ import {
   DEMO_PRODUCTS,
   DEMO_PROJECT,
   DEMO_PROJECT_ID,
+  DEMO_PROJECTS,
   DEMO_REPOSITORIES,
+  DEMO_VIEWER_MODEL_BUNDLE,
+  DEMO_VIEWER_PROJECT_ID,
+  DEMO_VIEWER_SCHEMA_VERSIONS,
+  demoRepositoriesOf,
+  DEMO_REPOSITORY_TYPES,
   DEMO_SCHEMA_DIFF,
   DEMO_SCHEMA_VERSIONS,
   DEMO_TENANT_ID,
+  GLOBAL_NS,
+  HAS_AUTHOR_IRI,
+  INT_RESEARCHERS_IRI,
+  IPAPER_IRI,
   demoJoinCandidates,
+  sourceClassIri,
 } from './demoWorld'
 import { DEMO_SCHEMA_GRAPH, DEMO_SOURCE_GRAPHS } from './demoGraphs'
-import type { CubeEvidence, LicenseSummary, Me, ProjectMember } from '../types'
+import { demoOqlRefusal } from './demoOqlNames'
+import type {
+  ActivityLine, ActivityPage, CatalogColumn, CubeEvidence, DashboardSummary, LicenseSummary, Me, ModelValidation, PlanScan, ProjectSchema, SchemaVersion,
+  ProjectMember, QueryCatalog, ResultColumn, TenantMember, WorksheetSummary,
+} from '../types'
 
 /**
  * The demo tenant's entire backend, mocked at the HTTP boundary — and deliberately
@@ -23,7 +38,7 @@ import type { CubeEvidence, LicenseSummary, Me, ProjectMember } from '../types'
  *
  * The `demo` Keycloak user (see `keycloak/import/aran-realm.json`) has no seeded
  * rows in Postgres — every request would 401/404 against a real backend — so
- * `api.ts`'s `request()` calls `resolveDemoRequest` before ever touching `fetch`.
+ * `http.ts`'s `request()` calls `resolveDemoRequest` before ever touching `fetch`.
  * Every other user's traffic is untouched.
  *
  * Reads return a rich, internally-consistent scenario (`demoWorld.ts` — the exact
@@ -33,9 +48,10 @@ import type { CubeEvidence, LicenseSummary, Me, ProjectMember } from '../types'
  * repository, dataset, alignment, or product; bootstrapping, profiling, compiling,
  * promoting, or materializing anything — are rejected with {@link DemoReadOnlyError}
  * rather than faked, so the demo account can never create load or drift into a
- * state a shared tenant would actually have to carry. The one deliberate exception
- * is query execution and join-discovery/wrapper preview: those only compute and
- * display, they persist nothing, and they are the point of the tour.
+ * state a shared tenant would actually have to carry. The deliberate exceptions are
+ * query execution, join-discovery/wrapper preview and the Compile stage's check
+ * (`/model/validate`): those only compute and display, they persist nothing, and
+ * they are the point of the tour.
  */
 
 /**
@@ -75,19 +91,36 @@ export class DemoReadOnlyError extends Error {
   }
 }
 
+/**
+ * A read of something the demo scenario does not hold, answered as the server would — a 404 with
+ * the `not-found` kind `http.ts` gives one — rather than passed through to an API the demo identity
+ * can never reach. Callers that branch on a missing thing (a worksheet binding checked on arrival
+ * is unbound) then behave exactly as they do for real.
+ */
+export class DemoNotFoundError extends Error {
+  readonly status = 404
+  readonly kind = 'not-found' as const
+  constructor(message: string) {
+    super(message)
+    this.name = 'DemoNotFoundError'
+  }
+}
+
 interface RequestLike {
   method?: string
   body?: unknown
 }
 
-function segments(path: string): string[] {
-  return path.split('?')[0].split('/').filter(Boolean)
+/** One project's entry in the dashboard summary, as the server derives it from its versions. */
+function projectSchemaFrom(projectId: string, versions: SchemaVersion[]): ProjectSchema {
+  const active = versions.find((v) => v.status === 'ACTIVE')?.versionNumber ?? null
+  const newest = versions.reduce<SchemaVersion | null>((n, v) => (!n || v.versionNumber > n.versionNumber ? v : n), null)
+  const waiting = newest?.status === 'DRAFT' && (active === null || newest.versionNumber > active)
+  return { projectId, activeSchemaVersion: active, draftSchemaVersion: waiting ? newest.versionNumber : null }
 }
 
-function query(path: string, key: string): string | undefined {
-  const qs = path.split('?')[1]
-  if (!qs) return undefined
-  return new URLSearchParams(qs).get(key) ?? undefined
+function segments(path: string): string[] {
+  return path.split('?')[0].split('/').filter(Boolean)
 }
 
 /**
@@ -100,12 +133,71 @@ const READ_EFFECT_ONLY_PATTERNS = [
   /^\/operators\/query-engine\/invoke$/,
   /^\/operators\/join-discovery\/invoke$/,
   /\/preview-wrapper$/,
+  // The Compile stage's check runs the integration and writes nothing (UI Tier C2, J4-P5).
+  /^\/projects\/[^/]+\/model\/validate$/,
 ]
 
 function isBlockedWrite(path: string, method: string): boolean {
   if (method === 'GET') return false
   return !READ_EFFECT_ONLY_PATTERNS.some((re) => re.test(path))
 }
+
+// ── Activity ─────────────────────────────────────────────────────────────────
+
+const DEMO_MEMBERS: TenantMember[] = [
+  { userId: 'demo', email: 'demo@example.com', displayName: 'Demo User', role: 'OWNER', joinedAt: '2026-07-01T09:00:00Z', lastSeenAt: null },
+  { userId: 'u-marta', email: 'marta@example.com', displayName: 'Marta Ruiz', role: 'MEMBER', joinedAt: '2026-07-01T09:05:00Z', lastSeenAt: null },
+]
+
+/**
+ * Only actions `AuditService` really writes (`lib/auditActions.test.ts` reads that file), newest
+ * first — an invented line such as "Compiled integration" claimed a record the product never makes
+ * (J7-F1). The demo user is an owner, so this is the whole organization's log (scope TENANT).
+ */
+const DEMO_ACTIVITY: ActivityLine[] = [
+  {
+    id: 'demo-a4', ts: '2026-07-10T16:02:00Z', actorId: 'demo', actorName: 'Demo User', action: 'schema.promoted',
+    targetType: 'schema_version', targetId: 'demo-v2', targetLabel: 'v2', subjectUserId: null, subjectName: null,
+    projectId: DEMO_PROJECT_ID, projectName: DEMO_PROJECT.name, detail: { version: '2', projectId: DEMO_PROJECT_ID },
+  },
+  {
+    id: 'demo-a3', ts: '2026-07-02T09:05:00Z', actorId: 'demo', actorName: 'Demo User', action: 'project.member.added',
+    targetType: 'project', targetId: DEMO_PROJECT_ID, targetLabel: DEMO_PROJECT.name, subjectUserId: 'u-marta',
+    subjectName: 'Marta Ruiz', projectId: DEMO_PROJECT_ID, projectName: DEMO_PROJECT.name, detail: { addedUserId: 'u-marta' },
+  },
+  {
+    id: 'demo-a2', ts: '2026-07-01T09:10:00Z', actorId: 'demo', actorName: 'Demo User', action: 'project.created',
+    targetType: 'project', targetId: DEMO_PROJECT_ID, targetLabel: DEMO_PROJECT.name, subjectUserId: null,
+    subjectName: null, projectId: DEMO_PROJECT_ID, projectName: DEMO_PROJECT.name, detail: { name: DEMO_PROJECT.name },
+  },
+  {
+    id: 'demo-a1', ts: '2026-07-01T09:05:00Z', actorId: 'demo', actorName: 'Demo User', action: 'tenant.member.added',
+    targetType: 'tenant', targetId: DEMO_TENANT_ID, targetLabel: null, subjectUserId: 'u-marta', subjectName: 'Marta Ruiz',
+    projectId: null, projectName: null, detail: { addedUserId: 'u-marta', role: 'MEMBER' },
+  },
+]
+
+/** `GET /api/activity` for the demo tenant: the kind, person, project and date filters, and the page size. */
+function demoActivity(path: string): ActivityPage {
+  const query = new URLSearchParams(path.includes('?') ? path.slice(path.indexOf('?') + 1) : '')
+  const actions = query.getAll('action')
+  const from = query.get('from')
+  const to = query.get('to')
+  const limit = Number(query.get('limit')) || 50
+  const events = DEMO_ACTIVITY
+    .filter((e) => actions.length === 0 || actions.includes(e.action))
+    .filter((e) => !query.get('actorId') || e.actorId === query.get('actorId'))
+    .filter((e) => !query.get('projectId') || e.projectId === query.get('projectId'))
+    .filter((e) => !from || e.ts >= from)
+    .filter((e) => !to || e.ts < to)
+  return { events: events.slice(0, limit), hasMore: events.length > limit, next: null, scope: 'TENANT' }
+}
+
+const isDemoProject = (id: string | undefined): id is string => DEMO_PROJECTS.some((p) => p.id === id)
+
+/** The first project's sources: what its products read. */
+const RESEARCH_DATASETS = Object.values(DEMO_DATASETS)
+  .filter((d) => DEMO_REPOSITORIES.some((r) => r.id === d.repositoryId && r.projectId === DEMO_PROJECT_ID))
 
 /** Resolves one demo-tenant request, or returns {@link DEMO_PASSTHROUGH} for a read this
  *  mock does not model — which then falls through to the real (and, for `demo`, always
@@ -140,27 +232,40 @@ export function resolveDemoRequest(path: string, options: RequestLike): unknown 
     return me
   }
   if (path === '/dashboard/summary') {
-    return {
-      projects: 1, repositories: 3, datasets: 3, readyDatasets: 3, activeSchemaVersion: 2, draftSchemaVersion: null,
-      // Only identifiers AuditService really writes, in AuditLine's own target shape
-      // ("type:id") — the dashboard prints both raw, and an invented line such as "Compiled
-      // integration" claimed a record the product never makes (J7-F1).
-      recentAudit: [
-        { ts: '2026-07-10T16:02:00Z', actor: 'demo', action: 'schema.promoted', target: 'schema_version:v2' },
-        { ts: '2026-07-02T09:05:00Z', actor: 'demo', action: 'project.member.added', target: `project:${DEMO_PROJECT_ID}` },
-        { ts: '2026-07-01T09:10:00Z', actor: 'demo', action: 'project.created', target: `project:${DEMO_PROJECT_ID}` },
-        { ts: '2026-07-01T09:00:00Z', actor: 'demo', action: 'tenant.member.added', target: `tenant:${DEMO_TENANT_ID}` },
+    // Counts and what needs attention, as the server derives them: the demo's three sources are all
+    // bootstrapped and enrolled, two alignments are accepted, and each project's schema versions are
+    // read off its own version list (the first has v2 promoted; the second, which the visitor only
+    // reads, v1 promoted and v2 compiled). The audit lines are `/activity`'s, as in the real backend.
+    const summary: DashboardSummary = {
+      projects: 2, repositories: 4, datasets: 4, readyDatasets: 4,
+      projectSchemas: [
+        projectSchemaFrom(DEMO_PROJECT_ID, DEMO_SCHEMA_VERSIONS),
+        projectSchemaFrom(DEMO_VIEWER_PROJECT_ID, DEMO_VIEWER_SCHEMA_VERSIONS),
       ],
+      enrolledDatasets: 4, acceptedAlignments: 2, attention: [], attentionTotal: 0,
     }
+    return summary
   }
+  // The organization's members — the owner, and the member the activity log says the owner added —
+  // so the project panel's Members section lists who it can add from instead of failing to read a
+  // list the scenario never had (C6), and the Activity page's person filter names them (C5). The
+  // licence below counts the same list.
+  if (path === '/tenant/members') return DEMO_MEMBERS
+  if (parts[0] === 'activity' && parts.length === 1) return demoActivity(path)
 
   // ── Projects ─────────────────────────────────────────────────────────────
-  if (path === '/projects') return [DEMO_PROJECT]
-  if (parts.length === 2 && parts[0] === 'projects' && parts[1] === DEMO_PROJECT_ID) return DEMO_PROJECT
+  if (path === '/projects') return DEMO_PROJECTS
   if (path === `/projects/${DEMO_PROJECT_ID}/members`) {
-    // `ProjectMemberResponse` is (userId, addedAt) — not the email/name/role row this
+    // `ProjectMemberResponse` is (userId, addedAt, role) — not the email/name row this
     // mock used to return, which is `TenantMember`'s shape from a different endpoint.
-    const members: ProjectMember[] = [{ userId: 'demo', addedAt: '2026-07-01T09:00:00Z' }]
+    const members: ProjectMember[] = [{ userId: 'demo', addedAt: '2026-07-01T09:00:00Z', role: 'ADMIN' }]
+    return members
+  }
+  if (path === `/projects/${DEMO_VIEWER_PROJECT_ID}/members`) {
+    const members: ProjectMember[] = [
+      { userId: 'u-marta', addedAt: '2026-07-03T10:00:00Z', role: 'ADMIN' },
+      { userId: 'demo', addedAt: '2026-07-03T10:01:00Z', role: 'VIEWER' },
+    ]
     return members
   }
   if (path === `/tenants/${DEMO_TENANT_ID}/license`) {
@@ -169,9 +274,11 @@ export function resolveDemoRequest(path: string, options: RequestLike): unknown 
     // currentProjects/maxProjects — so the old payload drew `undefined / undefined`
     // meters at NaN% width for every demo visitor.
     const license: LicenseSummary = {
-      tenantId: DEMO_TENANT_ID, plan: 'PRO', status: 'ACTIVE', mutationsAllowed: true,
-      maxUsers: 10, currentUsers: 1,
-      maxProjects: 5, currentProjects: 1,
+      tenantId: DEMO_TENANT_ID, mode: 'database', plan: 'PRO', status: 'ACTIVE', mutationsAllowed: true,
+      maxUsers: 10, currentUsers: DEMO_MEMBERS.length,
+      maxProjects: 5, currentProjects: DEMO_PROJECTS.length,
+      maxStorageBytes: null, storageBytesEstimate: null,
+      maxMonthlyEgressBytes: null, egressBytesInWindow: null, egressWindowDays: 30,
       features: ['AUDIT_LOG_EXPORT'], expiresAt: null,
     }
     return license
@@ -184,8 +291,16 @@ export function resolveDemoRequest(path: string, options: RequestLike): unknown 
   if (parts[0] === 'jobs' && parts.length === 1) return []
 
   // ── Repositories & datasets (reads only — see isBlockedWrite) ────────────
-  if (parts[0] === 'projects' && parts[1] === DEMO_PROJECT_ID && parts[2] === 'repositories') {
-    if (parts.length === 3) return DEMO_REPOSITORIES
+  // The workspace-wide lists (UI Tier C7, J8-F2): every visible project's sources in one read.
+  // The demo has two projects, so they are both projects' lists.
+  // The kind schema the connector gallery is drawn from (J2-F18), and no Singer taps — a
+  // default build's answers, so the register dialog shows its facts rather than a load error.
+  if (path === '/repository-types') return DEMO_REPOSITORY_TYPES
+  if (path === '/singer-taps') return []
+  if (path === '/repositories') return DEMO_REPOSITORIES
+  if (path === '/datasets') return Object.values(DEMO_DATASETS)
+  if (parts[0] === 'projects' && isDemoProject(parts[1]) && parts[2] === 'repositories') {
+    if (parts.length === 3) return demoRepositoriesOf(parts[1])
     if (parts.length >= 4) {
       const repoId = parts[3]
       if (parts[4] === 'scan') {
@@ -194,17 +309,15 @@ export function resolveDemoRequest(path: string, options: RequestLike): unknown 
       if (parts[4] === 'datasets') {
         const datasets = Object.values(DEMO_DATASETS).filter((d) => d.repositoryId === repoId)
         if (parts.length === 5) return datasets
+        // Every demo dataset is an upload, with no upstream to refresh from, so none has a policy.
+        // Unanswered, the read left the simulation and failed on every dataset page.
+        if (parts.length === 6 && parts[5] === 'refresh-policies') return []
         if (parts.length >= 6) {
           const datasetId = parts[5]
           if (parts[6] === 'preview') return DEMO_PREVIEWS[datasetId] ?? { headers: [], rows: [] }
           if (parts[6] === 'profiles') return DEMO_PROFILES[datasetId] ?? { datasetId, groups: [] }
           if (parts[6] === 'preview-wrapper') return DEMO_PREVIEWS[datasetId] ?? { headers: [], rows: [] }
         }
-      }
-      if (parts[4] === 'preview') {
-        const datasetName = query(path, 'datasetName')
-        const match = Object.values(DEMO_DATASETS).find((d) => d.name === datasetName)
-        return match ? DEMO_PREVIEWS[match.id] : { headers: [], rows: [] }
       }
     }
   }
@@ -221,18 +334,83 @@ export function resolveDemoRequest(path: string, options: RequestLike): unknown 
   if (parts[0] === 'projects' && parts[1] === DEMO_PROJECT_ID && parts[2] === 'model' && parts.length === 3) {
     return DEMO_MODEL_BUNDLE
   }
+  if (parts[0] === 'projects' && parts[1] === DEMO_VIEWER_PROJECT_ID && parts[2] === 'model' && parts.length === 3) {
+    return DEMO_VIEWER_MODEL_BUNDLE
+  }
+  if (parts[0] === 'projects' && parts[1] === DEMO_PROJECT_ID && parts[2] === 'model' && parts[3] === 'validate') {
+    return demoValidation()
+  }
 
   // ── Schema versions ──────────────────────────────────────────────────────
-  if (path === '/schema/versions') return DEMO_SCHEMA_VERSIONS
+  // The list is one project's (?projectId=).
+  if (path.split('?')[0] === '/schema/versions') {
+    return new URLSearchParams(path.split('?')[1] ?? '').get('projectId') === DEMO_VIEWER_PROJECT_ID
+      ? DEMO_VIEWER_SCHEMA_VERSIONS
+      : DEMO_SCHEMA_VERSIONS
+  }
   if (parts[0] === 'schema' && parts[1] === 'versions' && parts[3] === 'diff') return DEMO_SCHEMA_DIFF
+  // What a promote would take with it: the scenario's drafts remove nothing a product or a rule
+  // reads, so the answer lists nothing (the visitor cannot promote in the demo anyway).
+  if (parts[0] === 'schema' && parts[1] === 'versions' && parts[3] === 'promote-impact') {
+    const all = [...DEMO_SCHEMA_VERSIONS, ...DEMO_VIEWER_SCHEMA_VERSIONS]
+    const version = all.find((v) => v.id === parts[2])
+    if (!version) throw new DemoNotFoundError(`Schema version not found: ${parts[2]}`)
+    const active = all.find((v) => v.projectId === version.projectId && v.status === 'ACTIVE')
+    return {
+      versionId: version.id, versionNumber: version.versionNumber,
+      activeVersionNumber: active?.versionNumber ?? null,
+      canPromote: version.status === 'DRAFT', promoteRefusal: version.status === 'DRAFT' ? null : `Schema version v${version.versionNumber} is ${version.status}, not a draft, so there is nothing to promote.`,
+      products: [], rules: [],
+    }
+  }
 
   // ── Data products ─────────────────────────────────────────────────────────
+  // What every product reads (UI Tier C1's "Used by"): both demo products join the papers to
+  // their authors, so they read both classes and every source of each.
+  if (path === '/products/references') {
+    const classIris = [IPAPER_IRI, INT_RESEARCHERS_IRI]
+    return DEMO_PRODUCTS.map((p) => ({
+      productId: p.id, projectId: p.projectId, name: p.name, accessMode: p.accessMode ?? 'MATERIALIZED',
+      status: p.status, resolves: true, message: null, classIris, datasetIds: RESEARCH_DATASETS.map((d) => d.id),
+    }))
+  }
+  // The viewer project has built no product yet.
+  if (parts[0] === 'projects' && parts[1] === DEMO_VIEWER_PROJECT_ID && parts[2] === 'products' && parts.length === 3) return []
   if (parts[0] === 'projects' && parts[1] === DEMO_PROJECT_ID && parts[2] === 'products') {
     if (parts.length === 3) return DEMO_PRODUCTS
     if (parts.length >= 4) {
       const productId = parts[3]
-      if (parts.length === 4) return DEMO_PRODUCTS.find((p) => p.id === productId) ?? DEMO_PRODUCTS[0]
       if (parts[4] === 'preview') return demoProductPreview(productId)
+      // The datasets a product's plan reads, each an upload of the scenario's July copy.
+      if (parts[4] === 'sources') {
+        return {
+          planned: true, reason: null,
+          leaves: RESEARCH_DATASETS.map((d) => ({
+            datasetId: d.id, datasetName: d.name, repositoryId: d.repositoryId,
+            repositoryName: DEMO_REPOSITORIES.find((r) => r.id === d.repositoryId)?.name ?? null,
+            projectId: DEMO_PROJECT_ID, access: 'SNAPSHOT', copyAt: '2026-07-02T09:00:00Z', copyHow: 'ATTACHED',
+            refreshEverySeconds: null,
+          })),
+        }
+      }
+      // Nobody reads a simulation: an honest empty count, not invented readers.
+      if (parts[4] === 'usage') return { days: 30, byKind: [], readers: [] }
+    }
+  }
+
+  // ── Saved worksheets ──────────────────────────────────────────────────────
+  // None saved, in any project, and that is the answer rather than a passthrough (which this
+  // identity can never reach): the Worksheets panel lists nothing, and saving one is a write
+  // isBlockedWrite refuses. Reading one is a 404 — a `/oql?worksheet=…` link, or a binding this
+  // browser kept from another session under its per-browser key, is unbound as the server's
+  // answer would have it, instead of failing on the network.
+  if (parts[0] === 'projects' && parts[2] === 'worksheets') {
+    if (parts.length === 3) {
+      const none: WorksheetSummary[] = []
+      return none
+    }
+    if (parts.length === 4) {
+      throw new DemoNotFoundError('This worksheet does not exist in the demo — the demo account has no saved worksheets.')
     }
   }
 
@@ -241,7 +419,7 @@ export function resolveDemoRequest(path: string, options: RequestLike): unknown 
   // an unmodelled read falls through to a real API this identity can never reach, so
   // ProductsView's cubes section would render a network error to every demo visitor.
   // Creating one is a write, already rejected by isBlockedWrite.
-  if (parts[0] === 'projects' && parts[1] === DEMO_PROJECT_ID && parts[2] === 'cubes') {
+  if (parts[0] === 'projects' && isDemoProject(parts[1]) && parts[2] === 'cubes') {
     if (parts.length === 3) return []
     if (parts[3] === 'evidence') {
       const evidence: CubeEvidence = { classes: [], edges: [] }
@@ -260,7 +438,8 @@ export function resolveDemoRequest(path: string, options: RequestLike): unknown 
 function demoProductPreview(productId: string) {
   if (productId === 'prod-demo-1') {
     return {
-      headers: ['http://aran.com/schema#title', 'http://aran.com/schema#year', 'http://aran.com/schema#name', 'http://aran.com/schema#hIndex'],
+      // A product's columns are the names its query gave them, never IRIs.
+      headers: ['title', 'year', 'name', 'hIndex'],
       headerNames: ['title', 'year', 'name', 'hIndex'],
       rows: [
         ['Open Data Integration at Scale', 2024, 'James Chen', 24],
@@ -272,7 +451,7 @@ function demoProductPreview(productId: string) {
     }
   }
   return {
-    headers: ['http://aran.com/schema#title', 'http://aran.com/schema#name', 'http://aran.com/schema#affiliation'],
+    headers: ['title', 'name', 'affiliation'],
     headerNames: ['title', 'name', 'affiliation'],
     rows: [
       ['Open Data Integration at Scale', 'Carlos Ruiz', 'UPC'],
@@ -304,6 +483,41 @@ const DEMO_PLAN_SHAPE = {
   ],
 }
 
+/**
+ * The demo planner's account (the Plan tab's planning line, audit §4.3 S6): never degraded — the
+ * demo produces no placement, degradation or real errors, so no screenshot of those states counts
+ * as evidence (§4.6). The budget is the shipped default, `ARAN_PLANNER_PRODUCTION_BUDGET`.
+ */
+const DEMO_PLANNING = {
+  productions: 214, budget: 50_000, elapsedMillis: 18, degradation: 'NONE', tripped: null, productionsByRule: {},
+}
+
+/** The plan a demo query would have, built from the same scans "Sources read" lists, so the two agree. */
+function demoPlanShapeFor(queryText: string) {
+  const scans = demoScansFor(queryText).map((sc) => ({ kind: 'SCAN', detail: `${sc.view}, access=${sc.access}`, inputs: [] }))
+  const body = scans.length > 1
+    ? { kind: 'JOIN', detail: 'inner, authorId = researcherId', inputs: scans }
+    : scans[0]
+  return { kind: 'PROJECT', detail: demoQueryResult(queryText).headerNames.join(', '), inputs: [body] }
+}
+
+/**
+ * What a rebuild of the demo model would produce (UI Tier C2's check, J4-P5): the two integrated
+ * classes v2 already serves, from the scenario's own accepted alignments — nothing deferred.
+ */
+function demoValidation(): ModelValidation {
+  const accepted = DEMO_MODEL_BUNDLE.mappings.filter((m) => m.status === 'ACCEPTED')
+  return {
+    status: 'ok', errorCode: null, message: null,
+    integratedClasses: [
+      { iri: IPAPER_IRI, name: 'IPaper', sourceClasses: [sourceClassIri(DEMO_DATASET.acm, 'acm_papers'), sourceClassIri(DEMO_DATASET.semantic, 'semantic_papers')] },
+      { iri: INT_RESEARCHERS_IRI, name: 'Int_researchers', sourceClasses: [sourceClassIri(DEMO_DATASET.researchers, 'researchers')] },
+    ],
+    appliedMappingIds: accepted.map((m) => m.id),
+    deferred: [],
+  }
+}
+
 function demoOperatorInvoke(operatorId: string, body: { operation?: string; parameters?: Record<string, string> }): unknown {
   const op = body.operation
   const params = body.parameters ?? {}
@@ -328,88 +542,217 @@ function demoOperatorInvoke(operatorId: string, body: { operation?: string; para
   // the hypothesis it is — the same evidence the demo cubes route already answers.
   if (op === 'cube-evidence') return { success: true, data: { status: 'ok', evidence: JSON.stringify({ classes: [], edges: [] }) } }
   if (op === 'explain') return { success: true, data: { ddl: JSON.stringify(demoDdl()) } }
-  if (op === 'rewrite-oql') {
+  // J4-F4's count is over real rows; the demo has none to count, and says so rather than invent one.
+  if (op === 'constraint-impact') {
+    return { success: true, data: { status: 'not-active', reason: 'The demo does not count rows: on a running stack this says how many rows break the rule and how many it cannot decide because a column is NULL; both are set aside in the quarantine view.' } }
+  }
+  // A name the scenario does not have is refused as the planner refuses it (J1-F5). The raw SQL
+  // tier ('run') is not OQL and is not checked: it is canned like the rest.
+  if (op === 'check-oql' || op === 'rewrite-oql' || op === 'run-oql') {
+    const refusal = demoOqlRefusal(params.oql ?? '', demoCatalog())
+    if (refusal) throw refusal
+  }
+  if (op === 'check-oql') {
+    // W-B1's stub. Past the name check above, which is all it can know, it never refuses: the demo
+    // produces no real errors, so a check says "names and shape checked" and describes the
+    // columns the pattern-matched result would carry.
+    const oql = params.oql ?? ''
+    const scans = demoScansFor(oql)
     return {
       success: true,
       data: {
-        sql: demoSqlFor(params.oql ?? ''),
+        status: 'ok',
+        columns: JSON.stringify(demoColumnsFor(oql)),
+        classes: JSON.stringify(scans.map((s) => ({ iri: s.classIri, name: (s.classIri ?? '').slice(GLOBAL_NS.length) }))),
+        datasetIds: JSON.stringify(scans.flatMap((s) => DEMO_CLASS_DATASETS[s.classIri ?? ''] ?? [])),
+      },
+    }
+  }
+  if (op === 'rewrite-oql') {
+    const oql = params.oql ?? ''
+    return {
+      success: true,
+      data: {
+        sql: demoSqlFor(oql),
         logicalPlan: 'LogicalProject(...)\n  LogicalJoin(...)\n    LogicalTableScan(int_IPaper)\n    LogicalTableScan(int_Int_researchers)',
         optimizedPlan: 'EnumerableProject(...)\n  EnumerableHashJoin(...)\n    EnumerableTableScan(int_IPaper)\n    EnumerableTableScan(int_Int_researchers)',
         // Real rewrite-oql's operator response is a Map<String,String>, so planShape is a
         // JSON-encoded STRING field there — mirror that encoding rather than a bare object.
         planShape: JSON.stringify(DEMO_PLAN_SHAPE),
         planShapeText: 'PROJECT[title, name]\n  JOIN[inner, authorId = researcherId]\n    SCAN[int_IPaper, access=MATERIALIZED]\n    SCAN[int_Int_researchers, access=MATERIALIZED]',
+        // W-B3/W-B7: JSON-encoded strings, as the real rewrite-oql's Map<String,String> sends them.
+        columns: JSON.stringify(demoColumnsFor(oql)),
+        scans: JSON.stringify(demoScansFor(oql)),
+        planning: JSON.stringify(DEMO_PLANNING),
       },
     }
   }
   if (op === 'run' || op === 'run-oql') {
     const queryText = params.sql ?? params.oql ?? ''
-    const result = demoQueryResult(queryText)
-    return { success: true, data: { sql: demoSqlFor(queryText), result: JSON.stringify(result) } }
+    const result = demoQueryResult(queryText, op === 'run' ? 'sql' : 'oql')
+    // Typed columns and scans are OQL-only on the real backend: raw `run` has no planner to ask.
+    // The plan, its planning account and the scans travel with an OQL run, so the result pane's
+    // Plan and Sources read tabs show the demo's own plan after a Run (S6), not "not reported".
+    const payload = op === 'run-oql'
+      ? {
+        ...result,
+        columns: demoColumnsFor(queryText),
+        scans: demoScansFor(queryText),
+        planShape: demoPlanShapeFor(queryText),
+        logicalPlan: 'LogicalProject(...)\n  LogicalTableScan(...)',
+        optimizedPlan: 'EnumerableProject(...)\n  EnumerableTableScan(...)',
+        planning: DEMO_PLANNING,
+      }
+      : result
+    return { success: true, data: { sql: demoSqlFor(queryText), result: JSON.stringify(payload) } }
   }
-  if (op === 'validate-constraint') return { success: true, data: { status: 'ok', validated: 'true' } }
-  // materialize-oql / preview-parquet are internal-only (never invoked from the frontend);
-  // anything else reaching here is a write the query-engine manifest wouldn't call read-only.
+  // materialize-oql / preview-parquet / validate-constraint are internal-only (never invoked from
+  // the frontend); anything else reaching here is a write the query-engine manifest wouldn't call
+  // read-only.
   throw new DemoReadOnlyError()
 }
 
-function demoCatalog() {
+const XSD = 'http://www.w3.org/2001/XMLSchema#'
+
+/** Which demo datasets feed each integrated class — the catalog's sources, in order. */
+const DEMO_CLASS_DATASETS: Record<string, string[]> = {
+  [IPAPER_IRI]: [DEMO_DATASET.acm, DEMO_DATASET.semantic],
+  [INT_RESEARCHERS_IRI]: [DEMO_DATASET.researchers],
+}
+
+/**
+ * One catalog column with W-B4's types. `sqlType` is the class-wide type the real engine widens
+ * to: a property only one of IPaper's two sources supplies (venue, citation_count) is NULL-padded
+ * in the other, so it widens to VARCHAR exactly as `XsdTypes.widenedType` would.
+ */
+function col(globalName: string, source: string, xsd: string | null, sqlType: string): CatalogColumn {
+  return { global: `${GLOBAL_NS}${globalName}`, globalName, source, xsd: xsd ? `${XSD}${xsd}` : null, sqlType }
+}
+
+/** W-B4's per-source facts: every demo source is an uploaded file served from its lake copy. */
+function demoSourceFacts(datasetId: string) {
+  return { datasetName: DEMO_DATASETS[datasetId]?.name ?? null, access: 'MATERIALIZED' as const, dualAccess: false, copyRefreshedAt: null }
+}
+
+/**
+ * The relations a demo query reads (W-B7), in the same whole-class `int_` form the demo plan
+ * tree draws — so "Sources read" and the plan never disagree inside the demo.
+ */
+function demoScansFor(queryText: string): PlanScan[] {
+  const t = queryText.toUpperCase()
+  const scans: PlanScan[] = []
+  if (t.includes('IPAPER') || !t.includes('INT_RESEARCHERS')) {
+    scans.push({ view: 'int_IPaper', classIri: IPAPER_IRI, datasetId: null, access: 'MATERIALIZED' })
+  }
+  if (t.includes('INT_RESEARCHERS') || t.includes('HASAUTHOR')) {
+    scans.push({ view: 'int_Int_researchers', classIri: INT_RESEARCHERS_IRI, datasetId: null, access: 'MATERIALIZED' })
+  }
+  return scans
+}
+
+/**
+ * W-B3's typed columns for the pattern-matched demo result: typed off the first non-null value, and
+ * NAMED as the real engine names them — from the row type, the same strings as `headers`, never
+ * the local `headerNames`. A demo that named them
+ * locally let a pane that matched by name look right here and be wrong against the engine.
+ */
+function demoColumnsFor(queryText: string): ResultColumn[] {
+  const result = demoQueryResult(queryText)
+  return result.headers.map((name, i) => {
+    const sample = result.rows.map((r) => r[i]).find((v) => v !== null && v !== undefined)
+    if (typeof sample === 'number') {
+      return Number.isInteger(sample)
+        ? { name, typeName: 'BIGINT', jdbcType: -5 }
+        : { name, typeName: 'DOUBLE', jdbcType: 8 }
+    }
+    return { name, typeName: 'VARCHAR', jdbcType: 12 }
+  })
+}
+
+function demoCatalog(): QueryCatalog {
   return {
     empty: false,
     schemaVersionId: 'v2',
     versionNumber: 2,
     classes: [
       {
-        iri: 'http://aran.com/schema#IPaper', name: 'IPaper', intView: 'int_IPaper',
+        iri: IPAPER_IRI, name: 'IPaper', intView: 'int_IPaper',
         rowCount: 55, enforcedConstraintCount: 2,
         sources: [
-          { datasetId: DEMO_DATASET.acm, wrapperSql: DEMO_DATASETS[DEMO_DATASET.acm].wrapperSql, intView: 'int_IPaper', rowCount: 40, columns: [
-            { global: 'http://aran.com/schema#pid', globalName: 'pid', source: 'paper_id' },
-            { global: 'http://aran.com/schema#title', globalName: 'title', source: 'title' },
-            { global: 'http://aran.com/schema#year', globalName: 'year', source: 'year' },
-            { global: 'http://aran.com/schema#venue', globalName: 'venue', source: 'venue' },
-            { global: 'http://aran.com/schema#authorId', globalName: 'authorId', source: 'author_id' },
+          { datasetId: DEMO_DATASET.acm, wrapperSql: DEMO_DATASETS[DEMO_DATASET.acm].wrapperSql ?? '', intView: 'int_IPaper', rowCount: 40,
+            ...demoSourceFacts(DEMO_DATASET.acm), columns: [
+            col('pid', 'paper_id', 'string', 'VARCHAR'),
+            col('title', 'title', 'string', 'VARCHAR'),
+            col('year', 'year', 'integer', 'BIGINT'),
+            col('venue', 'venue', 'string', 'VARCHAR'),
+            col('authorId', 'author_id', 'string', 'VARCHAR'),
           ] },
-          { datasetId: DEMO_DATASET.semantic, wrapperSql: DEMO_DATASETS[DEMO_DATASET.semantic].wrapperSql, intView: 'int_IPaper', rowCount: 15, columns: [
-            { global: 'http://aran.com/schema#pid', globalName: 'pid', source: 'doi' },
-            { global: 'http://aran.com/schema#title', globalName: 'title', source: 'title' },
-            { global: 'http://aran.com/schema#year', globalName: 'year', source: 'year' },
-            { global: 'http://aran.com/schema#citation_count', globalName: 'citation_count', source: 'citation_count' },
-            { global: 'http://aran.com/schema#authorId', globalName: 'authorId', source: 'authors' },
+          { datasetId: DEMO_DATASET.semantic, wrapperSql: DEMO_DATASETS[DEMO_DATASET.semantic].wrapperSql ?? '', intView: 'int_IPaper', rowCount: 15,
+            ...demoSourceFacts(DEMO_DATASET.semantic), columns: [
+            col('pid', 'doi', 'string', 'VARCHAR'),
+            col('title', 'title', 'string', 'VARCHAR'),
+            col('year', 'year', 'integer', 'BIGINT'),
+            col('citation_count', 'citation_count', 'integer', 'VARCHAR'),
+            col('authorId', 'authors', 'string', 'VARCHAR'),
           ] },
         ],
       },
       {
-        iri: 'http://aran.com/schema#Int_researchers', name: 'Int_researchers', intView: 'int_Int_researchers',
+        iri: INT_RESEARCHERS_IRI, name: 'Int_researchers', intView: 'int_Int_researchers',
         rowCount: 20, enforcedConstraintCount: 1,
         sources: [
-          { datasetId: DEMO_DATASET.researchers, wrapperSql: DEMO_DATASETS[DEMO_DATASET.researchers].wrapperSql, intView: 'int_Int_researchers', rowCount: 20, columns: [
-            { global: 'http://aran.com/schema#researcherId', globalName: 'researcherId', source: 'researcher_id' },
-            { global: 'http://aran.com/schema#name', globalName: 'name', source: 'full_name' },
-            { global: 'http://aran.com/schema#affiliation', globalName: 'affiliation', source: 'affiliation' },
-            { global: 'http://aran.com/schema#country', globalName: 'country', source: 'country' },
-            { global: 'http://aran.com/schema#hIndex', globalName: 'hIndex', source: 'h_index' },
+          { datasetId: DEMO_DATASET.researchers, wrapperSql: DEMO_DATASETS[DEMO_DATASET.researchers].wrapperSql ?? '', intView: 'int_Int_researchers', rowCount: 20,
+            ...demoSourceFacts(DEMO_DATASET.researchers), columns: [
+            col('researcherId', 'researcher_id', 'string', 'VARCHAR'),
+            col('name', 'full_name', 'string', 'VARCHAR'),
+            col('affiliation', 'affiliation', 'string', 'VARCHAR'),
+            col('country', 'country', 'string', 'VARCHAR'),
+            col('hIndex', 'h_index', 'integer', 'BIGINT'),
           ] },
         ],
       },
     ],
     joinProperties: [
-      { iri: 'http://aran.com/schema#hasAuthor', name: 'hasAuthor', leftClass: 'IPaper', rightClass: 'Int_researchers', leftCol: 'authorId', rightCol: 'researcherId' },
+      // No demo source declares a key, so the one join is the hypothesis every accepted join is.
+      { iri: HAS_AUTHOR_IRI, name: 'hasAuthor', leftClass: 'IPaper', rightClass: 'Int_researchers', leftCol: 'authorId', rightCol: 'researcherId', tier: 'HYPOTHESIS' },
     ],
     objectProperties: [],
   }
 }
 
+/** `Names.sqlName`'s rule for a dataset id in a view name (`ds-acm` becomes `ds_acm`). */
+const viewName = (id: string): string => id.replace(/[^a-zA-Z0-9_]/g, '_')
+
+/**
+ * The wrapper's own text, as the engine builds it: `${SNAPSHOT}` bound to the dataset's `src_`
+ * view. Derived from the one place the demo's wrappers live (`DEMO_DATASETS[…].wrapperSql`, which
+ * the Wrapper tab shows too), so the Plan view cannot show a wrapper the Wrapper tab does not
+ * contain — it once showed renames (`paper_id AS pid`) the wrapper never had (C6 review). The
+ * renames belong one layer up, in the member's `u_` view, as in the engine.
+ */
+function demoWrapperView(datasetId: string, classView: string): string {
+  const ds = viewName(datasetId)
+  const wrapper = (DEMO_DATASETS[datasetId].wrapperSql ?? '').split('${SNAPSHOT}').join(`src_${ds}`)
+  return `CREATE VIEW w_${ds}_${classView} AS ${wrapper};`
+}
+
 function demoDdl(): string[] {
+  const acm = viewName(DEMO_DATASET.acm)
+  const semantic = viewName(DEMO_DATASET.semantic)
+  const researchers = viewName(DEMO_DATASET.researchers)
   return [
-    `CREATE VIEW src_${DEMO_DATASET.acm} AS SELECT * FROM read_csv_auto('snapshot://snap-acm-1');`,
-    `CREATE VIEW src_${DEMO_DATASET.semantic} AS SELECT * FROM read_json_auto('snapshot://snap-semantic-1');`,
-    `CREATE VIEW src_${DEMO_DATASET.researchers} AS SELECT * FROM read_json_auto('snapshot://snap-researchers-1');`,
-    'CREATE VIEW w_ds_acm_IPaper AS SELECT paper_id AS pid, title, year, venue, author_id AS "authorId" FROM src_ds_acm;',
-    "CREATE VIEW w_ds_semantic_IPaper AS SELECT doi AS pid, title, year, citation_count, unnest(authors) AS \"authorId\" FROM src_ds_semantic;",
-    'CREATE VIEW int_IPaper AS SELECT * FROM w_ds_acm_IPaper UNION ALL SELECT * FROM w_ds_semantic_IPaper;',
-    'CREATE VIEW w_ds_researchers_Int_researchers AS SELECT researcher_id AS "researcherId", full_name AS name, affiliation, country, h_index AS "hIndex" FROM src_ds_researchers;',
-    'CREATE VIEW int_Int_researchers AS SELECT * FROM w_ds_researchers_Int_researchers;',
+    `CREATE VIEW src_${acm} AS SELECT * FROM read_csv_auto('snapshot://snap-acm-1');`,
+    `CREATE VIEW src_${semantic} AS SELECT * FROM read_json_auto('snapshot://snap-semantic-1');`,
+    `CREATE VIEW src_${researchers} AS SELECT * FROM read_json_auto('snapshot://snap-researchers-1');`,
+    demoWrapperView(DEMO_DATASET.acm, 'IPaper'),
+    demoWrapperView(DEMO_DATASET.semantic, 'IPaper'),
+    // Each member projects the class's columns, NULL where its source has none.
+    `CREATE VIEW u_${acm}_IPaper AS SELECT paper_id AS pid, title, year, venue, NULL AS citation_count, author_id AS "authorId" FROM w_${acm}_IPaper;`,
+    `CREATE VIEW u_${semantic}_IPaper AS SELECT doi AS pid, title, year, NULL AS venue, citation_count, author AS "authorId" FROM w_${semantic}_IPaper;`,
+    `CREATE VIEW int_IPaper AS SELECT * FROM u_${acm}_IPaper UNION ALL SELECT * FROM u_${semantic}_IPaper;`,
+    demoWrapperView(DEMO_DATASET.researchers, 'Int_researchers'),
+    `CREATE VIEW u_${researchers}_Int_researchers AS SELECT researcher_id AS "researcherId", full_name AS name, affiliation, country, h_index AS "hIndex" FROM w_${researchers}_Int_researchers;`,
+    `CREATE VIEW int_Int_researchers AS SELECT * FROM u_${researchers}_Int_researchers;`,
   ]
 }
 
@@ -426,33 +769,35 @@ function demoSqlFor(queryText: string): string {
  * SQL-mode aggregates) so typing any of that script's queries in the workbench returns the exact
  * row shape the script describes — the query workbench half of "showcase many different scenarios".
  */
-function demoQueryResult(queryText: string) {
+function demoQueryResult(queryText: string, tier: 'oql' | 'sql' = 'oql') {
   const t = queryText.toUpperCase()
   let headers: string[]
   let headerNames: string[]
   let rows: (string | number | null)[][]
 
   if (t.includes('COUNT') || t.includes('AVG')) {
+    // A grouped result follows its SELECT list: a key is named by its property's local name,
+    // as the engine names it, never by the property IRI.
     if (t.includes('AFFILIATION')) {
-      headers = ['http://aran.com/schema#affiliation', 'paper_count']
+      headers = ['affiliation', 'paper_count']
       headerNames = ['affiliation', 'paper_count']
       rows = [['UPC', 8], ['MIT', 3], ['CMU', 4], ['Oxford', 2]]
     } else if (t.includes('COUNTRY')) {
-      headers = ['http://aran.com/schema#country', 'avg_h_index', 'researcher_count']
+      headers = ['country', 'avg_h_index', 'researcher_count']
       headerNames = ['country', 'avg_h_index', 'researcher_count']
       rows = [['USA', 22.5, 2], ['UK', 15.0, 2], ['Spain', 12.5, 2], ['Portugal', 6.7, 3]]
     } else if (t.includes('YEAR')) {
-      headers = ['http://aran.com/schema#year', 'papers']
+      headers = ['year', 'papers']
       headerNames = ['year', 'papers']
       rows = [[2020, 4], [2021, 5], [2022, 6], [2023, 8], [2024, 7]]
     } else {
-      headers = ['http://aran.com/schema#name', 'paper_count']
+      headers = ['name', 'paper_count']
       headerNames = ['name', 'paper_count']
       rows = [['Maria Garcia', 7], ['David Kim', 5], ['Emma Wilson', 4]]
     }
   } else if (t.includes('HASAUTHOR') || t.includes('INT_RESEARCHERS')) {
     if (t.includes('UPC')) {
-      headers = ['http://aran.com/schema#title', 'http://aran.com/schema#year', 'http://aran.com/schema#name']
+      headers = [`${GLOBAL_NS}title`, `${GLOBAL_NS}year`, `${GLOBAL_NS}name`]
       headerNames = ['title', 'year', 'name']
       rows = [
         ['Federated Query Processing over Heterogeneous RDF Graphs', 2022, 'Maria Garcia'],
@@ -461,28 +806,28 @@ function demoQueryResult(queryText: string) {
         ['Declarative Data Integration with Denial Constraints', 2024, 'Maria Garcia'],
       ]
     } else if (t.includes('2023') || t.includes('2024')) {
-      headers = ['http://aran.com/schema#title', 'http://aran.com/schema#name', 'http://aran.com/schema#affiliation']
+      headers = [`${GLOBAL_NS}title`, `${GLOBAL_NS}name`, `${GLOBAL_NS}affiliation`]
       headerNames = ['title', 'name', 'affiliation']
       rows = [
         ['Open Data Integration at Scale', 'Carlos Ruiz', 'UPC'],
         ['Declarative Data Integration with Denial Constraints', 'Maria Garcia', 'UPC'],
       ]
     } else if (t.includes('15')) {
-      headers = ['http://aran.com/schema#title', 'http://aran.com/schema#year', 'http://aran.com/schema#name', 'http://aran.com/schema#hIndex']
+      headers = [`${GLOBAL_NS}title`, `${GLOBAL_NS}year`, `${GLOBAL_NS}name`, `${GLOBAL_NS}hIndex`]
       headerNames = ['title', 'year', 'name', 'hIndex']
       rows = [
         ['Knowledge Base Construction from Web Tables', 2021, 'Mei Liu', 17],
         ['Declarative Data Integration with Denial Constraints', 2024, 'Maria Garcia', 18],
       ]
     } else if (t.includes('PORTUGAL')) {
-      headers = ['http://aran.com/schema#name', 'http://aran.com/schema#title', 'http://aran.com/schema#year']
+      headers = [`${GLOBAL_NS}name`, `${GLOBAL_NS}title`, `${GLOBAL_NS}year`]
       headerNames = ['name', 'title', 'year']
       rows = [
         ['Ana Silva', 'Scalable Ontology Alignment Using Neural Embeddings', 2023],
         ['Pedro Martins', 'Conflict Resolution in Heterogeneous Knowledge Bases', 2022],
       ]
     } else {
-      headers = ['http://aran.com/schema#title', 'http://aran.com/schema#name', 'http://aran.com/schema#affiliation']
+      headers = [`${GLOBAL_NS}title`, `${GLOBAL_NS}name`, `${GLOBAL_NS}affiliation`]
       headerNames = ['title', 'name', 'affiliation']
       rows = [
         ['Federated Query Processing over Heterogeneous RDF Graphs', 'Maria Garcia', 'UPC'],
@@ -490,8 +835,10 @@ function demoQueryResult(queryText: string) {
       ]
     }
   } else {
-    headers = ['http://aran.com/schema#pid', 'http://aran.com/schema#title', 'http://aran.com/schema#year', 'http://aran.com/schema#authorId', 'http://aran.com/schema#venue', 'http://aran.com/schema#citation_count']
+    // OQL's star over one class names each column by the property's local name; raw SQL over
+    // int_IPaper answers under the view's own column names, the full property IRIs.
     headerNames = ['pid', 'title', 'year', 'authorId', 'venue', 'citation_count']
+    headers = tier === 'sql' ? headerNames.map((n) => `${GLOBAL_NS}${n}`) : [...headerNames]
     rows = [
       ['ACM001', 'Federated Query Processing over Heterogeneous RDF Graphs', 2022, 'R001', 'ISWC', null],
       ['ACM002', 'Open Data Integration at Scale', 2024, 'R002', 'VLDB', null],
@@ -500,5 +847,8 @@ function demoQueryResult(queryText: string) {
     ]
   }
 
+  // OQL names every projected column by its local name or its alias, joins included; only raw
+  // SQL over the int_ views answers under the views' own column names, the property IRIs.
+  if (tier === 'oql') headers = [...headerNames]
   return { headers, headerNames, rows, rowCount: rows.length, truncated: false, elapsedMs: 42 }
 }

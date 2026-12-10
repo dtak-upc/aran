@@ -39,7 +39,7 @@ import org.springframework.stereotype.Service;
 public class LicenseService {
 
     /** The rolling window the egress ceiling is measured over. */
-    private static final java.time.Duration EGRESS_WINDOW = java.time.Duration.ofDays(30);
+    public static final java.time.Duration EGRESS_WINDOW = java.time.Duration.ofDays(30);
 
     private static final Logger log = LoggerFactory.getLogger(LicenseService.class);
 
@@ -68,7 +68,7 @@ public class LicenseService {
         }
         LicenseEntitlements fresh = provider.findFor(tenantId)
                 .orElseThrow(() -> new LicenseRequiredException(
-                        "no license on file for tenant " + tenantId));
+                        "no license on file for organization " + tenantId));
         entitlementsCache.put(tenantId, fresh);
         return fresh;
     }
@@ -80,9 +80,10 @@ public class LicenseService {
         LicenseEntitlements e = entitlementsFor(caller.tenantId());
         if (!e.allowsMutations()) {
             throw new LicenseExpiredException(
-                    "tenant license is " + e.status() + (e.expiresAt() != null
+                    "the organization's license is " + e.status() + (e.expiresAt() != null
                             ? " (expired at " + e.expiresAt() + ")"
-                            : "") + "; mutations not allowed");
+                            : "") + "; mutations not allowed",
+                    e.status(), e.expiresAt());
         }
     }
 
@@ -163,10 +164,18 @@ public class LicenseService {
         if (ceiling == null) {
             return;
         }
-        long used = usage.egressBytesSince(tenantId, Instant.now().minus(EGRESS_WINDOW));
+        long used = egressBytesInWindow(tenantId);
         if (used > ceiling) {
             throw new LicenseLimitExceededException("maxMonthlyEgressBytes", used, ceiling);
         }
+    }
+
+    /**
+     * The bytes sent to clients over the window {@link #requireWithinEgressLimit} measures — what a
+     * licence summary shows beside the ceiling, so the two can never be counted differently.
+     */
+    public long egressBytesInWindow(UUID tenantId) {
+        return usage.egressBytesSince(tenantId, Instant.now().minus(EGRESS_WINDOW));
     }
 
     /**

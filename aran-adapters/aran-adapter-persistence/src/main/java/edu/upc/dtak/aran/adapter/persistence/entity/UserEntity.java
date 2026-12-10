@@ -19,7 +19,7 @@ import lombok.Setter;
  * <p>Deliberately a separate type from the core domain record: the core stays
  * free of JPA annotations, and the adapter's mapper translates between the
  * two. {@code User} is <em>not</em> tenant-owned, so this entity carries no
- * {@code tenant_id} column and no tenant filter.
+ * {@code tenant_id} column.
  */
 @Entity
 @Table(name = "app_user")

@@ -16,8 +16,9 @@ import org.jspecify.annotations.NullMarked;
  *
  * <h2>Failures are not recoverable here</h2>
  *
- * <p>Every method throws {@link IdentityProviderException} on failure rather than returning a
- * status. User creation is transactional: the caller provisions the account first and commits
+ * <p>Every method throws on failure rather than returning a status: {@link IdentityProviderException}
+ * for an answer the provider gave or a request it could not be sent, and
+ * {@code DependencyUnavailableException} when the provider could not be reached at all. User creation is transactional: the caller provisions the account first and commits
  * Aran's row second, so a failure here must abort the whole operation rather than leave a user who
  * exists in one system and not the other. A user who cannot authenticate has not been created in
  * any useful sense.
@@ -29,7 +30,8 @@ public interface IdentityProviderPort {
      * Create an account and return its subject — the stable identifier Aran stores on
      * {@link User#subject()} and later authenticates by.
      *
-     * @throws IdentityProviderException if the account exists, or the provider is unreachable
+     * @throws IdentityProviderException if the account exists or the provider refuses it; a
+     *         provider that cannot be reached throws {@code DependencyUnavailableException}
      */
     String createUser(String username, String email, String displayName);
 

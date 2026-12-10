@@ -7,6 +7,7 @@ import org.apache.calcite.avatica.MissingResultsException;
 import org.apache.calcite.avatica.NoSuchStatementException;
 import org.apache.calcite.avatica.QueryState;
 import org.apache.calcite.avatica.remote.TypedValue;
+import edu.upc.dtak.aran.core.service.QueryFailedException;
 import org.jspecify.annotations.NullMarked;
 
 import java.util.ArrayList;
@@ -18,10 +19,11 @@ import java.util.concurrent.atomic.AtomicInteger;
  * and every write path.
  *
  * <p>{@code Meta} is a forty-method interface because it mirrors {@code DatabaseMetaData}. Aran
- * answers five of those questions — catalogs, schemas, table types, tables, columns — and has no
- * stored procedures, no foreign keys it exposes to JDBC, no indexes and no UDTs. Rather than
- * scatter thirty near-identical stubs through {@link AranMeta}, they live here so the subclass
- * contains only behaviour that is actually Aran's.
+ * answers seven of those questions — catalogs, schemas, table types, tables, columns, and
+ * imported and exported keys (the sources tier's accepted joins) — and has no stored procedures,
+ * no primary keys, no indexes and no UDTs. Rather than scatter thirty near-identical stubs
+ * through {@link AranMeta}, they live here so the subclass contains only behaviour that is
+ * actually Aran's.
  *
  * <p>An unanswerable question returns an <em>empty result set</em> rather than throwing. A JDBC
  * client calls a dozen of these on connect to decide what it can offer the user; throwing turns a
@@ -192,8 +194,11 @@ abstract class ReadOnlyMeta implements Meta {
     @Override public void rollback(ConnectionHandle ch) {
     }
 
-    protected static UnsupportedOperationException readOnly() {
-        return new UnsupportedOperationException(
+    /** The code of a statement this endpoint does not run: a write, or a prepared statement. */
+    static final String UNSUPPORTED_STATEMENT = "UNSUPPORTED_STATEMENT";
+
+    protected static QueryFailedException readOnly() {
+        return new QueryFailedException(UNSUPPORTED_STATEMENT,
                 "Aran's JDBC endpoint is read-only: it runs OQL queries. "
                         + "Data belongs to the underlying sources and is not writable through the "
                         + "integrated schema.");

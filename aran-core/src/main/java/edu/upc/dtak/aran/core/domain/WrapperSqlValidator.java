@@ -10,6 +10,7 @@ import org.apache.calcite.sql.SqlSelect;
 import org.apache.calcite.sql.parser.SqlParseException;
 import org.apache.calcite.sql.parser.SqlParser;
 import org.apache.calcite.sql.util.SqlBasicVisitor;
+import org.jspecify.annotations.Nullable;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -54,6 +55,11 @@ public class WrapperSqlValidator {
             // losing race against DuckDB's function surface (json_execute_serialized_sql and the
             // parquet-metadata readers were the misses the sec-hardening review found).
             "QUERY", "QUERY_TABLE", "JSON_EXECUTE_SERIALIZED_SQL",
+            // A scalar function, so the structural screen does not see it: it BINDS the SQL in
+            // its string argument, a reader in that string sniffs its file while binding, and
+            // the binder's error returns a line of the file as "candidate" column names. On a
+            // statement over a live source there is no filesystem lockdown behind this screen.
+            "JSON_SERIALIZE_PLAN",
             "PARQUET_FILE_METADATA", "PARQUET_FULL_METADATA", "PARQUET_KV_METADATA",
             "PARQUET_BLOOM_PROBE", "WHICH_SECRET", "COPY_DATABASE", "IMPORT_DATABASE");
 
@@ -128,6 +134,120 @@ public class WrapperSqlValidator {
             "sqlite_master", "sqlite_schema", "sqlite_temp_master", "sqlite_temp_schema");
 
     /**
+     * Screens a denial-constraint expression before it is persisted or measured, and returns the
+     * reason, or {@code null} when it is acceptable — the one screen for the query engine's
+     * {@code validate-constraint} and {@code constraint-impact} and for discovered candidates.
+     *
+     * <p>A constraint is not evaluated in isolation: {@code DuckDbExecutor.buildDdl} splices it
+     * verbatim into the {@code WHERE} clause of three view definitions per class
+     * ({@code u_}, {@code int_}, {@code q_}), and those views are what every query then reads.
+     * The expression is therefore user-supplied SQL executing inside the engine, and it needs the
+     * same screen wrapper SQL gets.
+     *
+     * <p>It did not have one. The only guard was the punctuation check below, which blocks
+     * statement chaining and says nothing about what a single predicate may call. So
+     * <pre>{@code name <> (SELECT col FROM read_csv_auto('/etc/passwd') LIMIT 1)}</pre>
+     * passed validation, reached the view body, and DuckDB executed it — an arbitrary server-file
+     * read, and with {@code postgres_scan} pointed at Aran's own database, a cross-tenant read.
+     * It leaks through row counts one predicate at a time rather than returning bytes directly,
+     * which makes it slow, not safe. {@code ConstraintInjectionTest} demonstrates it working.
+     *
+     * <p>This is the safety half only. {@code validate-constraint} follows it with an EXPLAIN that
+     * catches malformed expressions and unknown columns, but a {@code read_csv_auto} call is
+     * perfectly well-formed SQL — it EXPLAINs clean. Only a function screen rejects it.
+     */
+    public static @Nullable String rejectUnsafeConstraintExpression(String expression) {
+        if (expression.isBlank()) {
+            return "Constraint expression is empty.";
+        }
+        if (expression.contains(";") || expression.contains("--") || expression.contains("/*")) {
+            return "Constraint may not contain ';', '--' or '/*'.";
+        }
+        String forbidden = findForbiddenConstruct(expression);
+        if (forbidden != null) {
+            return "Forbidden construct — " + forbidden
+                    + ". A constraint may only reference the class's own columns.";
+        }
+        // A subquery is well-formed SQL that EXPLAINs clean over an empty probe and fails only on
+        // real rows: "title = (SELECT 1)" was accepted, enforced, and then broke every query on
+        // the class with a conversion error that did not name the rule.
+        if (containsSubquery(expression)) {
+            return "Forbidden construct — a subquery"
+                    + ". A constraint may only reference the class's own columns.";
+        }
+        // The planner parses an enforced constraint with Calcite to reason with it, and Calcite
+        // reads // as a comment: "year > 2000 // 1 OR year < 0" would be enforced whole by the
+        // engine and known to the planner as "year > 2000", which then proves rows away.
+        if (usesDoubleSlash(expression)) {
+            return "Constraint may not use '//': the planner reads it as a comment, the engine"
+                    + " as integer division.";
+        }
+        return null;
+    }
+
+    /**
+     * Whether {@code sql}, which already passed the token screen, holds a subquery: a
+     * {@code SELECT} anywhere outside quotes, or a bracket that opens with one of DuckDB's other
+     * query forms — {@code (FROM t)}, {@code (VALUES …)}, {@code (TABLE t)}, {@code (PIVOT …)} —
+     * which are subqueries with no {@code SELECT} in them.
+     */
+    private static boolean containsSubquery(String sql) {
+        List<Token> tokens = tokenize(sql).tokens();
+        for (int i = 0; i < tokens.size(); i++) {
+            Token token = tokens.get(i);
+            if (token.isKeyword(SELECT_KEYWORD)) {
+                return true;
+            }
+            if (token.isOpener() && i + 1 < tokens.size() && startsQuery(tokens, i + 1)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static final Set<String> SELECT_KEYWORD = Set.of("SELECT");
+
+    /**
+     * Whether the token at {@code i}, right after an opening bracket, starts a query. {@code VALUES}
+     * does only before its row list's {@code (}: a column called {@code values} is a plain
+     * reference, and {@code abs(values) >= 0} is a rule a check must not refuse as a subquery.
+     */
+    private static boolean startsQuery(List<Token> tokens, int i) {
+        if (tokens.get(i).isKeyword(VALUES_KEYWORD)) {
+            return i + 1 < tokens.size() && tokens.get(i + 1).isOpener();
+        }
+        return tokens.get(i).isKeyword(QUERY_STARTS);
+    }
+
+    private static final Set<String> VALUES_KEYWORD = Set.of("VALUES");
+
+    /**
+     * DuckDB's pivot statements, whose source is a table reference; see {@link Frame#pivot}.
+     * Declared before {@link #QUERY_STARTS}, which is built from it in declaration order.
+     */
+    private static final Set<String> PIVOT_KEYWORDS = Set.of(
+            "PIVOT", "UNPIVOT", "PIVOT_WIDER", "PIVOT_LONGER");
+
+    /**
+     * Words other than {@code SELECT} and {@code VALUES} that start a query in DuckDB, every pivot
+     * spelling included ({@code PIVOT_WIDER} and {@code PIVOT_LONGER} are subqueries too, and one
+     * that pivots on values read from the data cannot stand in a view). Read only right after an
+     * opening bracket, where no expression starts with one; this also refuses
+     * {@code trim(FROM x)}, whose plain {@code trim(x)} is the same call.
+     */
+    private static final Set<String> QUERY_STARTS = java.util.stream.Stream.concat(
+                    java.util.stream.Stream.of(
+                            "FROM", "TABLE", "WITH", "SUMMARIZE", "DESCRIBE", "DESC", "SHOW"),
+                    PIVOT_KEYWORDS.stream())
+            .collect(java.util.stream.Collectors.toUnmodifiableSet());
+
+    /** Whether {@code sql}, which already passed the token screen, uses {@code //} outside quotes. */
+    private static boolean usesDoubleSlash(String sql) {
+        return tokenize(sql).tokens().stream()
+                .anyMatch(t -> t.kind() == Kind.PUNCT && t.text().equals("//"));
+    }
+
+    /**
      * Screens arbitrary SQL for a construct that reaches outside the integrated views, and
      * returns a human-readable reason, or {@code null} when the statement is clean.
      *
@@ -158,10 +278,20 @@ public class WrapperSqlValidator {
      * position is where a <em>quoted identifier</em> or a dotted name is a file read
      * ({@code FROM "/etc/passwd.csv"}, {@code FROM data.csv}): DuckDB offers any table name it
      * cannot resolve to its replacement scans, so the name itself is screened there too.
+     *
+     * <p>Before either, the text must lex the way DuckDB lexes it: a {@code $} outside the
+     * placeholder, a character outside ASCII outside quotes, a number running into a name, an
+     * unclosed quote or comment, the placeholder inside quotes or a comment, and an unbalanced
+     * bracket are each refused, because the screen could otherwise read a string or a comment
+     * where the engine reads code.
      */
     public static String findForbiddenConstruct(String sql) {
         if (sql == null) return null;
-        List<Token> tokens = tokenize(sql);
+        Lexed lexed = tokenize(sql);
+        if (lexed.refusal() != null) {
+            return lexed.refusal();
+        }
+        List<Token> tokens = lexed.tokens();
 
         for (int i = 0; i < tokens.size(); i++) {
             Token token = tokens.get(i);
@@ -458,10 +588,6 @@ public class WrapperSqlValidator {
     private static final Set<String> TABLE_REF_INTRODUCERS = Set.of(
             "FROM", "JOIN", "TABLE", "SUMMARIZE", "DESCRIBE", "SHOW");
 
-    /** DuckDB's pivot statements, whose source is a table reference; see {@link Frame#pivot}. */
-    private static final Set<String> PIVOT_KEYWORDS = Set.of(
-            "PIVOT", "UNPIVOT", "PIVOT_WIDER", "PIVOT_LONGER");
-
     /**
      * Every identifier the statement mentions, lower-cased — quoted and bare alike, with a quoted
      * identifier's surrounding quotes stripped and its {@code ""} escapes undone.
@@ -484,9 +610,38 @@ public class WrapperSqlValidator {
             return Set.of();
         }
         Set<String> out = new java.util.LinkedHashSet<>();
-        for (Token token : tokenize(sql)) {
+        // A refused text keeps the identifiers read before the refusal; validate refuses the
+        // text itself, so this answer is never what lets it through.
+        for (Token token : tokenize(sql).tokens()) {
             if (token.kind() == Kind.IDENT) {
                 out.add(token.text().toLowerCase(Locale.ROOT));
+            }
+        }
+        return out;
+    }
+
+    /**
+     * The lower-cased names {@code sql} calls: every identifier right before {@code (}, quoted or
+     * not (as the call screen reads a call), and every identifier in {@code bareCalls}, quoted or
+     * not — SQL's {@code current_date} and its kin are calls written without brackets, and DuckDB
+     * reads {@code "current_date"} as the call too when no column has that name. A string is not a
+     * call, nor is anything in a comment, nor a column named like a bracketed call ({@code now}).
+     *
+     * <p>Exists for the wrapper-output cache, which must not freeze a wrapper whose rows depend on
+     * the clock: {@link #identifierTokens} would also count a column called {@code now}.
+     */
+    public static Set<String> calledNames(String sql, Set<String> bareCalls) {
+        Set<String> out = new java.util.LinkedHashSet<>();
+        List<Token> tokens = tokenize(sql).tokens();
+        for (int i = 0; i < tokens.size(); i++) {
+            Token token = tokens.get(i);
+            if (token.kind() != Kind.IDENT) {
+                continue;
+            }
+            String name = token.text().toLowerCase(Locale.ROOT);
+            boolean called = i + 1 < tokens.size() && tokens.get(i + 1).isPunct('(');
+            if (called || bareCalls.contains(name)) {
+                out.add(name);
             }
         }
         return out;
@@ -514,11 +669,20 @@ public class WrapperSqlValidator {
     // ── tokenizer ────────────────────────────────────────────────────────────────────────
     //
     // A screen that disagrees with the engine about where a string literal ends is not a
-    // screen. DuckDB accepts four literal syntaxes and two comment syntaxes, and every one of
+    // screen. DuckDB accepts several literal syntaxes and two comment syntaxes, and every one of
     // them was a working bypass of the regex this replaced: '…', E'…' (backslash escapes),
     // $$…$$ and $tag$…$tag$, plus -- and /* */ between a function name and its parenthesis.
+    //
+    // The tokenizer therefore fails closed: where it cannot be sure it reads the text as DuckDB
+    // does, it refuses the text instead of guessing (see Lexed). DuckDbLexingTest pins each
+    // assumption below to the engine itself.
 
     private enum Kind { IDENT, STRING, PUNCT, OTHER }
+
+    /** The tokens, and the reason the text was refused before it was fully read, if it was. */
+    private record Lexed(List<Token> tokens, @Nullable String refusal) {}
+
+    private static final String PLACEHOLDER = "${SNAPSHOT}";
 
     /**
      * {@code quoted} is set only on a double-quoted identifier. A quoted name is the same function
@@ -553,19 +717,27 @@ public class WrapperSqlValidator {
         }
     }
 
-    private static List<Token> tokenize(String sql) {
+    private static Lexed tokenize(String sql) {
         List<Token> out = new ArrayList<>();
+        java.util.ArrayDeque<Character> open = new java.util.ArrayDeque<>();
         int i = 0;
         int n = sql.length();
         while (i < n) {
             char c = sql.charAt(i);
 
-            if (Character.isWhitespace(c)) {
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f') {
+                // DuckDB's whitespace exactly. Java's isWhitespace also takes vertical tab and the
+                // Unicode separators, some of which DuckDB reads as part of a name instead.
                 i++;
             } else if (c == '-' && i + 1 < n && sql.charAt(i + 1) == '-') {
-                while (i < n && sql.charAt(i) != '\n') i++;
+                // A carriage return ends the comment too: reading on to the next \n hid the text
+                // the engine executes after a lone \r.
+                int start = i;
+                while (i < n && sql.charAt(i) != '\n' && sql.charAt(i) != '\r') i++;
+                if (sql.substring(start, i).contains(PLACEHOLDER)) return placeholderInside(out);
             } else if (c == '/' && i + 1 < n && sql.charAt(i + 1) == '*') {
                 // Nested, as Postgres and DuckDB both allow: /* a /* b */ c */ is one comment.
+                int start = i;
                 int nesting = 0;
                 while (i < n) {
                     if (sql.charAt(i) == '/' && i + 1 < n && sql.charAt(i + 1) == '*') {
@@ -579,47 +751,183 @@ public class WrapperSqlValidator {
                         i++;
                     }
                 }
+                if (nesting != 0) return new Lexed(out, "a comment that is never closed");
+                if (sql.substring(start, i).contains(PLACEHOLDER)) return placeholderInside(out);
             } else if (c == '\'') {
-                i = consumeQuoted(sql, i, '\'', false);
+                int end = consumeQuoted(sql, i, '\'', false);
+                if (end < 0) return unterminated(out, "string");
+                if (sql.substring(i, end).contains(PLACEHOLDER)) return placeholderInside(out);
+                if (followsString(out)) return continuedString(out);
+                i = end;
                 out.add(new Token(Kind.STRING, ""));
             } else if ((c == 'E' || c == 'e') && i + 1 < n && sql.charAt(i + 1) == '\'') {
                 // E'…' honours backslash escapes, so E'\'' is one literal, not two.
-                i = consumeQuoted(sql, i + 1, '\'', true);
+                int end = consumeQuoted(sql, i + 1, '\'', true);
+                if (end < 0) return unterminated(out, "string");
+                if (sql.substring(i, end).contains(PLACEHOLDER)) return placeholderInside(out);
+                if (followsString(out)) return continuedString(out);
+                i = end;
+                out.add(new Token(Kind.STRING, ""));
+            } else if ((c == 'X' || c == 'x' || c == 'B' || c == 'b')
+                    && i + 1 < n && sql.charAt(i + 1) == '\'') {
+                // A bit-string literal ends at its first quote: '' is not an escape inside one.
+                int close = sql.indexOf('\'', i + 2);
+                if (close < 0) return unterminated(out, "string");
+                if (sql.substring(i, close).contains(PLACEHOLDER)) return placeholderInside(out);
+                if (followsString(out)) return continuedString(out);
+                i = close + 1;
                 out.add(new Token(Kind.STRING, ""));
             } else if ((c == 'U' || c == 'u') && i + 2 < n
                     && sql.charAt(i + 1) == '&' && sql.charAt(i + 2) == '\'') {
-                i = consumeQuoted(sql, i + 2, '\'', false);
-                out.add(new Token(Kind.STRING, ""));
-            } else if (c == '$' && dollarTagEnd(sql, i) > 0) {
-                int tagEnd = dollarTagEnd(sql, i);
-                String tag = sql.substring(i, tagEnd);
-                int close = sql.indexOf(tag, tagEnd);
-                i = close < 0 ? n : close + tag.length();
+                int end = consumeQuoted(sql, i + 2, '\'', false);
+                if (end < 0) return unterminated(out, "string");
+                if (sql.substring(i, end).contains(PLACEHOLDER)) return placeholderInside(out);
+                if (followsString(out)) return continuedString(out);
+                i = end;
                 out.add(new Token(Kind.STRING, ""));
             } else if (c == '"') {
-                int start = i + 1;
-                i = consumeQuoted(sql, i, '"', false);
+                int end = consumeQuoted(sql, i, '"', false);
+                if (end < 0) return unterminated(out, "quoted name");
                 // Strip the surrounding quotes and undo the "" escape: a quoted identifier is
                 // the same function name as a bare one, which is the whole point of quoting it.
-                String raw = sql.substring(start, Math.max(start, i - 1));
+                String raw = sql.substring(i + 1, end - 1);
+                if (raw.contains(PLACEHOLDER)) return placeholderInside(out);
+                i = end;
                 out.add(new Token(Kind.IDENT, raw.replace("\"\"", "\""), true));
-            } else if (Character.isLetter(c) || c == '_') {
+            } else if (isAsciiLetter(c) || c == '_') {
                 int start = i;
-                while (i < n && (Character.isLetterOrDigit(sql.charAt(i)) || sql.charAt(i) == '_')) i++;
+                while (i < n && (isAsciiLetter(sql.charAt(i)) || isAsciiDigit(sql.charAt(i))
+                        || sql.charAt(i) == '_')) i++;
+                // A '$' or a non-ASCII character right after the name is refused by the branches
+                // below on the next turn of the loop: DuckDB would read either as part of the name.
                 out.add(new Token(Kind.IDENT, sql.substring(start, i)));
-            } else if (Character.isDigit(c)) {
+            } else if (isAsciiDigit(c)
+                    || (c == '.' && i + 1 < n && isAsciiDigit(sql.charAt(i + 1)))) {
+                // A dot followed by a digit starts a number, as it does in DuckDB: x.11.e1 is
+                // x, .11, '.', e1 there, not x, '.', 11.e1.
                 int start = i;
-                while (i < n && (Character.isLetterOrDigit(sql.charAt(i)) || sql.charAt(i) == '.')) i++;
+                i = digitRun(sql, i);
+                if (i < n && sql.charAt(i) == '.') {
+                    i = digitRun(sql, i + 1);
+                }
+                if (i + 1 < n && (sql.charAt(i) == 'e' || sql.charAt(i) == 'E')) {
+                    int j = i + 1;
+                    if (sql.charAt(j) == '+' || sql.charAt(j) == '-') j++;
+                    if (j < n && isAsciiDigit(sql.charAt(j))) i = digitRun(sql, j);
+                }
+                if (i < n && (isAsciiLetter(sql.charAt(i)) || sql.charAt(i) == '_'
+                        || sql.charAt(i) == '$' || sql.charAt(i) > 0x7F)) {
+                    // DuckDB ends the number here and reads the rest as a name (1FROM is
+                    // 1 FROM, 0x1F is 0 AS x1F); swallowing it into the number hid a keyword.
+                    return new Lexed(out, "a number runs into a name: "
+                            + sql.substring(start, Math.min(n, i + 1)));
+                }
                 out.add(new Token(Kind.OTHER, sql.substring(start, i)));
+            } else if (c == '$') {
+                if (!sql.startsWith(PLACEHOLDER, i)) {
+                    // Dollar quoting, $1 parameters and a '$' inside a name (c$x$ is one
+                    // identifier to DuckDB) are each read differently by a screen that does not
+                    // implement them exactly; none is needed, so all are refused.
+                    return new Lexed(out, "'$' may appear only in the " + PLACEHOLDER
+                            + " placeholder or inside quotes");
+                }
+                out.add(new Token(Kind.PUNCT, "$"));
+                i++;
+            } else if (c == ';') {
+                // Every caller screens one statement. A ';' outside quotes is where a second one
+                // starts, and the wrapper parser does not always see it: it reads // as a line
+                // comment where DuckDB reads integer division, so a statement after "// 1 ;"
+                // passed validate and ran when the wrapper's view was created.
+                return new Lexed(out, "';' may appear only inside quotes: one statement only");
+            } else if (c == '?' && i + 1 < n && isAsciiDigit(sql.charAt(i + 1))) {
+                // DuckDB reads ?1 as a numbered parameter, which the screen does not model.
+                return new Lexed(out, "a numbered parameter such as ?1 is not accepted");
+            } else if ((c < 0x20 && c != '\t' && c != '\n' && c != '\r' && c != '\f') || c == 0x7F) {
+                // DuckDB stops reading at a NUL and refuses the other control characters, so the
+                // screen would check text the engine never reads.
+                return new Lexed(out, "a control character may appear only inside quotes"
+                        + " or a comment");
+            } else if (c > 0x7F) {
+                // DuckDB reads some non-ASCII characters as spaces and the rest as part of a name;
+                // which is which cannot be screened safely, and a quoted name needs neither.
+                return new Lexed(out, "a character outside ASCII may appear only inside quotes"
+                        + " or a comment");
+            } else if (c == '/' && i + 1 < n && sql.charAt(i + 1) == '/') {
+                // Integer division to DuckDB; one token so validate can see it (see there).
+                out.add(new Token(Kind.PUNCT, "//"));
+                i += 2;
             } else {
-                out.add(new Token(Kind.PUNCT, String.valueOf(c)));
+                Token token = new Token(Kind.PUNCT, String.valueOf(c));
+                if (token.isOpener()) {
+                    open.push(c);
+                } else if (token.isCloser()) {
+                    // An unmatched closer lets client text end a bracket the server opened
+                    // around it, e.g. the COPY ( … ) TO '<file>' a statement is written into.
+                    char expected = c == ')' ? '(' : c == ']' ? '[' : '{';
+                    if (open.isEmpty() || open.pop() != expected) {
+                        return new Lexed(out, "a closing bracket '" + c + "' has no opening bracket");
+                    }
+                }
+                out.add(token);
                 i++;
             }
         }
-        return out;
+        if (!open.isEmpty()) {
+            return new Lexed(out, "a bracket '" + open.peek() + "' is never closed");
+        }
+        return new Lexed(out, null);
     }
 
-    /** Consumes a quoted run starting at {@code start}, returning the index just past its close. */
+    private static boolean followsString(List<Token> out) {
+        return !out.isEmpty() && out.get(out.size() - 1).kind() == Kind.STRING;
+    }
+
+    /**
+     * DuckDB joins two string literals separated by a newline into one, and a continued segment
+     * of an E'…' string keeps its backslash escapes, so e'a'&lt;newline&gt;''…' is still open where
+     * this screen has closed it. Two literals in a row are a syntax error on one line, so only
+     * the continuation is lost.
+     */
+    private static Lexed continuedString(List<Token> out) {
+        return new Lexed(out, "two string literals in a row; write them as one");
+    }
+
+    private static Lexed unterminated(List<Token> out, String what) {
+        return new Lexed(out, "a quoted " + what + " that is never closed");
+    }
+
+    /**
+     * The placeholder is substituted as text before DuckDB sees the statement, so inside a
+     * literal or a comment it would move the quote boundaries this screen has already read.
+     */
+    private static Lexed placeholderInside(List<Token> out) {
+        return new Lexed(out, "the " + PLACEHOLDER
+                + " placeholder cannot appear inside quotes or a comment");
+    }
+
+    private static boolean isAsciiLetter(char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    }
+
+    private static boolean isAsciiDigit(char c) {
+        return c >= '0' && c <= '9';
+    }
+
+    /** Index just past a run of digits in which a single '_' may sit between two digits. */
+    private static int digitRun(String sql, int i) {
+        int n = sql.length();
+        while (i < n && (isAsciiDigit(sql.charAt(i))
+                || (sql.charAt(i) == '_' && i > 0 && isAsciiDigit(sql.charAt(i - 1))
+                    && i + 1 < n && isAsciiDigit(sql.charAt(i + 1))))) {
+            i++;
+        }
+        return i;
+    }
+
+    /**
+     * Consumes a quoted run starting at {@code start}, returning the index just past its close,
+     * or -1 when it is never closed.
+     */
     private static int consumeQuoted(String sql, int start, char quote, boolean backslashEscapes) {
         int i = start + 1;
         int n = sql.length();
@@ -637,19 +945,7 @@ public class WrapperSqlValidator {
                 i++;
             }
         }
-        return n;                    // unterminated: treat the rest as part of the literal
-    }
-
-    /**
-     * If a dollar-quote tag opens at {@code i}, the index just past its opening {@code $}.
-     * {@code $$} and {@code $tag$} are literals; {@code $1} is a bind parameter and is not.
-     */
-    private static int dollarTagEnd(String sql, int i) {
-        int j = i + 1;
-        while (j < sql.length() && (Character.isLetterOrDigit(sql.charAt(j)) || sql.charAt(j) == '_')) {
-            j++;
-        }
-        return j < sql.length() && sql.charAt(j) == '$' ? j + 1 : -1;
+        return -1;
     }
 
     /**
@@ -718,6 +1014,12 @@ public class WrapperSqlValidator {
         String forbidden = findForbiddenConstruct(wrapperSql);
         if (forbidden != null) {
             throw new IllegalArgumentException("Forbidden construct in wrapper SQL: " + forbidden);
+        }
+        // Calcite reads // as a line comment and DuckDB as integer division, so the checks below
+        // would judge a different text from the one the engine runs.
+        if (usesDoubleSlash(wrapperSql)) {
+            throw new IllegalArgumentException("Wrapper SQL may not use '//': the wrapper parser"
+                    + " reads it as a comment, the engine as integer division");
         }
 
         // Replace the placeholder with a valid SQL identifier to allow parsing

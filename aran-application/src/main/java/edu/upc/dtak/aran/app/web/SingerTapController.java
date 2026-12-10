@@ -1,5 +1,7 @@
 package edu.upc.dtak.aran.app.web;
 
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.tags.Tag;
 import edu.upc.dtak.aran.core.source.SingerTapCatalog;
 import java.util.List;
 import java.util.Set;
@@ -16,6 +18,7 @@ import org.springframework.web.bind.annotation.RestController;
  * configuration a user cannot change, and this endpoint is the read-only view of the part they
  * legitimately need: what exists, and which settings it wants.
  */
+@Tag(name = "Repositories")
 @RestController
 @RequestMapping("/api/singer-taps")
 public class SingerTapController {
@@ -30,6 +33,7 @@ public class SingerTapController {
      * The allowed taps. Empty when the deployment has configured none, which is the default and
      * means the feature is off — the form should say so rather than show an empty dropdown.
      */
+    @Operation(operationId = "listSingerTaps")
     @GetMapping
     public List<SingerTapResponse> listTaps() {
         return catalog.all().stream()

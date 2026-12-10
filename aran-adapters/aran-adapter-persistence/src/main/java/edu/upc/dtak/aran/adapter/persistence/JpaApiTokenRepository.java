@@ -18,8 +18,7 @@ import java.util.UUID;
 /**
  * JPA-backed {@link ApiTokenRepository}.
  *
- * <p>Tenant scoping is explicit in every finder, as elsewhere in this package, because the shared
- * {@code tenantFilter} is not consulted on a load by primary key. The one exception is
+ * <p>Tenant scoping is explicit in every finder, as elsewhere in this package. The one exception is
  * {@link #findByTokenHash}, which runs during authentication before a tenant is known — the token
  * establishes it.
  */
@@ -35,7 +34,7 @@ class JpaApiTokenRepository implements ApiTokenRepository {
 
     @Override
     public ApiToken save(TenantContext tenant, ApiToken token) {
-        UUID tenantId = UUID.fromString(tenant.value());
+        UUID tenantId = tenant.uuid();
         if (!token.tenantId().equals(tenantId)) {
             throw new IllegalArgumentException(
                     "API token tenant ID does not match the transactional tenant context");
@@ -61,19 +60,19 @@ class JpaApiTokenRepository implements ApiTokenRepository {
     @Override
     public List<ApiToken> findByUser(TenantContext tenant, UUID userId) {
         return jpa.findAllByTenantIdAndUserIdOrderByCreatedAtDesc(
-                        UUID.fromString(tenant.value()), userId)
+                        tenant.uuid(), userId)
                 .stream().map(this::toDomain).toList();
     }
 
     @Override
     public List<ApiToken> findByTenant(TenantContext tenant) {
-        return jpa.findAllByTenantIdOrderByCreatedAtDesc(UUID.fromString(tenant.value()))
+        return jpa.findAllByTenantIdOrderByCreatedAtDesc(tenant.uuid())
                 .stream().map(this::toDomain).toList();
     }
 
     @Override
     public Optional<ApiToken> findById(TenantContext tenant, UUID id) {
-        return jpa.findByIdAndTenantId(id, UUID.fromString(tenant.value())).map(this::toDomain);
+        return jpa.findByIdAndTenantId(id, tenant.uuid()).map(this::toDomain);
     }
 
     @Override

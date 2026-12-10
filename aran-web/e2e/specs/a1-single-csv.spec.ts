@@ -53,15 +53,17 @@ test('one CSV source: register, bootstrap, enrol, and preview it', async ({
     const rows = await datasets.previewRows('acm');
     expect(rows.headers).toContain('title');
 
-    // PRODUCT FINDING F11: the raw preview
-    // endpoint hardcodes a 5-row cap for CSV content
-    // (DatasetService.previewRawDataset), with no truncation indicator —
-    // unlike its own JSON branch, which shows "... (truncated)" past a
-    // (different, 20-line) cap. acm_papers.csv has ten rows
-    // (EXPECTED.acmTitles), so this can only ever show the file's first five,
-    // never all ten. This is NOT the R7 concern (a plan-era row count) — it's
-    // a literal describing genuine app truncation behaviour, asserted honestly
-    // so this test goes red, on purpose, the day the cap changes.
+    // PRODUCT FINDING F11: the raw preview reads CSV
+    // through DuckDB capped at 5 rows (DatasetPreviewer.CSV_PREVIEW_ROWS), and
+    // since J2-F29 it says so — the response carries rowLimit/truncated and the
+    // tab captions "First 5 rows of the snapshot taken <date> — it has more." (JSON
+    // is tabulated the same way at 20; a JSON document DuckDB cannot tabulate
+    // comes back as 20 text lines and is captioned as lines.) acm_papers.csv
+    // has ten rows (EXPECTED.acmTitles), so this can only ever show the file's
+    // first five, never all ten. This is NOT the R7 concern (a plan-era row
+    // count) — it's a literal describing genuine app truncation behaviour,
+    // asserted honestly so this test goes red, on purpose, the day the cap
+    // changes.
     const titles = rows.column('title');
     expect(titles).toHaveLength(5);
     expect(new Set(titles).size).toBe(5); // five distinct rows, not five copies of one

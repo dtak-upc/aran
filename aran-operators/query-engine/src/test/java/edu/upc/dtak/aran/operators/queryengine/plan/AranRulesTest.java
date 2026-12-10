@@ -1,6 +1,7 @@
 package edu.upc.dtak.aran.operators.queryengine.plan;
 
 import edu.upc.dtak.aran.core.domain.ColumnProfile;
+import edu.upc.dtak.aran.core.domain.ColumnProfiles;
 import edu.upc.dtak.aran.operators.queryengine.MappingCatalog;
 import edu.upc.dtak.aran.operators.queryengine.oql.OqlParser;
 import org.apache.calcite.adapter.enumerable.EnumerableConvention;
@@ -18,7 +19,6 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -55,16 +55,7 @@ class AranRulesTest {
     // ── Fixtures ─────────────────────────────────────────────────────────────
 
     private static ColumnProfile profile(String column, double uniqueness) {
-        return new ColumnProfile(
-                UUID.randomUUID(), UUID.randomUUID(), column, 0, "VARCHAR",
-                100L, null, uniqueness, 0.0,
-                0.0, 0L, 0L, 0.0, 0.0,
-                0.0, 0.0, 0.0, 0.0,
-                0, 0, 0.0,
-                0L, 0, 0, 0.0, 0.0,
-                null, null,
-                false, false,
-                List.of(), List.of());
+        return ColumnProfiles.column(column).cardinality(100L).uniqueness(uniqueness).build();
     }
 
     /**
@@ -156,20 +147,32 @@ class AranRulesTest {
     void theOnlyJoinRemovalRuleIsTheTierGatedAranRule() {
         // Phase 4B surfaces referential edges as Calcite referential constraints. Task 1 kept that
         // estimate-safe by ensuring nothing consumed them; Task 4 adds the one — and only — rule
-        // that does. This guard now pins that reality: exactly one join-removal rule is registered,
-        // AranJoinRemoveRule, and it refuses to fire on a HYPOTHESIS edge (the trust-tier spine,
-        // proved end to end by AranJoinRemoveRuleTest and the corpus differentials). No
-        // materialized-view rewrite — Calcite's other getReferentialConstraints consumer — and no
-        // semi-join rule is present, so no OTHER rule can act on an edge.
-        List<RelOptRule> all = new ArrayList<>(AranRules.LOGICAL);
-        all.addAll(AranRules.PHYSICAL);
-        List<String> names = all.stream().map(r -> r.getClass().getSimpleName()).toList();
+        // that does. This guard now pins that reality: with the opt-in on, exactly one
+        // join-removal rule is registered, AranJoinRemoveRule, and it refuses to fire on a
+        // HYPOTHESIS edge (the trust-tier spine, proved end to end by AranJoinRemoveRuleTest and
+        // the corpus differentials). No materialized-view rewrite — Calcite's other
+        // getReferentialConstraints consumer — and no semi-join rule is present, so no OTHER rule
+        // can act on an edge.
+        VolcanoPlanner planner = (VolcanoPlanner) lower(catalog(1, 2, true)).getCluster().getPlanner();
+        AranRules.install(planner, true);
+        List<String> names = planner.getRules().stream().map(r -> r.getClass().getSimpleName()).toList();
         assertThat(names)
                 .as("no MV rewrite and no semi-join rule may read a referential constraint")
                 .noneMatch(n -> n.contains("Materialized") || n.contains("SemiJoin"));
         assertThat(names.stream().filter(n -> n.contains("JoinRemove")).toList())
                 .as("the sole join-removal rule is the tier-gated Aran one")
                 .containsExactly("AranJoinRemoveRule");
+    }
+
+    @Test
+    @DisplayName("as shipped, no rule in the set removes a join: elimination is a deployment's opt-in")
+    void joinEliminationIsNotInstalledUnlessAskedFor() {
+        VolcanoPlanner planner = (VolcanoPlanner) lower(catalog(1, 2, true)).getCluster().getPlanner();
+        AranRules.install(planner, false);
+
+        assertThat(planner.getRules()).doesNotContain(AranRules.JOIN_ELIMINATION);
+        assertThat(AranRules.LOGICAL).doesNotContain(AranRules.JOIN_ELIMINATION);
+        assertThat(AranRules.STRUCTURAL).doesNotContain(AranRules.JOIN_ELIMINATION);
     }
 
     // ── Prerequisite 1: the planner is emptied ───────────────────────────────
@@ -195,7 +198,7 @@ class AranRulesTest {
     @DisplayName("install() leaves exactly the curated rules behind")
     void installCuratesTheRuleSet() {
         VolcanoPlanner planner = (VolcanoPlanner) lower(catalog(1, 2, true)).getCluster().getPlanner();
-        AranRules.install(planner);
+        AranRules.install(planner, false);
 
         assertThat(planner.getRules())
                 .hasSize(AranRules.LOGICAL.size() + AranRules.PHYSICAL.size());

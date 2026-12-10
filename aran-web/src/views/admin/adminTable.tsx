@@ -1,40 +1,6 @@
-import type { AdminTableState, SortDirection } from './useAdminTable'
+import type { AdminTableState } from './useAdminTable'
 
 /** The presentational half of the shared table behaviour. See `useAdminTable` for the rest. */
-
-/**
- * A sortable column header.
- *
- * `aria-sort` says the order the rows are really in (audit J7-F17: it said "ascending" for a
- * newest-first column), and the arrow agrees with it. The button names what a click will do, so a
- * screen reader hears "Joined, sorted descending — sort ascending" rather than only a label.
- */
-export function SortHeader({
-  label, column, state, align,
-}: {
-  label: string
-  column: string
-  state: { sort: string; direction: SortDirection; setSort: (k: string) => void }
-  align?: 'num'
-}) {
-  const active = state.sort === column
-  const next = active && state.direction === 'ascending' ? 'descending' : 'ascending'
-  return (
-    <th scope="col" className={align} aria-sort={active ? state.direction : 'none'}>
-      <button
-        type="button"
-        className="admin-sort"
-        onClick={() => state.setSort(column)}
-        title={active ? `Sorted ${state.direction} — click to sort ${next}` : `Sort by ${label}`}
-      >
-        {label}
-        <span aria-hidden="true" className={active ? 'is-active' : ''}>
-          {active && state.direction === 'ascending' ? '▴' : '▾'}
-        </span>
-      </button>
-    </th>
-  )
-}
 
 /**
  * The search box and the count above a table.

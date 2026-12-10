@@ -7,9 +7,9 @@ import edu.upc.dtak.aran.core.domain.IntegrationModel;
 import edu.upc.dtak.aran.core.domain.ModelSource;
 import edu.upc.dtak.aran.core.fake.FakeGraphStore;
 import edu.upc.dtak.aran.core.fake.InMemoryIntegrationModelRepository;
+import edu.upc.dtak.aran.core.fake.StubOperator;
 import edu.upc.dtak.aran.core.operator.Operator;
 import edu.upc.dtak.aran.core.operator.OperatorOrchestrator;
-import edu.upc.dtak.aran.core.operator.OperatorRequest;
 import edu.upc.dtak.aran.core.operator.OperatorResult;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
 import java.util.ArrayDeque;
@@ -18,6 +18,11 @@ import java.util.Deque;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import org.apache.jena.rdf.model.Model;
+import org.apache.jena.rdf.model.ModelFactory;
+import org.apache.jena.rdf.model.Resource;
+import org.apache.jena.vocabulary.RDF;
+import org.apache.jena.vocabulary.RDFS;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -49,35 +54,27 @@ class IntegrationModelServiceWrapperVerdictRefreshTest {
     private String compiledClassWrappers;
 
     private Operator queryEngineStub() {
-        return new Operator() {
-            @Override public String getOperatorId() { return "query-engine"; }
-            @Override public String getDisplayName() { return "verify stub"; }
-            @Override public OperatorResult execute(OperatorRequest req) {
-                if (!"verify-wrapper".equals(req.operation())) {
-                    return OperatorResult.failure("UNSUPPORTED", req.operation());
-                }
-                verifiedClassIris.add(req.parameters().get("classIri"));
-                Map<String, String> v = verdicts.poll();
-                if (v == null) {
-                    return OperatorResult.success(Map.of("status", "EXPANDED", "reason", ""));
-                }
-                return OperatorResult.success(v);
+        return StubOperator.of("query-engine", req -> {
+            if (!"verify-wrapper".equals(req.operation())) {
+                return OperatorResult.failure("UNSUPPORTED", req.operation());
             }
-        };
+            verifiedClassIris.add(req.parameters().get("classIri"));
+            Map<String, String> v = verdicts.poll();
+            if (v == null) {
+                return OperatorResult.success(Map.of("status", "EXPANDED", "reason", ""));
+            }
+            return OperatorResult.success(v);
+        });
     }
 
     private Operator compileStub() {
-        return new Operator() {
-            @Override public String getOperatorId() { return "schema-integration"; }
-            @Override public String getDisplayName() { return "compile stub"; }
-            @Override public OperatorResult execute(OperatorRequest req) {
-                compiledClassWrappers = req.parameters().get("classWrappers");
-                return OperatorResult.success(Map.of(
-                        "draftVersionId", UUID.randomUUID().toString(),
-                        "appliedMappingIds", "",
-                        "deferredMappingIds", ""));
-            }
-        };
+        return StubOperator.of("schema-integration", req -> {
+            compiledClassWrappers = req.parameters().get("classWrappers");
+            return OperatorResult.success(Map.of(
+                    "draftVersionId", UUID.randomUUID().toString(),
+                    "appliedMappingIds", "",
+                    "deferredMappingIds", ""));
+        });
     }
 
     private IntegrationModelService service() {
@@ -135,6 +132,35 @@ class IntegrationModelServiceWrapperVerdictRefreshTest {
         assertThat(verifiedClassIris).containsExactly("http://src/B");
         assertThat(wrapperNode("http://src/B").get("expansionStatus").asText()).isEqualTo("EXPANDED");
         assertThat(sourceByClass("http://src/B").expansionStatus()).isEqualTo("EXPANDED");
+    }
+
+    @Test
+    @DisplayName("a rebuild's verdict leaves a seeded wrapper unedited, so a later source change still re-seeds it")
+    void rebuildDoesNotMarkASeededWrapperEdited() {
+        IntegrationModelService service = service();
+        IntegrationModel model = repo.getOrCreate(tenant, projectId);
+        ModelSource seeded = enrol(model, "http://src/S", "SELECT \"a\" FROM ${SNAPSHOT}", null, null);
+        verdicts.add(Map.of("status", "EXPANDED", "reason", ""));
+
+        service.rebuildToDraft(tenant, projectId, actor);
+
+        ModelSource verified = sourceByClass("http://src/S");
+        assertThat(verified.expansionStatus()).isEqualTo("EXPANDED");
+        assertThat(verified.wrapperSql()).isEqualTo("SELECT \"a\" FROM ${SNAPSHOT}");
+        assertThat(verified.wrapperEdited())
+                .as("a re-verify reads the seed; it does not make a person its author (V47)")
+                .isFalse();
+
+        // The source's schema changes and bootstrap regenerates the class's wrapper.
+        Model regenerated = ModelFactory.createDefaultModel();
+        Resource cls = regenerated.createResource("http://src/S");
+        regenerated.add(cls, RDF.type, RDFS.Class);
+        regenerated.add(cls, regenerated.createProperty(
+                "http://www.essi.upc.edu/DTIM/NextiaDI/wrapperSql"), "SELECT \"b\" FROM ${SNAPSHOT}");
+        graphStore.stageGraph(tenant, "urn:aran:source:" + seeded.datasetId(), regenerated);
+
+        assertThat(service.reseedUneditedWrappers(tenant, seeded.datasetId())).isEqualTo(1);
+        assertThat(sourceByClass("http://src/S").wrapperSql()).isEqualTo("SELECT \"b\" FROM ${SNAPSHOT}");
     }
 
     @Test

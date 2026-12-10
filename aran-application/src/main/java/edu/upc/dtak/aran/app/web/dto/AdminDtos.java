@@ -19,10 +19,11 @@ import java.util.UUID;
  *
  * <p>Two distinct surfaces share this file:
  * <ul>
- *   <li>request DTOs for the {@code /api/admin/**} platform-admin paths
- *       (tenant creation, admin-driven member additions);</li>
- *   <li>response DTOs for the user-facing {@code /api/me} license display
- *       and the tenant-owner {@code /api/tenants/{id}/members} paths.</li>
+ *   <li>the {@code /api/admin/**} platform-admin paths: {@link CreateTenantRequest} and the
+ *       {@link TenantResponse} tenant creation answers with, and {@link AdminAddMemberRequest};</li>
+ *   <li>the tenant paths under {@code /api/tenants/{id}}: {@link AddTenantMemberRequest} for an
+ *       owner's {@code POST …/members}, and {@link LicenseSummaryResponse} for
+ *       {@code GET …/license}.</li>
  * </ul>
  *
  * <p>Kept together because they share value types ({@link LicensePlan},
@@ -85,10 +86,24 @@ public final class AdminDtos {
     /**
      * Response view of the active license + current usage for a tenant —
      * surfaced to tenant {@code OWNER}s so they can see what they have and
-     * how close they are to limits.
+     * how close they are to limits, and to every member for the banner that
+     * says the organization is read-only or near a limit.
+     *
+     * <p>The two byte aggregates are the exception (UD3.B2): {@code storageBytesEstimate} and
+     * {@code egressBytesInWindow} are organization-wide figures the owner-only screens show, so
+     * they are null for a member whatever the ceiling — the limits and the counts are all the
+     * banner reads.
+     *
+     * <p>UI audit J7-F12 added what the licence permits beyond seats and projects, and where it
+     * comes from: {@code mode} is the provider that answers ({@code database}, {@code signed-token}
+     * or {@code unlimited}); the two byte ceilings are null when there is none, and their usage is
+     * read only when there is one — {@code storageBytesEstimate} is the gate's own estimate (the
+     * last sample plus what landed since), {@code egressBytesInWindow} the bytes sent to clients
+     * over the gate's rolling {@code egressWindowDays}.
      */
     public record LicenseSummaryResponse(
             UUID tenantId,
+            String mode,
             LicensePlan plan,
             LicenseStatus status,
             boolean mutationsAllowed,
@@ -96,16 +111,27 @@ public final class AdminDtos {
             long currentUsers,
             int maxProjects,
             long currentProjects,
+            @org.jspecify.annotations.Nullable Long maxStorageBytes,
+            @org.jspecify.annotations.Nullable Long storageBytesEstimate,
+            @org.jspecify.annotations.Nullable Long maxMonthlyEgressBytes,
+            @org.jspecify.annotations.Nullable Long egressBytesInWindow,
+            long egressWindowDays,
             Set<LicenseFeature> features,
             Instant expiresAt
     ) {
-        public static LicenseSummaryResponse from(LicenseEntitlements e,
+        public static LicenseSummaryResponse from(String mode,
+                                                  LicenseEntitlements e,
                                                   long currentUsers,
-                                                  long currentProjects) {
+                                                  long currentProjects,
+                                                  @org.jspecify.annotations.Nullable Long storageBytesEstimate,
+                                                  @org.jspecify.annotations.Nullable Long egressBytesInWindow,
+                                                  long egressWindowDays) {
             return new LicenseSummaryResponse(
-                    e.tenantId(), e.plan(), e.status(), e.allowsMutations(),
+                    e.tenantId(), mode, e.plan(), e.status(), e.allowsMutations(),
                     e.maxUsers(), currentUsers,
                     e.maxProjects(), currentProjects,
+                    e.maxStorageBytes(), storageBytesEstimate,
+                    e.maxMonthlyEgressBytes(), egressBytesInWindow, egressWindowDays,
                     e.features(), e.expiresAt()
             );
         }

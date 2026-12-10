@@ -1,4 +1,4 @@
-import { probeBackendHealth, type BackendHealth, type ProbeStatus } from './backendHealth';
+import { probeBackendHealth, probeIdentity, type BackendHealth, type ProbeStatus } from './backendHealth';
 
 /** Why the user is here — the condition this page re-tests (set by RequireAuth). */
 export type OfflineReason = 'identity' | 'session' | undefined;
@@ -7,16 +7,6 @@ export interface Diagnosis {
   api: ProbeStatus;
   db: ProbeStatus;
   identity: ProbeStatus;
-}
-
-async function probeIdentity(signal: AbortSignal): Promise<ProbeStatus> {
-  try {
-    const response = await fetch('/auth/realms/aran/.well-known/openid-configuration', { signal });
-    return response.ok ? 'operational' : 'outage';
-  } catch (err) {
-    console.warn('Diagnostics: Keycloak unreachable:', err);
-    return 'outage';
-  }
 }
 
 /**
@@ -81,12 +71,26 @@ export function offlineHeadline(reason: OfflineReason, d: Diagnosis | null): Off
       outage: false,
     };
   }
-  if (anyOutage(d)) {
+  if (d.api === 'outage') {
     return {
       kicker: 'Platform offline',
-      title: 'Service Outage Detected.',
-      body: 'We detected a connection failure to Aran local systems. Review the diagnostics below to identify which service is offline.',
+      title: 'Aran does not answer.',
+      body: 'The Aran server did not answer this page. Retry in a moment; if it lasts, tell whoever runs Aran. The diagnostics below show what else answers.',
       outage: true,
+    };
+  }
+  if (anyOutage(d)) {
+    // Not an outage of Aran: the server answers, so only what the failing component serves stops.
+    const failing = [d.db === 'outage' ? 'metadata database' : null, d.identity === 'outage' ? 'sign-in service' : null]
+      .filter((n): n is string => n !== null);
+    const identityOnly = failing.length === 1 && d.identity === 'outage';
+    return {
+      kicker: 'Degraded',
+      title: `${failing.map((n) => `The ${n}`).join(' and ')} ${failing.length > 1 ? 'do' : 'does'} not answer.`,
+      body: identityOnly
+        ? 'The Aran server answers, so a session you already hold keeps working; signing in again may fail until the sign-in service is back. If this lasts, tell whoever runs Aran.'
+        : 'The Aran server answers, but what it keeps in its database cannot be read. If this lasts, tell whoever runs Aran.',
+      outage: false,
     };
   }
   return {

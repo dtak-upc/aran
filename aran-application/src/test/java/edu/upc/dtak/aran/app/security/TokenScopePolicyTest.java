@@ -3,10 +3,8 @@ package edu.upc.dtak.aran.app.security;
 import edu.upc.dtak.aran.core.domain.ApiTokenScope;
 import edu.upc.dtak.aran.core.identity.AuthenticatedUser;
 import edu.upc.dtak.aran.core.domain.TenantRole;
-import edu.upc.dtak.aran.core.operator.OperationSpec;
 import edu.upc.dtak.aran.core.service.AccessDeniedException;
 import edu.upc.dtak.aran.operators.queryengine.QueryEngineOperator;
-import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import org.junit.jupiter.api.AfterEach;
@@ -57,6 +55,9 @@ class TokenScopePolicyTest {
             "/api/admin/tenants",
             "/api/tokens",
             "/api/tokens/11111111-1111-1111-1111-111111111111",
+            // The audit log with names (UI audit J7-F9): an owner's read of it is /tenant/admin/activity's
+            // authority by another path, so a token holding an owner's role must not reach it either.
+            "/api/activity",
             // TenantOwnerController's mutating half: POST /{id}/members, DELETE /{id}/membership/me.
             "/api/tenants/11111111-1111-1111-1111-111111111111/members",
             "/api/tenants/11111111-1111-1111-1111-111111111111/membership/me",
@@ -180,24 +181,33 @@ class TokenScopePolicyTest {
     private static final Set<String> KNOWN_WRITING_OPERATIONS = Set.of();
 
     @Test
-    @DisplayName("every query-engine operation is classified — adding one fails this test")
+    @DisplayName("every callable query-engine operation is classified — publishing one fails this test")
     void everyOperationIsClassified() {
-        // `manifest()` only builds records, so the collaborators are never touched. Constructing
-        // the operator this way keeps the assertion against the real manifest rather than a copy
-        // of it, which is the entire point: a copy would drift silently.
-        List<String> operations = new QueryEngineOperator(null, null, null, null, null, null, null, null, null)
-                .manifest().operations().stream()
-                .map(OperationSpec::name)
-                .toList();
+        // `publicOperations()` and `manifest()` only build sets and records, so the collaborators
+        // are never touched. Constructing the operator this way keeps the assertion against the
+        // real operator rather than a copy of it, which is the entire point: a copy would drift.
+        Set<String> callable = new QueryEngineOperator(null, null, null, null, null, null, null, null, null)
+                .publicOperations().keySet();
 
-        assertThat(operations)
+        assertThat(callable)
                 .describedAs("""
-                        A query-engine operation is neither in TokenScopePolicy's read-only set nor \
-                        in this test's KNOWN_WRITING_OPERATIONS. /api/operators/query-engine/invoke \
+                        A callable query-engine operation is neither in TokenScopePolicy's read-only \
+                        set nor in this test's KNOWN_WRITING_OPERATIONS. /api/operators/query-engine/invoke \
                         is allowlisted for READ-scope tokens on the strength of every operation \
                         behind it being a read — decide which this one is and say so in whichever \
                         set applies.""")
                 .allMatch(op -> TokenScopePolicy.READ_ONLY_QUERY_ENGINE_OPERATIONS.contains(op)
                         || KNOWN_WRITING_OPERATIONS.contains(op));
+        assertThat(TokenScopePolicy.READ_ONLY_QUERY_ENGINE_OPERATIONS)
+                .describedAs("an operation the operator API refuses has no business on the READ list")
+                .allMatch(callable::contains);
+    }
+
+    @Test
+    @DisplayName("a READ token may not verify a wrapper — it executes the SQL it is given")
+    void readTokenMayNotVerifyAWrapper() {
+        authenticateWithToken(ApiTokenScope.READ);
+        assertThatThrownBy(() -> TokenScopePolicy.requireOperationAllowed("query-engine", "verify-wrapper"))
+                .isInstanceOf(AccessDeniedException.class);
     }
 }

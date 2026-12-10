@@ -34,14 +34,18 @@ public interface SourceConnector {
     /**
      * Whether this connector handles the given descriptor. For file connectors this mirrors
      * the old MIME/extension detection. Implementations must be mutually exclusive so at most
-     * one connector claims any descriptor (enforced at startup by {@link SourceConnectors}).
+     * one connector claims any descriptor: {@link SourceConnectors#forSource} refuses one that two
+     * connectors claim, when it is resolved rather than at startup.
      */
     boolean supports(SourceDescriptor source);
 
     /**
-     * Learn the dataset's schema and emit the RDFS graph + wrapper metadata. For file sources this
-     * may read the (small, already in-lake) bytes on the descriptor; for DB/API sources it must
-     * use the catalog/describe API only and never materialize rows.
+     * Learn the dataset's schema and emit the RDFS graph + wrapper metadata. A file source arrives
+     * as {@link SourceDescriptor#file()} when bootstrap streamed the snapshot to disk, or as
+     * {@link SourceDescriptor#bytes()} when the caller already holds them; a lake snapshot can be
+     * far larger than the heap, so a connector that can read a path reads the file, and only one
+     * that needs the content in memory calls {@link SourceDescriptor#contentBytes()}. For DB/API
+     * sources it must use the catalog/describe API only and never materialize rows.
      *
      * @throws java.io.IOException if the source cannot be read/introspected.
      */

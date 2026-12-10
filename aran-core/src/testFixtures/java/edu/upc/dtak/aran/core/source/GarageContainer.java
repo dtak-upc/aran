@@ -38,8 +38,9 @@ public final class GarageContainer extends GenericContainer<GarageContainer> {
     private static final int S3_PORT = 3900;
     private static final SecureRandom RANDOM = new SecureRandom();
 
-    // IPv4 binds for the reason docker/e2e/garage.toml gives: a "[::]" bind kills Garage on a
-    // kernel without IPv6. rpc_public_addr is what the CLI exec'd below dials, inside the container.
+    // IPv4 binds for the reason aran-lake/docker/garage/garage.toml gives: a "[::]" bind kills
+    // Garage on a kernel without IPv6. rpc_public_addr is what the CLI exec'd below dials, inside
+    // the container.
     private static final String CONFIG = """
             metadata_dir = "/var/lib/garage/meta"
             data_dir = "/var/lib/garage/data"

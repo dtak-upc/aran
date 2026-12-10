@@ -1,6 +1,7 @@
 package edu.upc.dtak.aran.operators.bootstrapping;
 
 import edu.upc.dtak.aran.core.domain.DriverDownloader;
+import edu.upc.dtak.aran.core.domain.ParquetExtract;
 import edu.upc.dtak.aran.core.domain.RelationalDatabaseRepository;
 import edu.upc.dtak.aran.core.domain.TableExtractor;
 import edu.upc.dtak.aran.core.net.OutboundAddressGuard;
@@ -41,10 +42,10 @@ public final class JdbcTableExtractor implements TableExtractor {
     }
 
     @Override
-    public Extracted extract(RelationalDatabaseRepository repository, String table, long maxBytes) {
+    public ParquetExtract extract(RelationalDatabaseRepository repository, String table, long maxBytes) {
         // Screen the target before any driver/connect work — the same guard registration uses,
         // now on the import path too (sec-audit F-S1-1).
-        addressGuard.checkHost(repository.host());
+        addressGuard.checkHost(repository.host(), repository.port());
 
         RelationalEngine engine = RelationalEngines.defaults().find(repository.engine())
                 .orElseThrow(() -> new UnsupportedOperationException(
@@ -58,10 +59,7 @@ public final class JdbcTableExtractor implements TableExtractor {
         JdbcDriverRegistry.DriverMetadata meta = JdbcDriverRegistry.get(repository.engine())
                 .orElseThrow(() -> new UnsupportedOperationException(
                         "no JDBC driver registered for " + repository.engine()));
-        String url = meta.urlTemplate()
-                .replace("{host}", repository.host())
-                .replace("{port}", String.valueOf(repository.port()))
-                .replace("{database}", repository.database());
+        String url = meta.url(repository.host(), repository.port(), repository.database());
 
         // The table name is quoted AND qualified by the engine, and the caller has already checked
         // it against the relations the repository actually exposes — free-form input never reaches
@@ -76,9 +74,10 @@ public final class JdbcTableExtractor implements TableExtractor {
         Path parquet = null;
         try {
             Driver driver = drivers.loadDriver(repository.engine());
-            Properties props = new Properties();
-            if (repository.username() != null) props.setProperty("user", repository.username());
-            if (repository.password() != null) props.setProperty("password", repository.password());
+            // Connect bound only: the extract reads a whole table, and a long pause between
+            // packets while the source scans is legitimate.
+            Properties props = JdbcDriverRegistry.connectionProperties(
+                    repository.engine(), repository.username(), repository.password(), null);
 
             parquet = Files.createTempFile("aran-extract-", ".parquet");
             try (Connection source = driver.connect(url, props)) {
@@ -88,7 +87,7 @@ public final class JdbcTableExtractor implements TableExtractor {
                 }
                 JdbcBulkExtractor.Extract extract =
                         extractor.extractToParquet(source, query, parquet, maxBytes);
-                return new Extracted(Files.readAllBytes(extract.parquet()), extract.rowCount());
+                return new ParquetExtract(Files.readAllBytes(extract.parquet()), extract.rowCount());
             }
         } catch (RuntimeException e) {
             throw e;

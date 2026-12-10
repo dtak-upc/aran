@@ -11,18 +11,13 @@ import org.jspecify.annotations.NullMarked;
  * visibility rows.
  *
  * <p>This port <strong>is</strong> tenant-scoped: every method takes an
- * explicit {@link TenantContext}. Even though the adapter also enforces tenant
- * scoping via a Hibernate filter, threading the tenant through the signature
- * keeps the contract honest — there is no tenant-agnostic read of a project.
+ * explicit {@link TenantContext}, and the adapter names it in each query — there
+ * is no tenant-agnostic read of a project.
  *
- * <p>Two layers of access control are reflected here:
- * <ol>
- *   <li><b>Tenant scoping</b> — the {@code TenantContext} parameter; a project
- *       is only ever visible within its owning tenant.</li>
- *   <li><b>Project membership</b> — the {@code *VisibleTo*} methods additionally
- *       restrict to projects the given user has a {@link ProjectMember} row for
- *       (Option A: explicit visibility).</li>
- * </ol>
+ * <p>The {@code *VisibleTo*} methods restrict to projects the given user has a
+ * {@link ProjectMember} row for, whatever its role. They answer "is a member", not "may read":
+ * an organization owner reads every project without a row, and that rule lives in
+ * {@code ProjectAccess} alone.
  */
 @NullMarked
 public interface ProjectRepository {
@@ -32,24 +27,45 @@ public interface ProjectRepository {
      * the project-membership visibility check.
      *
      * <p>Use this only where the caller has already established the acting
-     * user's right to see it, or for tenant-administration paths. For
-     * user-facing reads prefer {@link #findVisibleToUser}.
+     * user's right to read it ({@code ProjectAccess}), or for tenant-administration paths.
      */
     Optional<Project> findById(TenantContext tenant, UUID projectId);
 
     /**
      * Find a project by id within the given tenant, but only if {@code userId}
      * has a {@link ProjectMember} row for it. Returns empty both when the
-     * project does not exist and when it exists but is not visible to the user
-     * — callers must not distinguish the two (no information leak).
+     * project does not exist and when the user is not a member — callers must
+     * not distinguish the two (no information leak).
      */
     Optional<Project> findVisibleToUser(TenantContext tenant, UUID projectId, UUID userId);
 
     /**
-     * List every project in the tenant that {@code userId} can see — i.e. has a
-     * {@link ProjectMember} row for. This backs the project list screen.
+     * List every project in the tenant that {@code userId} has a {@link ProjectMember} row for.
      */
     List<Project> findAllVisibleToUser(TenantContext tenant, UUID userId);
+
+    /** Every project of the tenant, newest first — what an organization owner reads. */
+    List<Project> findAll(TenantContext tenant);
+
+    /**
+     * Lock the project's row until the transaction ends. A member change that counts the
+     * project's admins takes it first: without it two admins demoting each other at once both
+     * see another admin and the project is left with none.
+     */
+    void lockForMemberChange(TenantContext tenant, UUID projectId);
+
+    /** {@code userId}'s member row in one of the tenant's projects, when there is one. */
+    Optional<ProjectMember> findMember(TenantContext tenant, UUID projectId, UUID userId);
+
+    /** Every member row {@code userId} holds in the tenant's projects. */
+    List<ProjectMember> findMembershipsOf(TenantContext tenant, UUID userId);
+
+    /**
+     * Change a member's role.
+     *
+     * @return whether a row was changed — false when the user is not a member of the project
+     */
+    boolean setRole(TenantContext tenant, UUID projectId, UUID userId, ProjectRole role);
 
     /**
      * Persist (insert or update) a project.
@@ -62,13 +78,16 @@ public interface ProjectRepository {
     Project save(TenantContext tenant, Project project);
 
     /**
-     * Add a {@link ProjectMember} row, granting {@code userId} visibility of the
-     * project. Idempotent: adding an existing member is a no-op.
+     * Add a {@link ProjectMember} row with its role. Idempotent: adding an existing member is a
+     * no-op that returns the stored row, whose role is left as it was.
+     *
+     * @throws IllegalArgumentException if the project is not this tenant's
      */
     ProjectMember addMember(TenantContext tenant, ProjectMember member);
 
     /**
-     * List the members (visibility rows) of a project.
+     * List the members (visibility rows) of a project — none for a project that is
+     * not this tenant's.
      */
     List<ProjectMember> findMembers(TenantContext tenant, UUID projectId);
 

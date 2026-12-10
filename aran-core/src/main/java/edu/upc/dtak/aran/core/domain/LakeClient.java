@@ -54,6 +54,22 @@ public interface LakeClient {
     void uploadToS3(String uploadUrl, byte[] fileBytes, String contentType);
 
     /**
+     * As {@link #uploadToS3(String, byte[], String)}, streaming {@code file} from disk. A data
+     * product's parquet can be larger than the heap, and a byte array cannot exceed 2 GiB, so a
+     * build that read its result into memory first failed above either.
+     *
+     * <p>The default reads the file into memory so test fakes keep working; {@code HttpLakeClient}
+     * overrides it to stream.
+     */
+    default void uploadToS3(String uploadUrl, java.nio.file.Path file, String contentType) {
+        try {
+            uploadToS3(uploadUrl, java.nio.file.Files.readAllBytes(file), contentType);
+        } catch (java.io.IOException e) {
+            throw new java.io.UncheckedIOException("Could not read " + file + " for upload", e);
+        }
+    }
+
+    /**
      * Completes the snapshot upload in aran-lake.
      * POST /api/snapshots/uploads/{id}/complete
      */
@@ -94,13 +110,12 @@ public interface LakeClient {
     /**
      * Downloads a snapshot straight to {@code target}, without holding it in the heap.
      *
-     * <p>{@link #downloadSnapshot} materialises the whole snapshot as a {@code byte[]}, and every
-     * caller that wants a file then writes it out — so a 500 MB snapshot is a 500 MB array per
-     * concurrent query, and that, not the 50 MB upload cap, is the real ceiling on snapshot size
-     * today. Callers that only need a file on disk should use this instead.
+     * <p>Production code downloads a snapshot only through this method. {@link #downloadSnapshot}
+     * materialises the whole snapshot as a {@code byte[]}, which cannot exceed about 2 GiB and costs
+     * its full size in heap, while a lake-native import can be several times larger.
      *
-     * <p>The default implementation preserves the old behaviour so existing implementations and
-     * test fakes keep working; {@code HttpLakeClient} overrides it to stream.
+     * <p>The default implementation writes the array out, so test fakes that implement only
+     * {@link #downloadSnapshot} keep working; {@code HttpLakeClient} overrides it to stream.
      *
      * @return the content type the lake recorded for the snapshot
      */
@@ -127,6 +142,4 @@ public interface LakeClient {
      * GET /api/jobs/{jobId}
      */
     LakeJob getLakeJob(UUID tenantId, String jobId);
-
-    String computeSha256(byte[] bytes);
 }

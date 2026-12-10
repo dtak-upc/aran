@@ -37,7 +37,9 @@ public final class JsonConnector implements SourceConnector {
 
     @Override
     public SourceSchema introspect(SourceDescriptor source) throws IOException {
-        byte[] bytes = Objects.requireNonNull(source.bytes(), "JSON connector requires file bytes");
+        // Whole file in memory: a JSON snapshot is always an upload, which the upload limit caps.
+        // Every import and extract lands as parquet, the one kind that is read in place.
+        byte[] bytes = Objects.requireNonNull(source.contentBytes(), "JSON connector requires file bytes");
         String snapshotId = Objects.requireNonNull(source.snapshotId(), "JSON connector requires a snapshotId");
         return new SourceSchema(
                 json.bootstrap(source.datasetId(), source.datasetName(), snapshotId, bytes));

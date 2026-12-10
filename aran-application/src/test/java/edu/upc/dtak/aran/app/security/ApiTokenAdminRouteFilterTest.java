@@ -55,7 +55,8 @@ class ApiTokenAdminRouteFilterTest {
                 new User(USER, "sub-owner", "owner@example.org", "Owner", now)));
         when(tenants.findMembership(USER, TENANT)).thenReturn(Optional.of(
                 new Membership(UUID.randomUUID(), USER, TENANT, TenantRole.OWNER, now)));
-        filter = new ApiTokenAuthenticationFilter(tokens, users, tenants);
+        filter = new ApiTokenAuthenticationFilter(tokens, users, tenants,
+                org.mockito.Mockito.mock(org.springframework.web.servlet.HandlerExceptionResolver.class));
     }
 
     @AfterEach

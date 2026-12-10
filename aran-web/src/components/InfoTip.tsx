@@ -1,4 +1,4 @@
-import React, { useId, useState } from 'react';
+import React, { useEffect, useId, useState } from 'react';
 import { Info } from 'lucide-react';
 
 interface InfoTipProps {
@@ -20,13 +20,31 @@ interface InfoTipProps {
  * copy readably, and are invisible on touch. Concept copy lives in
  * `lib/concepts.ts`, not at call sites — see the note there.
  *
- * Hover and focus toggle a real element (not CSS-only) so Escape can dismiss
- * it and `aria-describedby` can point at it while open. Click toggles too,
- * for touch.
+ * Hover and focus show a real element (not CSS-only) so Escape can dismiss
+ * it and `aria-describedby` can point at it while open. A click (or Enter or
+ * Space) opens it and never closes it: the click arrives after the hover and
+ * the focus of the same gesture have already opened it, so a toggle closed it
+ * at once and touch and keyboard users never saw the text. Escape dismisses it wherever focus is — a tip opened by hovering
+ * must be dismissable without moving the pointer (WCAG 2.2 SC 1.4.13; UI audit
+ * J8-F10, "popovers ignore Escape").
  */
 export const InfoTip: React.FC<InfoTipProps> = ({ text, label, align = 'start', className = '' }) => {
   const [open, setOpen] = useState(false);
   const tipId = useId();
+
+  // Captured at the document, ahead of React's own listeners: the Escape that dismisses an open tip
+  // is spent on it, so an enclosing Dialog (whose Escape closes it, unsaved fields and all) stays
+  // open — the next Escape closes that (WCAG 1.4.13: dismissed without losing context; review 2 of C4).
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.stopPropagation();
+      setOpen(false);
+    };
+    document.addEventListener('keydown', onKey, true);
+    return () => document.removeEventListener('keydown', onKey, true);
+  }, [open]);
 
   return (
     <span
@@ -40,11 +58,11 @@ export const InfoTip: React.FC<InfoTipProps> = ({ text, label, align = 'start', 
         aria-expanded={open}
         aria-describedby={open ? tipId : undefined}
         data-testid="info-tip"
-        onClick={() => setOpen(v => !v)}
+        onClick={() => setOpen(true)}
         onFocus={() => setOpen(true)}
         onBlur={() => setOpen(false)}
         onKeyDown={(e) => { if (e.key === 'Escape') setOpen(false); }}
-        className="inline-flex items-center justify-center w-4 h-4 rounded-full border-0 bg-transparent p-0 text-muted-foreground/70 hover:text-foreground focus:outline-none focus:ring-1 focus:ring-primary/60 cursor-help shrink-0"
+        className="inline-flex items-center justify-center w-4 h-4 rounded-full border-0 bg-transparent p-0 text-muted-foreground hover:text-foreground focus:outline-none focus:ring-1 focus:ring-primary/60 cursor-help shrink-0"
       >
         <Info size={12} aria-hidden="true" />
       </button>
@@ -63,5 +81,3 @@ export const InfoTip: React.FC<InfoTipProps> = ({ text, label, align = 'start', 
     </span>
   );
 };
-
-export default InfoTip;

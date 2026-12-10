@@ -3,12 +3,14 @@ import {
   connectionTestPayload,
   FEDERATED_REPOSITORY_NOTE,
   importModeNote,
+  initialRepositoryForm,
   OBJECT_STORAGE_NOTE,
   OBJECT_STORAGE_PROVIDERS,
   REPOSITORIES_EMPTY_STATE,
   REPOSITORY_TYPE_LABELS,
   REPOSITORY_TYPE_ORDER,
 } from './repositoryKinds'
+import type { DataRepository } from '@/services/types'
 
 /**
  * What each repository kind is offered as, and what the forms say it does (J2-F4, J2-F18,
@@ -74,5 +76,40 @@ describe('what importing from a federated repository does (J2-F4)', () => {
   it('the federated checkbox says the same, not "instead of downloading snapshots"', () => {
     expect(FEDERATED_REPOSITORY_NOTE).not.toContain('instead of downloading snapshots')
     expect(FEDERATED_REPOSITORY_NOTE).toContain('interval refresh')
+  })
+})
+
+describe('the form a repository dialog opens on', () => {
+  const edited: DataRepository = {
+    id: 'r1', projectId: 'p1', tenantId: 't1', name: 'warehouse', description: 'prod', type: 'RELATIONAL_DB',
+    engine: 'MYSQL', host: 'db.internal', port: 3306, database: 'sales', username: 'reader',
+    password: '********', schema: 'dbo', federated: true,
+  }
+
+  it('is blank for a new repository, every kind\'s fields included', () => {
+    expect(initialRepositoryForm()).toEqual({
+      name: '', description: '', type: 'RELATIONAL_DB',
+      engine: 'POSTGRESQL', host: '', port: 5432, database: '', username: '', password: '', schema: 'public', federated: false,
+      provider: 'S3', endpoint: '', bucketName: '', accessKey: '', secretKey: '', region: 'us-east-1',
+      tapId: '', tapConfig: {},
+      catalogUri: '', warehouse: '', catalogToken: '',
+    })
+  })
+
+  it('holds a stored repository\'s own values, its masked credential kept as the sentinel', () => {
+    const form = initialRepositoryForm(edited)
+    expect(form).toMatchObject({
+      name: 'warehouse', description: 'prod', type: 'RELATIONAL_DB', engine: 'MYSQL', host: 'db.internal', port: 3306,
+      database: 'sales', username: 'reader', password: '********', schema: 'dbo', federated: true,
+    })
+  })
+
+  it('a Singer tap\'s settings are a copy, so editing the form never edits the repository it came from', () => {
+    const config = { api_key: '********', start_date: '2026-01-01' }
+    const form = initialRepositoryForm({
+      id: 'r2', projectId: 'p1', tenantId: 't1', name: 'tap', description: '', type: 'SINGER_TAP', tapId: 'tap-csv', config,
+    })
+    expect(form.tapConfig).toEqual(config)
+    expect(form.tapConfig).not.toBe(config)
   })
 })

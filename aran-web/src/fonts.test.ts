@@ -44,4 +44,10 @@ describe('self-hosted fonts (J8-F12)', () => {
       expect(existsSync(join(dir, 'OFL.txt')), `${dir} has no OFL.txt`).toBe(true)
     }
   })
+
+  it('copies the licence into the built bundle, where nothing else would carry it', () => {
+    const config = readFileSync(resolve(dirname(fontsCssPath), '../vite.config.ts'), 'utf8')
+    expect(config).toContain("fileName: 'assets/OFL.txt'")
+    expect(config).toMatch(/plugins:\s*\[[^\]]*fontLicence\(\)/)
+  })
 })

@@ -15,14 +15,25 @@ __all__ = [
     "AranAuthError",
     "AranConfigurationError",
     "AranError",
+    "AranHttpError",
     "AranInsecureTransportError",
+    "AranJobError",
     "AranQueryError",
     "AranServerError",
 ]
 
 
 class AranError(Exception):
-    """Base class for every error this package raises."""
+    """Base class for every error this package raises.
+
+    ``error_code`` and ``status_code`` are on every error, so a handler reads them whatever
+    subclass it caught: ``error_code`` is the server's fixed code, ``status_code`` the HTTP
+    status, and each is ``None`` when the failure has none (Aran could not be reached, the
+    client was misconfigured).
+    """
+
+    error_code: str | None = None
+    status_code: int | None = None
 
 
 class AranConfigurationError(AranError):
@@ -44,13 +55,24 @@ class AranInsecureTransportError(AranConfigurationError):
 
 
 class AranHttpError(AranError):
-    """An error response from the Aran API."""
+    """An error response from the Aran API.
+
+    ``error_code`` is the server's fixed code to branch on (``INVALID_OQL``,
+    ``OPERATOR_EXECUTION_FAILURE``, ...) or ``None`` when the answer carried none;
+    ``error_data`` is its structured detail (for ``INVALID_OQL``: ``stage``,
+    ``position``, ``line``, ``column``, ``token``, ``alternatives``), empty when
+    there is none.
+    """
 
     def __init__(self, status_code: int, detail: str, problem: Mapping[str, Any] | None = None):
         super().__init__(f"[{status_code}] {detail}")
         self.status_code = status_code
         self.detail = detail
         self.problem = dict(problem) if problem else {}
+        code = self.problem.get("errorCode")
+        self.error_code = code if isinstance(code, str) else None
+        data = self.problem.get("data")
+        self.error_data: dict[str, Any] = dict(data) if isinstance(data, Mapping) else {}
 
 
 class AranAuthError(AranHttpError):
@@ -63,8 +85,26 @@ class AranAuthError(AranHttpError):
 
 
 class AranQueryError(AranHttpError):
-    """400 — the engine refused the query. ``detail`` is the engine's own message."""
+    """400 or 422 — the request or the query was refused. ``detail`` is the engine's own message."""
 
 
 class AranServerError(AranHttpError):
-    """5xx, or any status the client has no more specific class for."""
+    """5xx, or any status the client has no more specific class for.
+
+    A 500 with ``error_code`` ``OPERATOR_EXECUTION_FAILURE`` is a failure the server did not
+    anticipate: trying again may work, and ``detail`` ends with the reference to give the
+    administrator.
+    """
+
+
+class AranJobError(AranError):
+    """A job Aran ran for the call ended FAILED or CANCELLED.
+
+    ``error_code`` is the job's own code (``PROFILING_FAILED``, ``JOB_TIMEOUT``, ...), or
+    ``None`` for a cancelled job. The job was read with a 200, so ``status_code`` is ``None``.
+    """
+
+    def __init__(self, job_id: str, message: str, error_code: str | None = None):
+        super().__init__(message)
+        self.job_id = job_id
+        self.error_code = error_code

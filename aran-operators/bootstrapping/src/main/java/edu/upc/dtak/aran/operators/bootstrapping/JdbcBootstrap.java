@@ -1,6 +1,7 @@
 package edu.upc.dtak.aran.operators.bootstrapping;
 
 import edu.upc.dtak.aran.core.domain.DriverDownloader;
+import edu.upc.dtak.aran.core.service.JdbcDriverRegistry;
 import edu.upc.dtak.aran.core.source.SourceDescriptor;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
@@ -14,8 +15,6 @@ import java.util.Properties;
 import org.apache.jena.rdf.model.Model;
 import org.apache.jena.rdf.model.ModelFactory;
 import org.apache.jena.rdf.model.Resource;
-import org.apache.jena.vocabulary.RDF;
-import org.apache.jena.vocabulary.RDFS;
 import org.apache.jena.vocabulary.XSD;
 import org.jspecify.annotations.NullMarked;
 
@@ -48,41 +47,6 @@ import org.jspecify.annotations.NullMarked;
 @NullMarked
 final class JdbcBootstrap {
 
-    /**
-     * How long the connect step waits before giving up, in the unit named per engine below.
-     *
-     * <p>Bounded because this runs inside a web request. A host that is merely down answers
-     * "connection refused" in milliseconds, but a blackholed one — a firewall dropping the packets
-     * — answers nothing, and an unbounded connect then waits out the OS's own TCP retry schedule
-     * (60–130s). A registration form that hangs for two minutes reads as a broken product, not as
-     * a wrong hostname.
-     *
-     * <p>Bounded <em>per connection</em>, not with {@code DriverManager.setLoginTimeout}: that is
-     * JVM-global mutable state shared with Hikari and every other JDBC user in the process, and
-     * this class has no business writing it.
-     */
-    private static final int CONNECT_TIMEOUT_SECONDS = 10;
-
-    /**
-     * The connect-timeout property each engine's driver reads, and the value in <em>that driver's
-     * own unit</em>. Absent means unbounded, deliberately: {@code connectTimeout} is seconds for
-     * PostgreSQL and milliseconds for MySQL and MariaDB, so one shared number would silently mean
-     * "10 milliseconds" on two of the three and every connection would fail instantly. A guess is
-     * worse than no bound.
-     *
-     * <p>Three entries is the whole reachable set, not an oversight: this class is only reached
-     * for a FEDERATED relational dataset, and {@code SourceAccess.resolve} grants FEDERATED only
-     * where {@code FederatedScanExpression} has a scanner — PostgreSQL, MySQL and MariaDB.
-     * Oracle, SQL Server and HBase can be registered and extracted, never federated, so their
-     * property names are not asserted here on the strength of documentation nobody has run.
-     * (The right long-term home is a {@code RelationalEngine} capability, so each engine states
-     * its own; that is S4-16 and needs the SPI, not this class.)
-     */
-    private static final Map<String, Map.Entry<String, String>> CONNECT_TIMEOUT_PROPERTIES = Map.of(
-            "POSTGRESQL", Map.entry("connectTimeout", String.valueOf(CONNECT_TIMEOUT_SECONDS)),
-            "MYSQL", Map.entry("connectTimeout", String.valueOf(CONNECT_TIMEOUT_SECONDS * 1000)),
-            "MARIADB", Map.entry("connectTimeout", String.valueOf(CONNECT_TIMEOUT_SECONDS * 1000)));
-
     private final DriverDownloader drivers;
 
     JdbcBootstrap(DriverDownloader drivers) {
@@ -94,16 +58,11 @@ final class JdbcBootstrap {
                 source.connection(), "the JDBC connector requires connection details");
 
         Model model = ModelFactory.createDefaultModel();
-        String classIri = BootstrapEngine.sourceClassIri(source.datasetId(), source.datasetName());
-        Resource cls = model.createResource(classIri);
-        model.add(cls, RDF.type, RDFS.Class);
-        model.add(cls, RDFS.label, source.datasetName());
-
         // No snapshot: nothing has been copied into the lake, and inventing one would make the
-        // catalog resolve a snapshot that does not exist. The binding strategy is what tells the
-        // query engine to reach the source live instead.
-        WrapperVocab.attachClassWrapper(model, cls, source.datasetId(), "", "JDBC", conn.table(),
-                WrapperVocab.Shape.FLAT);
+        // catalog resolve a snapshot that does not exist. SourceAccess.resolve is what sends the
+        // query engine to the source live instead.
+        Resource cls = SourceGraphs.flatSourceClass(model, source.datasetId(), source.datasetName(),
+                "", "JDBC", conn.table());
 
         Map<String, Integer> columns = describeColumns(conn);
         if (columns.isEmpty()) {
@@ -112,15 +71,8 @@ final class JdbcBootstrap {
         }
 
         for (Map.Entry<String, Integer> column : columns.entrySet()) {
-            String name = column.getKey();
-            String propIri = BootstrapEngine.sourcePropertyIri(
-                    source.datasetId(), source.datasetName(), name);
-            Resource prop = model.createResource(propIri);
-            model.add(prop, RDF.type, RDF.Property);
-            model.add(prop, RDFS.label, name);
-            model.add(prop, RDFS.domain, cls);
-            model.add(prop, RDFS.range, xsdFor(column.getValue()));
-            model.add(prop, WrapperVocab.SOURCE_REF, name);
+            SourceGraphs.sourceProperty(model, cls, source.datasetId(), source.datasetName(),
+                    column.getKey(), xsdFor(column.getValue()));
         }
         return model;
     }
@@ -148,7 +100,13 @@ final class JdbcBootstrap {
                     + e.getMessage(), e);
         }
 
-        try (Connection jdbc = driver.connect(conn.jdbcUrl(), connectionProperties(conn))) {
+        // Bounded because this runs inside a web request: a blackholed MySQL or MariaDB host would
+        // otherwise hold it for the OS's TCP retry schedule, and a server that accepts and never
+        // speaks, for ever. A catalogue read has no legitimate long silence, so it takes the
+        // probes' socket timeout.
+        Properties props = JdbcDriverRegistry.connectionProperties(conn.engine(), conn.username(),
+                conn.password(), JdbcDriverRegistry.PROBE_SOCKET_TIMEOUT);
+        try (Connection jdbc = driver.connect(conn.jdbcUrl(), props)) {
             if (jdbc == null) {
                 // Driver.connect returns null (rather than throwing) for a URL it does not
                 // recognise — the one failure DriverManager used to report for us.
@@ -172,32 +130,6 @@ final class JdbcBootstrap {
             }
         }
         return columns;
-    }
-
-    /**
-     * This connection's driver properties: credentials, plus the connect bound when this engine's
-     * property name and unit are stated in {@link #CONNECT_TIMEOUT_PROPERTIES}.
-     *
-     * <p>Package-private and static so a test can pin what is set without opening a connection —
-     * the same "test the config, not just the behaviour" split {@code
-     * RelationalCatalogHarvestService.connectionProperties} makes.
-     */
-    static Properties connectionProperties(SourceDescriptor.Connection conn) {
-        Properties props = new Properties();
-        if (conn.username() != null) {
-            props.setProperty("user", conn.username());
-        }
-        if (conn.password() != null) {
-            props.setProperty("password", conn.password());
-        }
-        if (conn.engine() != null) {
-            Map.Entry<String, String> timeout =
-                    CONNECT_TIMEOUT_PROPERTIES.get(conn.engine().toUpperCase(java.util.Locale.ROOT));
-            if (timeout != null) {
-                props.setProperty(timeout.getKey(), timeout.getValue());
-            }
-        }
-        return props;
     }
 
     /**

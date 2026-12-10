@@ -24,6 +24,16 @@ public final class HBaseEngine implements RelationalEngine {
         return "HBase (Phoenix)";
     }
 
+    /**
+     * Hidden because Phoenix has never run against a real cluster here: a form entry that cannot
+     * ingest a row reads as a feature. Return true once a run against one has been watched, and
+     * the engine is listed and accepted again.
+     */
+    @Override
+    public boolean offered() {
+        return false;
+    }
+
     @Override
     public int defaultPort() {
         return 2181;

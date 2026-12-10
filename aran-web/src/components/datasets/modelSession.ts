@@ -1,10 +1,11 @@
 import { createStore, type StoreApi } from 'zustand/vanilla';
 import type { api } from '@/services/api';
 import type { CatalogClass, ModelConstraint, ModelSource } from '@/services/types';
-import { errorMessage } from '@/lib/errors';
-import { describeWrapperSaveCheck, type WrapperSaveCheck } from '@/lib/wrapperSaveCheck';
+import { errorMessage, mayStillBeRunning } from '@/lib/errors';
+import { describeWrapperSaveCheck, WRAPPER_SAVED_NOTE, type WrapperSaveCheck } from '@/lib/wrapperSaveCheck';
 import { describeEnrolCheck, type EnrolCheck } from '@/lib/enrolCheck';
 import { wrapperSeedSelection, type AggregatedDataset } from './types';
+import { without } from '@/lib/records';
 
 /**
  * The integration-model state behind an open dataset's Wrapper and Constraints tabs, and the two
@@ -26,8 +27,8 @@ import { wrapperSeedSelection, type AggregatedDataset } from './types';
  *   refused, because acm's is in flight;
  * - an outcome for a dataset that is not on screen is told in a toast that names it.
  *
- * Kept out of React so vitest can drive exactly that sequence: this project has no DOM in its unit
- * tests (`modelSession.test.ts`).
+ * Kept out of React so that sequence is unit-tested exactly, without rendering
+ * (`modelSession.test.ts`).
  */
 
 export type ModelSessionApi = Pick<typeof api, 'getModel' | 'queryEngineCatalog' | 'setModelWrapper' | 'addModelSource'>;
@@ -64,6 +65,12 @@ export interface ModelSessionState {
   /** Selection key → a save the page stopped waiting for, and what a re-read says of it. */
   saveChecks: Record<string, SaveCheckEntry>;
   checkingSaves: Record<string, true>;
+  /**
+   * Selection key → the last save the server refused, with the SQL it refused (UI Tier C1,
+   * J4-F13: the refusal faded with its toast while the text it was about stayed on screen). The
+   * tab pins it beside the editor while the editor still holds that SQL.
+   */
+  saveRefusals: Record<string, { sql: string; message: string }>;
   /** Dataset id → an enrol in flight. */
   enrolling: Record<string, true>;
   /** Dataset id → an enrol the page stopped waiting for that a re-read has not seen land. */
@@ -95,17 +102,6 @@ const EMPTY_MODEL = {
   orphanedConstraints: [] as ModelConstraint[],
   datasetClasses: [] as CatalogClass[],
 };
-
-function without<V>(map: Record<string, V>, key: string): Record<string, V> {
-  if (!(key in map)) return map;
-  const next = { ...map };
-  delete next[key];
-  return next;
-}
-
-function mayStillBeRunning(err: unknown): boolean {
-  return (err as { mayStillBeRunning?: boolean } | null)?.mayStillBeRunning === true;
-}
 
 /**
  * Seeds the editor when — and only when — the selection moved (V49): a re-read of the same
@@ -190,7 +186,7 @@ export function createModelSession(deps: { api: ModelSessionApi; notify: Notify 
         let catalogFailure: unknown = null;
         const [bundle, catalog] = await Promise.all([
           deps.api.getModel(ds.projectId),
-          deps.api.queryEngineCatalog().catch((err: unknown) => { catalogFailure = err; return null; }),
+          deps.api.queryEngineCatalog(ds.projectId).catch((err: unknown) => { catalogFailure = err; return null; }),
         ]);
         const sources = bundle.sources.filter((s) => s.datasetId === ds.id);
         redecide(ds, sources);
@@ -283,6 +279,7 @@ export function createModelSession(deps: { api: ModelSessionApi; notify: Notify 
       savingWrappers: {},
       saveChecks: {},
       checkingSaves: {},
+      saveRefusals: {},
       enrolling: {},
       enrolChecks: {},
       checkingEnrols: {},
@@ -329,16 +326,24 @@ export function createModelSession(deps: { api: ModelSessionApi; notify: Notify 
         if (ds === null || classIri === null) return;
         const key = wrapperSeedSelection(ds.id, classIri)!;
         if (key in get().savingWrappers || key in get().checkingSaves) return;
-        set((s) => ({ savingWrappers: { ...s.savingWrappers, [key]: sql }, saveChecks: without(s.saveChecks, key) }));
+        set((s) => ({
+          savingWrappers: { ...s.savingWrappers, [key]: sql },
+          saveChecks: without(s.saveChecks, key),
+          saveRefusals: without(s.saveRefusals, key),
+        }));
         try {
           await deps.api.setModelWrapper(ds.projectId, ds.id, classIri, sql);
-          deps.notify(about(ds, 'Wrapper SQL saved to the integration model.'), 'success');
+          const check: WrapperSaveCheck = { kind: 'saved', message: `Wrapper saved. ${WRAPPER_SAVED_NOTE}` };
+          set((s) => ({ saveChecks: { ...s.saveChecks, [key]: { datasetId: ds.id, classIri, sql, check } } }));
+          deps.notify(about(ds, check.message), 'success');
           await load(ds);
         } catch (err: unknown) {
           if (mayStillBeRunning(err)) {
             await checkSave(ds, classIri, sql);
           } else {
-            deps.notify(about(ds, errorMessage(err, 'Failed to save wrapper.')), 'error');
+            const message = errorMessage(err, 'Failed to save wrapper.');
+            set((s) => ({ saveRefusals: { ...s.saveRefusals, [key]: { sql, message } } }));
+            deps.notify(about(ds, message), 'error');
           }
         } finally {
           set((s) => ({ savingWrappers: without(s.savingWrappers, key) }));

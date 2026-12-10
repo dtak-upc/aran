@@ -64,11 +64,6 @@ public record DriftReport(
         return impacts.stream().map(DriftImpact::change).toList();
     }
 
-    /** The impacts a one-click repair could resolve: renames with mappings pointing at the old IRI. */
-    public List<DriftImpact> repairable() {
-        return impacts.stream().filter(DriftImpact::repairable).toList();
-    }
-
     public long countOf(DriftSeverity severity) {
         return impacts.stream().filter(i -> i.severity() == severity).count();
     }

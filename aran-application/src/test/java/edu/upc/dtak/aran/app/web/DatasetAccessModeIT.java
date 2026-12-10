@@ -2,21 +2,22 @@ package edu.upc.dtak.aran.app.web;
 
 import edu.upc.dtak.aran.app.BaseIntegrationTest;
 import edu.upc.dtak.aran.app.JwtTestHelper;
+import edu.upc.dtak.aran.app.testsupport.TenantSeeder;
 import edu.upc.dtak.aran.core.domain.DataRepository;
 import edu.upc.dtak.aran.core.domain.DataRepositoryRepository;
 import edu.upc.dtak.aran.core.domain.Dataset;
 import edu.upc.dtak.aran.core.domain.DatasetRepository;
 import edu.upc.dtak.aran.core.domain.FileSystemRepository;
-import edu.upc.dtak.aran.core.domain.Membership;
 import edu.upc.dtak.aran.core.domain.Project;
 import edu.upc.dtak.aran.core.domain.ProjectMember;
+import edu.upc.dtak.aran.core.domain.ProjectRole;
 import edu.upc.dtak.aran.core.domain.ProjectRepository;
 import edu.upc.dtak.aran.core.domain.RelationalDatabaseRepository;
-import edu.upc.dtak.aran.core.domain.Tenant;
 import edu.upc.dtak.aran.core.domain.TenantRepository;
 import edu.upc.dtak.aran.core.domain.TenantRole;
 import edu.upc.dtak.aran.core.domain.User;
 import edu.upc.dtak.aran.core.domain.UserRepository;
+import edu.upc.dtak.aran.core.licensing.LicenseAdminPort;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
 import java.time.Instant;
 import java.util.UUID;
@@ -41,6 +42,7 @@ class DatasetAccessModeIT extends BaseIntegrationTest {
     @Autowired MockMvc mockMvc;
     @Autowired TenantRepository tenants;
     @Autowired UserRepository users;
+    @Autowired LicenseAdminPort licenseAdmin;
     @Autowired ProjectRepository projects;
     @Autowired DataRepositoryRepository repositories;
     @Autowired DatasetRepository datasets;
@@ -52,19 +54,17 @@ class DatasetAccessModeIT extends BaseIntegrationTest {
 
     @BeforeEach
     void setUp() {
-        String suffix = UUID.randomUUID().toString().substring(0, 8);
-        tenantId = UUID.randomUUID();
-        tenants.save(new Tenant(tenantId, "access-" + suffix, "Access " + suffix, Instant.now()));
-        tenant = new TenantContext(tenantId.toString());
+        TenantSeeder seeder = new TenantSeeder(tenants, users, licenseAdmin);
+        TenantSeeder.Seeded seeded = seeder.tenant("access", "Access", null);
+        String suffix = seeded.suffix();
+        tenantId = seeded.tenantId();
+        tenant = seeded.context();
         subject = "owner-" + suffix;
-        User owner = users.save(new User(UUID.randomUUID(), subject, subject + "@example.com", "Owner",
-                Instant.now()));
-        tenants.saveMembership(new Membership(UUID.randomUUID(), owner.id(), tenantId, TenantRole.OWNER,
-                Instant.now()));
+        User owner = seeder.member(tenantId, subject, "Owner", TenantRole.OWNER).user();
         Project project = projects.save(tenant, new Project(
                 UUID.randomUUID(), tenantId, "access-" + suffix, "", owner.id(), Instant.now()));
         projectId = project.id();
-        projects.addMember(tenant, new ProjectMember(UUID.randomUUID(), projectId, owner.id(), Instant.now()));
+        projects.addMember(tenant, new ProjectMember(UUID.randomUUID(), projectId, owner.id(), Instant.now(), ProjectRole.ADMIN));
     }
 
     @Test

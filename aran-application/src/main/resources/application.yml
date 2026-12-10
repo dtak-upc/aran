@@ -29,8 +29,7 @@ spring:
 
   # --- Persistence ---
   # Shared-schema multi-tenancy: a single database, tenant discrimination via
-  # a column. The Hibernate-level tenant filter is wired in the persistence
-  # adapter, not here.
+  # a column that every query in the persistence adapter names itself.
   datasource:
     url: jdbc:postgresql://localhost:5432/aran
     username: ${ARAN_DB_USER:aran}
@@ -109,7 +108,7 @@ management:
   endpoints:
     web:
       exposure:
-        include: health, info, metrics, prometheus
+        include: health, info, metrics
   endpoint:
     health:
       probes:
@@ -133,10 +132,17 @@ management:
       export:
         enabled: ${ARAN_OTLP_ENABLED:false}
         url: ${ARAN_OTLP_ENDPOINT:http://localhost:4318/v1/metrics}
+  # Spring Boot 4 renamed the two trace export settings. Under their old names
+  # (management.otlp.tracing.endpoint, management.tracing.enabled) Boot read neither, so no
+  # trace ever reached a collector whatever ARAN_TRACING_ENABLED said.
+  opentelemetry:
     tracing:
-      endpoint: ${ARAN_OTLP_ENDPOINT:http://localhost:4318/v1/traces}
+      export:
+        otlp:
+          endpoint: ${ARAN_OTLP_ENDPOINT:http://localhost:4318/v1/traces}
   tracing:
-    enabled: ${ARAN_TRACING_ENABLED:false}
+    export:
+      enabled: ${ARAN_TRACING_ENABLED:false}
     sampling:
       probability: ${ARAN_TRACING_SAMPLE_RATE:0.1}   # 10 % by default; set to 1.0 in dev
 
@@ -172,6 +178,12 @@ aran:
     # operator's own subnet. Leave false on-prem, and for local development — the dev
     # stack and the e2e suite both probe loopback.
     block-private-networks: ${ARAN_BLOCK_PRIVATE_NETWORKS:false}
+
+    # Aran's own services are refused as a repository target whatever the flag above says. The
+    # guard reads their addresses from the URLs this file already holds. This list adds services
+    # Aran has no URL for, as comma-separated host:port pairs: the lake's object store in a
+    # standalone install (compose.standalone.yml sets it).
+    own-services: ${ARAN_OWN_SERVICES:}
 
     # --- Which credentials this deployment accepts, for EVERY client ---
     # One policy, enforced server-side in AuthPolicyFilter and published at
@@ -222,6 +234,14 @@ aran:
       # ⚠ DEV-ONLY default — override in any deployed environment.
       client-secret: ${ARAN_KEYCLOAK_ADMIN_CLIENT_SECRET:dev-backend-secret-change-in-prod}
 
+  # --- Background jobs ---
+  jobs:
+    # How long a job (a build, an import, a refresh, a compile, profiling) may stay pending or
+    # running before Aran fails it with JOB_TIMEOUT and interrupts its thread. Checked once a
+    # minute. A call stuck inside the query engine's native code is not stopped by the interrupt
+    # and may still finish afterwards; the job stays failed.
+    deadline: ${ARAN_JOBS_DEADLINE:2h}
+
   # --- S3 lake service integration (aran-lake) ---
   lake:
     url: ${ARAN_LAKE_URL:http://localhost:8085}
@@ -237,6 +257,15 @@ aran:
 
   # --- Query engine ---
   query:
+    # Wall-clock ceiling on a whole-result COPY run on a request thread: a query export and the
+    # JDBC reads of the graph, products and sources schemas. Longer than the 120 s an interactive
+    # query gets, because these return every row; a product build is a background job and runs
+    # without it.
+    export-timeout: ${ARAN_QUERY_EXPORT_TIMEOUT:15m}
+    # How much one query may spill to disk when it sorts, joins or groups more than fits in
+    # memory. Each query spills to a directory of its own, so this bounds one query; a query
+    # past it fails instead of filling the disk.
+    max-temp-directory-size: ${ARAN_QUERY_MAX_TEMP_DIRECTORY_SIZE:10GiB}
     # On-disk cache of lake snapshots, transcoded to Parquet on fill. Snapshots are immutable and
     # content-addressed (a re-ingest mints a new snapshotId), so entries never go stale — the only
     # policy is eviction. See SnapshotCache for the full contract.
@@ -273,6 +302,12 @@ aran:
       # only — when it trips, the plan shape depends on the machine.
       production-budget: ${ARAN_PLANNER_PRODUCTION_BUDGET:50000}
       wall-clock-guard: ${ARAN_PLANNER_WALL_CLOCK_GUARD:20s}
+      # Experimental, off by default. When on, a join whose far side contributes no column is
+      # removed if the source database declares a foreign key on its columns. The key is
+      # trusted, not checked: the two tables are read from lake copies taken by separate
+      # imports, and with the copies out of step the rewritten query returns rows the join
+      # would have dropped.
+      join-elimination: ${ARAN_PLANNER_JOIN_ELIMINATION:false}
     placement:
       enabled: ${ARAN_PLACEMENT_ENABLED:true}
       # Per-ROW weights (byte widths cancel while both leaves move the same columns).
@@ -287,9 +322,10 @@ aran:
   # --- FREYJA sidecar (profiling + join discovery) ---
   freyja:
     url: ${ARAN_FREYJA_URL:http://localhost:8086}
-    # Must equal the sidecar's FREYJA_SHARED_SECRET. freyja enforces the bearer only
-    # when its own variable is set, so an empty value here sends no header and keeps a
-    # sidecar started before this existed working. Set BOTH before freyja is reachable
+    # Must equal one of the sidecar's secrets (FREYJA_SHARED_SECRETS or
+    # FREYJA_SHARED_SECRET). freyja refuses to start without one and authenticates every
+    # request but its health probes, so an empty value here sends no header and every call
+    # is refused with 401. Replace the dev value on both sides before freyja is reachable
     # from anywhere but localhost.
     secret: ${ARAN_FREYJA_SECRET:dev-freyja-secret-change-in-prod}
 
@@ -298,6 +334,12 @@ aran:
     base-url: ${ARAN_FUSEKI_URL:http://localhost:3030}
     username: ${ARAN_FUSEKI_USERNAME:admin}
     password: ${ARAN_FUSEKI_PASSWORD:admin}
+    # A Fuseki that accepts a connection and never answers would otherwise hold every request
+    # and job that reads the schema graph. The request timeout bounds every request until Fuseki
+    # starts answering: queries, updates, graph writes and dataset provisioning. An answer that
+    # stalls after its headers is not bounded.
+    connect-timeout: ${ARAN_FUSEKI_CONNECT_TIMEOUT:5s}
+    request-timeout: ${ARAN_FUSEKI_REQUEST_TIMEOUT:60s}
 
   # --- Licensing ---------------------------------------------------------
   # `mode` selects the LicenseProvider implementation. Three values:
@@ -396,6 +438,13 @@ aran:
   cubes:
     enabled: ${ARAN_CUBES_ENABLED:false}
 
+  # One backend process per database: the startup sweep fails every job left PENDING or RUNNING,
+  # which would fail a second process's live jobs. With this on, startup takes a PostgreSQL
+  # advisory lock and refuses to start while another backend holds it (SingleInstanceLock). Only
+  # the test suite, which starts several application contexts against one database, turns it off.
+  single-instance:
+    enforce: ${ARAN_SINGLE_INSTANCE_ENFORCE:true}
+
   # Gap 2 — the produce-side Iceberg REST catalog (/api/iceberg/v1). Every file location in the
   # served table metadata is minted under this origin + /api/iceberg/files. Blank (the default)
   # derives the origin from each request, which is right whenever clients reach Aran directly;
@@ -403,6 +452,12 @@ aran:
   # or clients will be handed file URLs they cannot reach.
   iceberg:
     public-base-url: ${ARAN_ICEBERG_PUBLIC_BASE_URL:}
+    # An Iceberg catalog a member registers names where a table's files are, and Aran reads only
+    # s3://, s3a://, http:// and https:// locations. True also accepts a local path or file: URL,
+    # which is how development reads a catalog over a local warehouse. It lets the catalog read
+    # any file this process can read: keep it false wherever someone other than the operator can
+    # register a catalog.
+    allow-local-locations: ${ARAN_ICEBERG_ALLOW_LOCAL_LOCATIONS:false}
 
 logging:
   # Set ARAN_LOG_FORMAT=ecs in production to emit structured JSON logs (ECS schema).
@@ -410,6 +465,13 @@ logging:
   structured:
     format:
       console: ${ARAN_LOG_FORMAT:}
+  # The plaintext line's correlation part: the request's correlation id (the MDC key RequestTrace
+  # owns, the id the UI shows beside an error and the lake and FREYJA log), then the trace and
+  # span ids. Without it a quoted id could not be found in Aran's own log. Each bracket is
+  # dropped when its ids are not bound, so a startup line carries no empty brackets.
+  pattern:
+    correlation: >-
+      %replace([%X{correlationId:-}] ){'^\[\] $', ''}%replace([%X{traceId:-}-%X{spanId:-}] ){'^\[-\] $', ''}
   level:
     edu.upc.dtak.aran: INFO
     edu.upc.dtak.aran.plugin: INFO

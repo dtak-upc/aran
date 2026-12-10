@@ -19,6 +19,7 @@ import re
 import socket
 import subprocess
 import sys
+import sysconfig
 import time
 from pathlib import Path
 
@@ -207,11 +208,25 @@ def test_stop_frees_a_dev_port_nothing_recorded_but_not_its_clients(stack_env, t
                 p.wait()
 
 
+def _interpreter_binary() -> str:
+    """The binary that runs Python under the name it was started by.
+
+    On a macOS framework build ``sys.executable`` is a stub that re-executes
+    ``Python.app``'s binary under that binary's own path, so a process started through a
+    symlink to the stub shows up as Python, never under the symlink's name.
+    """
+    if sys.platform == "darwin" and sysconfig.get_config_var("PYTHONFRAMEWORK"):
+        app = Path(sys.base_prefix) / "Resources" / "Python.app" / "Contents" / "MacOS" / "Python"
+        if app.exists():
+            return str(app)
+    return sys.executable
+
+
 def test_stop_spares_a_container_port_forwarder_on_a_dev_port(stack_env, tmp_path):
     # The containerised lake publishes 8085, so its listener is docker-proxy, or on macOS Docker
     # Desktop's own backend. A symlink gives the listener that process name.
     forwarder = tmp_path / "docker-proxy"
-    forwarder.symlink_to(sys.executable)
+    forwarder.symlink_to(_interpreter_binary())
     listener = _listen(str(forwarder), int(stack_env["ARAN_DEV_PORTS"]))
     try:
         _shutdown(stack_env, tmp_path)

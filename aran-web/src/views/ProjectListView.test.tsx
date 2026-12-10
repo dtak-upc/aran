@@ -4,6 +4,8 @@ import { MemoryRouter } from 'react-router-dom'
 import { CreateProjectModal, ProjectListView } from './ProjectListView'
 import { ProjectDetailPanel } from '../components/ProjectDetailPanel'
 import type { Project } from '../services/types'
+import { withQueryClient } from '@/test/withQueryClient'
+import { useProjectsStore } from '@/stores/projectsStore'
 
 /**
  * UI-OD3 / audit J1-F4: PUBLIC was offered, stored and never read — an admin made a "public"
@@ -29,7 +31,7 @@ describe('create project form', () => {
     const html = modal()
     expect(html).not.toContain('PUBLIC')
     expect(html).not.toContain('project-visibility')
-    expect(html).toContain('Only members see a project')
+    expect(html).toContain('Only its members and the organization')
   })
 
   it('keeps the e2e contract testids', () => {
@@ -45,18 +47,25 @@ describe('project list', () => {
     const html = renderToStaticMarkup(<MemoryRouter><ProjectListView /></MemoryRouter>)
     expect(html.toLowerCase()).not.toContain('>privacy<')
     expect(html).toContain('data-testid="projects-new-button"')
+    // One label for the act wherever it is offered: Home, this page, the palette and the checklist.
+    expect(html).toMatch(/data-testid="projects-new-button"[^>]*>.*?Create project<\/button>/)
+  })
+
+  it('says it is loading projects, not workspaces, while the list is read', () => {
+    useProjectsStore.setState({ projects: [], status: 'idle' } as never)
+    expect(renderToStaticMarkup(<MemoryRouter><ProjectListView /></MemoryRouter>)).toContain('Loading Projects...')
   })
 })
 
 describe('project detail panel', () => {
   const project: Project = {
     id: 'p-1', tenantId: 't-1', name: 'papers', description: '', createdBy: 'u-1',
-    createdAt: '2026-09-01T00:00:00Z', color: '#8B5CF6', privacy: 'PUBLIC', status: 'ACTIVE', progress: 0,
+    createdAt: '2026-09-01T00:00:00Z', color: '#8B5CF6', privacy: 'PUBLIC', status: 'ACTIVE', progress: 0, myRole: 'ADMIN',
   }
 
   it('does not show a stored PUBLIC — a value nothing honours — and shows Members instead', () => {
     const html = renderToStaticMarkup(
-      <MemoryRouter><ProjectDetailPanel project={project} onClose={() => {}} /></MemoryRouter>,
+      withQueryClient(<MemoryRouter><ProjectDetailPanel project={project} onClose={() => {}} /></MemoryRouter>),
     )
     expect(html).not.toContain('PUBLIC')
     expect(html).not.toContain('Privacy')

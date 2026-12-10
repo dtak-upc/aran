@@ -2,13 +2,10 @@ package edu.upc.dtak.aran.core.domain;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import edu.upc.dtak.aran.core.arch.MainSources;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.stream.Stream;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -46,45 +43,17 @@ class SourceDatabaseConnectionArchitectureTest {
      */
     private static final String DUCKDB_HELPER = "DuckDbSession.java";
 
-    /** Named, not discovered, so a new module has to be added here deliberately. */
-    private static final List<String> MODULE_ROOTS = List.of(
-            "aran-core", "aran-application", "aran-adapters", "aran-operators", "aran-client");
-
     @Test
     @DisplayName("no main-source file opens a source-database connection through DriverManager")
     void everySourceDatabaseConnectionComesFromTheDownloader() throws IOException {
-        Path root = repoRoot();
-        List<Path> scanned = new ArrayList<>();
         List<String> offenders = new ArrayList<>();
-
-        for (String module : MODULE_ROOTS) {
-            Path moduleDir = root.resolve(module);
-            if (!Files.isDirectory(moduleDir)) {
-                continue;
-            }
-            try (Stream<Path> tree = Files.walk(moduleDir)) {
-                List<Path> mainSources = tree
-                        .filter(p -> p.toString().endsWith(".java"))
-                        .filter(p -> p.toString().contains("/src/main/java/"))
-                        .toList();
-                for (Path source : mainSources) {
-                    scanned.add(source);
-                    if (source.getFileName().toString().equals(DUCKDB_HELPER)) {
-                        continue;
-                    }
-                    String text = Files.readString(source, StandardCharsets.UTF_8);
-                    for (String token : FORBIDDEN_TOKENS) {
-                        if (containsCall(text, token)) {
-                            offenders.add(root.relativize(source) + " — " + token);
-                        }
-                    }
+        for (MainSources.Source source : MainSources.scan(DUCKDB_HELPER)) {
+            for (String token : FORBIDDEN_TOKENS) {
+                if (containsCall(source.text(), token)) {
+                    offenders.add(source.path() + " — " + token);
                 }
             }
         }
-
-        // A path bug that scanned nothing would make the assertion below pass while proving
-        // nothing, which is the one way an architecture test fails silently.
-        assertThat(scanned).as("main-source files scanned").hasSizeGreaterThan(200);
 
         assertThat(offenders)
                 .as("a driver loaded by DriverDownloader lives in a child URLClassLoader that "
@@ -113,17 +82,5 @@ class SourceDatabaseConnectionArchitectureTest {
             }
             from = after;
         }
-    }
-
-    private static Path repoRoot() {
-        Path dir = Path.of(System.getProperty("user.dir")).toAbsolutePath();
-        while (dir != null && !Files.exists(dir.resolve("settings.gradle"))) {
-            dir = dir.getParent();
-        }
-        assertThat(dir)
-                .as("repository root (the directory holding settings.gradle) above "
-                        + System.getProperty("user.dir"))
-                .isNotNull();
-        return dir;
     }
 }

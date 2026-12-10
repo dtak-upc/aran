@@ -32,11 +32,15 @@ into env). Every request:
 ```
 Authorization: Bearer <aran's secret>
 X-Tenant-Id: <tenant uuid>
-X-Actor-Id: <user uuid, optional>
+X-Actor-Id: <user uuid, when a user or a user's job is behind the call>
+X-Correlation-ID: <the request's or job's correlation id>
 ```
 
 The lake validates the bearer, identifies the caller, accepts the tenant
-assertion, and records the actor for audit. Aran is responsible for:
+assertion, records the actor as `created_by` for audit, and logs the
+correlation id on each line of the request. FREYJA forwards both on the reads
+it makes while profiling for Aran. The actor is attribution, not authority:
+anyone holding a secret can assert any user. Aran is responsible for:
 
 1. Validating the user JWT (with Keycloak).
 2. Resolving the user's tenant.

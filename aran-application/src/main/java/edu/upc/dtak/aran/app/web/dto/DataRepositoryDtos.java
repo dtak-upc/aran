@@ -4,8 +4,10 @@ import com.fasterxml.jackson.annotation.JsonSubTypes;
 import com.fasterxml.jackson.annotation.JsonTypeInfo;
 import edu.upc.dtak.aran.core.domain.*;
 import edu.upc.dtak.aran.core.source.SingerTapCatalog;
+import edu.upc.dtak.aran.core.util.CredentialMask;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Size;
 import java.time.Instant;
 import java.util.UUID;
 import org.jspecify.annotations.Nullable;
@@ -41,15 +43,15 @@ public final class DataRepositoryDtos {
     }
 
     public record RelationalDatabaseRepositoryRequest(
-            @NotBlank String name,
+            @NotBlank @Size(max = 255, message = "repository name must be at most 255 characters") String name,
             String description,
-            @NotBlank String engine,
-            @NotBlank String host,
+            @NotBlank @Size(max = 64, message = "engine must be at most 64 characters") String engine,
+            @NotBlank @Size(max = 255, message = "host must be at most 255 characters") String host,
             @NotNull Integer port,
-            @NotBlank String database,
-            String username,
+            @NotBlank @Size(max = 255, message = "database must be at most 255 characters") String database,
+            @Size(max = 255, message = "username must be at most 255 characters") String username,
             String password,
-            String schema,
+            @Size(max = 255, message = "schema must be at most 255 characters") String schema,
             // Boxed so a request without the field means "not federated" instead of a
             // Jackson 500 (FAIL_ON_NULL_FOR_PRIMITIVES) — pre-V17 clients omit it.
             Boolean federated
@@ -69,14 +71,14 @@ public final class DataRepositoryDtos {
     }
 
     public record ObjectStorageRepositoryRequest(
-            @NotBlank String name,
+            @NotBlank @Size(max = 255, message = "repository name must be at most 255 characters") String name,
             String description,
-            @NotBlank String provider,
-            String endpoint,
-            @NotBlank String bucketName,
-            String accessKey,
+            @NotBlank @Size(max = 64, message = "provider must be at most 64 characters") String provider,
+            @Size(max = 1024, message = "endpoint must be at most 1024 characters") String endpoint,
+            @NotBlank @Size(max = 255, message = "bucketName must be at most 255 characters") String bucketName,
+            @Size(max = 255, message = "accessKey must be at most 255 characters") String accessKey,
             String secretKey,
-            String region
+            @Size(max = 64, message = "region must be at most 64 characters") String region
     ) implements DataRepositoryRequest {
         @Override
         public DataRepository toDomain(UUID id, UUID projectId, UUID tenantId) {
@@ -98,7 +100,7 @@ public final class DataRepositoryDtos {
      * {@code rootPath} is accepted and the field ignored — there is no directory behind this kind.
      */
     public record FileSystemRepositoryRequest(
-            @NotBlank String name,
+            @NotBlank @Size(max = 255, message = "repository name must be at most 255 characters") String name,
             String description
     ) implements DataRepositoryRequest {
         @Override
@@ -121,9 +123,9 @@ public final class DataRepositoryDtos {
      *               entry by entry because one map holds both public and secret settings)
      */
     public record SingerTapRepositoryRequest(
-            @NotBlank String name,
+            @NotBlank @Size(max = 255, message = "repository name must be at most 255 characters") String name,
             String description,
-            @NotBlank String tapId,
+            @NotBlank @Size(max = 64, message = "tapId must be at most 64 characters") String tapId,
             java.util.Map<String, String> config
     ) implements DataRepositoryRequest {
         @Override
@@ -143,16 +145,16 @@ public final class DataRepositoryDtos {
      * points at (data plane). Either may legitimately be blank — a public catalog, a public store.
      */
     public record IcebergRestRepositoryRequest(
-            @NotBlank String name,
+            @NotBlank @Size(max = 255, message = "repository name must be at most 255 characters") String name,
             String description,
-            @NotBlank String catalogUri,
-            String warehouse,
+            @NotBlank @Size(max = 512, message = "catalogUri must be at most 512 characters") String catalogUri,
+            @Size(max = 255, message = "warehouse must be at most 255 characters") String warehouse,
             String token,
-            String provider,
-            String endpoint,
-            String accessKey,
+            @Size(max = 64, message = "provider must be at most 64 characters") String provider,
+            @Size(max = 1024, message = "endpoint must be at most 1024 characters") String endpoint,
+            @Size(max = 255, message = "accessKey must be at most 255 characters") String accessKey,
             String secretKey,
-            String region
+            @Size(max = 64, message = "region must be at most 64 characters") String region
     ) implements DataRepositoryRequest {
         @Override
         public DataRepository toDomain(UUID id, UUID projectId, UUID tenantId) {
@@ -229,7 +231,7 @@ public final class DataRepositoryDtos {
                         relational.name(), relational.description(),
                         relational.engine(), relational.host(), relational.port(),
                         relational.database(), relational.username(),
-                        (relational.password() == null || relational.password().isEmpty()) ? "" : "********",
+                        CredentialMask.mask(relational.password()),
                         relational.schema(),
                         relational.federated(),
                         check
@@ -239,7 +241,7 @@ public final class DataRepositoryDtos {
                         objectStorage.name(), objectStorage.description(),
                         objectStorage.provider(), objectStorage.endpoint(),
                         objectStorage.bucketName(), objectStorage.accessKey(),
-                        (objectStorage.secretKey() == null || objectStorage.secretKey().isEmpty()) ? "" : "********",
+                        CredentialMask.mask(objectStorage.secretKey()),
                         objectStorage.region(),
                         check
                 );
@@ -259,9 +261,9 @@ public final class DataRepositoryDtos {
                         iceberg.name(), iceberg.description(),
                         iceberg.catalogUri(), iceberg.warehouse(),
                         // Both credentials masked independently — see the request record.
-                        (iceberg.token() == null || iceberg.token().isEmpty()) ? "" : "********",
+                        CredentialMask.mask(iceberg.token()),
                         iceberg.provider(), iceberg.endpoint(), iceberg.accessKey(),
-                        (iceberg.secretKey() == null || iceberg.secretKey().isEmpty()) ? "" : "********",
+                        CredentialMask.mask(iceberg.secretKey()),
                         iceberg.region(),
                         check
                 );
@@ -287,7 +289,7 @@ public final class DataRepositoryDtos {
                     .forEach((key, value) -> masked.put(key,
                             (secretKeys != null && !secretKeys.contains(key)) || value.isEmpty()
                                     ? value
-                                    : "********"));
+                                    : CredentialMask.MASKED));
             return masked;
         }
     }

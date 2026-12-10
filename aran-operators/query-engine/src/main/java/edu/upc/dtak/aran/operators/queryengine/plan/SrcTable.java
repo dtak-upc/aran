@@ -83,7 +83,7 @@ final class SrcTable extends AbstractTable implements ScannableTable, ProfileBac
      * declare, so {@link Statistics#of} rather than a bespoke {@link Statistic} implementation.
      * {@code rowCount() <= 0} means "not profiled" ({@link MappingCatalog.SourceView#rowCount()}),
      * which Calcite reads as "unknown" via a {@code null} row count, not zero rows — the same
-     * guard {@link WrapperTable}/{@link IntegratedClassTable} apply.
+     * guard {@link WrapperStatistic} applies.
      */
     @Override
     public Statistic getStatistic() {
@@ -94,26 +94,6 @@ final class SrcTable extends AbstractTable implements ScannableTable, ProfileBac
     @Override
     public Enumerable<Object[]> scan(DataContext root) {
         throw new UnsupportedOperationException("Not executed by Calcite");
-    }
-
-    /**
-     * Exact NDV for the raw column at {@code ordinal}, or {@code null}.
-     *
-     * <p>{@code cardinality <= 0} is treated as no evidence at all, not "zero distinct values" —
-     * the same reading {@link WrapperTable#columnNdv} and {@link IntegratedClassTable#columnNdv}
-     * give it.
-     */
-    @Override
-    public @Nullable Double columnNdv(int ordinal) {
-        ColumnProfile profile = profileAt(ordinal);
-        return profile == null || profile.cardinality() <= 0 ? null : (double) profile.cardinality();
-    }
-
-    /** Null fraction for the raw column at {@code ordinal}, or {@code null} — see {@link #columnNdv}. */
-    @Override
-    public @Nullable Double columnNullFraction(int ordinal) {
-        ColumnProfile profile = profileAt(ordinal);
-        return profile == null ? null : profile.incompleteness();
     }
 
     /**
@@ -133,7 +113,8 @@ final class SrcTable extends AbstractTable implements ScannableTable, ProfileBac
      * raw {@code src_} relation, which is what {@link WrapperExpansion#probe} needs to trust this
      * class for.
      */
-    private @Nullable ColumnProfile profileAt(int ordinal) {
+    @Override
+    public @Nullable ColumnProfile profileAt(int ordinal) {
         if (ordinal < 0 || ordinal >= columns.size()) {
             return null;
         }
@@ -142,7 +123,7 @@ final class SrcTable extends AbstractTable implements ScannableTable, ProfileBac
             return null;
         }
         for (ColumnProfile cp : source.profiles()) {
-            if ("SNAPSHOT".equals(cp.subject()) && cp.columnName().equals(propertyIri)) {
+            if (cp.measuredOverSnapshotRows() && cp.columnName().equals(propertyIri)) {
                 return cp;
             }
         }

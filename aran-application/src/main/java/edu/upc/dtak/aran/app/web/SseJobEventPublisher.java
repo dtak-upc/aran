@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.BooleanSupplier;
 import org.jspecify.annotations.NullMarked;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -36,36 +37,51 @@ public class SseJobEventPublisher implements JobEventPublisher {
     /** Named so the client can listen for exactly this and ignore keep-alives. */
     private static final String EVENT_NAME = "job";
 
-    private final ConcurrentHashMap<UUID, CopyOnWriteArrayList<SseEmitter>> listeners = new ConcurrentHashMap<>();
+    /** A watcher: its stream, and whether the person who opened it may still read the job. */
+    private record Listener(SseEmitter emitter, BooleanSupplier mayStillRead) {}
+
+    private final ConcurrentHashMap<UUID, CopyOnWriteArrayList<Listener>> listeners = new ConcurrentHashMap<>();
     private final ObjectMapper objectMapper;
 
     public SseJobEventPublisher(ObjectMapper objectMapper) {
         this.objectMapper = objectMapper;
     }
 
-    /** Register an emitter for a job. It is removed on completion, timeout or error. */
-    public void register(UUID jobId, SseEmitter emitter) {
-        listeners.computeIfAbsent(jobId, id -> new CopyOnWriteArrayList<>()).add(emitter);
-        emitter.onCompletion(() -> remove(jobId, emitter));
-        emitter.onTimeout(() -> remove(jobId, emitter));
-        emitter.onError(ex -> remove(jobId, emitter));
+    /**
+     * Register an emitter for a job. It is removed on completion, timeout or error.
+     *
+     * @param mayStillRead asked before each event: a stream outlives the check that opened it by
+     *                     up to its timeout, and a person removed from the project meanwhile must
+     *                     not be sent the job's later states or its result
+     */
+    public void register(UUID jobId, SseEmitter emitter, BooleanSupplier mayStillRead) {
+        Listener listener = new Listener(emitter, mayStillRead);
+        listeners.computeIfAbsent(jobId, id -> new CopyOnWriteArrayList<>()).add(listener);
+        emitter.onCompletion(() -> remove(jobId, listener));
+        emitter.onTimeout(() -> remove(jobId, listener));
+        emitter.onError(ex -> remove(jobId, listener));
     }
 
     @Override
     public void publish(UUID jobId, Job snapshot) {
-        List<SseEmitter> emitters = listeners.get(jobId);
-        if (emitters == null || emitters.isEmpty()) {
+        List<Listener> watching = listeners.get(jobId);
+        if (watching == null || watching.isEmpty()) {
             return;
         }
 
         String payload = objectMapper.writeValueAsString(JobDto.from(snapshot, objectMapper));
-        for (SseEmitter emitter : emitters) {
+        for (Listener listener : watching) {
+            if (!mayStillRead(jobId, listener)) {
+                remove(jobId, listener);
+                complete(jobId, listener.emitter());
+                continue;
+            }
             try {
-                emitter.send(SseEmitter.event().name(EVENT_NAME).data(payload));
+                listener.emitter().send(SseEmitter.event().name(EVENT_NAME).data(payload));
             } catch (IOException | IllegalStateException ex) {
                 // The client went away mid-send. Its loss is recoverable with a GET.
                 log.debug("Dropping SSE emitter for job {}", jobId, ex);
-                remove(jobId, emitter);
+                remove(jobId, listener);
             }
         }
 
@@ -74,23 +90,37 @@ public class SseJobEventPublisher implements JobEventPublisher {
         }
     }
 
-    private void closeAll(UUID jobId) {
-        List<SseEmitter> emitters = listeners.remove(jobId);
-        if (emitters == null) {
-            return;
-        }
-        for (SseEmitter emitter : emitters) {
-            try {
-                emitter.complete();
-            } catch (RuntimeException ex) {
-                log.debug("Completing SSE emitter for job {} failed", jobId, ex);
-            }
+    /** A check that cannot answer closes the stream: the job row is still there to GET. */
+    private static boolean mayStillRead(UUID jobId, Listener listener) {
+        try {
+            return listener.mayStillRead().getAsBoolean();
+        } catch (RuntimeException ex) {
+            log.debug("Access check failed for a watcher of job {}; closing its stream", jobId, ex);
+            return false;
         }
     }
 
-    private void remove(UUID jobId, SseEmitter emitter) {
+    private void closeAll(UUID jobId) {
+        List<Listener> watching = listeners.remove(jobId);
+        if (watching == null) {
+            return;
+        }
+        for (Listener listener : watching) {
+            complete(jobId, listener.emitter());
+        }
+    }
+
+    private static void complete(UUID jobId, SseEmitter emitter) {
+        try {
+            emitter.complete();
+        } catch (RuntimeException ex) {
+            log.debug("Completing SSE emitter for job {} failed", jobId, ex);
+        }
+    }
+
+    private void remove(UUID jobId, Listener listener) {
         listeners.computeIfPresent(jobId, (id, list) -> {
-            list.remove(emitter);
+            list.remove(listener);
             return list.isEmpty() ? null : list;
         });
     }

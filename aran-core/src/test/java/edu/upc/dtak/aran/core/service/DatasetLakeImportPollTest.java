@@ -8,12 +8,8 @@ import edu.upc.dtak.aran.core.domain.RelationalDatabaseRepository;
 import edu.upc.dtak.aran.core.domain.TenantRole;
 import edu.upc.dtak.aran.core.fake.CapturingLakeClient;
 import edu.upc.dtak.aran.core.fake.InMemoryJobRepository;
-import edu.upc.dtak.aran.core.fake.RecordingUsageEventRepository;
-import edu.upc.dtak.aran.core.fake.UncappedLicenses;
+import edu.upc.dtak.aran.core.fake.NoopBootstrapOperator;
 import edu.upc.dtak.aran.core.identity.AuthenticatedUser;
-import edu.upc.dtak.aran.core.operator.OperatorOrchestrator;
-import edu.upc.dtak.aran.core.operator.OperatorRequest;
-import edu.upc.dtak.aran.core.operator.OperatorResult;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -61,7 +57,7 @@ class DatasetLakeImportPollTest {
      * A lake whose polls are scripted: {@code failures} polls throw before each one that answers,
      * and {@code terminal} decides whether answering ever means "done".
      */
-    private static final class ScriptedLakeClient extends CapturingLakeClient {
+    private static class ScriptedLakeClient extends CapturingLakeClient {
         private final AtomicInteger failuresLeft;
         private final boolean terminal;
         final AtomicInteger polls = new AtomicInteger();
@@ -95,26 +91,14 @@ class DatasetLakeImportPollTest {
     private final Map<UUID, Dataset> stored = new java.util.HashMap<>();
     private final InMemoryJobRepository jobs = new InMemoryJobRepository();
 
-    private static final edu.upc.dtak.aran.core.operator.Operator NOOP_BOOTSTRAP =
-            new edu.upc.dtak.aran.core.operator.Operator() {
-                @Override public String getOperatorId() { return "bootstrapping"; }
-                @Override public String getDisplayName() { return "no-op bootstrap"; }
-                @Override public OperatorResult execute(OperatorRequest request) {
-                    return OperatorResult.success(Map.of());
-                }
-            };
-
     private DatasetService service(ScriptedLakeClient lake, Duration timeout, Duration interval) {
         // A real JobService on a direct executor: the import body runs inline and its outcome is
         // written to the job row, which is what these tests assert on.
         JobService jobService = new JobService(jobs, Runnable::run, (jobId, snapshot) -> { });
-        return new DatasetService(
-                datasetRepository, repositoryService, lake,
-                new OperatorOrchestrator(List.of(NOOP_BOOTSTRAP)), jobService,
-                new UsageService(new RecordingUsageEventRepository()),
-                UncappedLicenses.create(), Optional.empty(), Optional.empty(), Optional.empty(),
-                Optional.empty(), org.mockito.Mockito.mock(IntegrationModelService.class),
-                Optional.empty(), Optional.empty(), timeout, interval);
+        return DatasetServiceFixture.over(datasetRepository, repositoryService, lake)
+                .operators(new NoopBootstrapOperator()).jobService(jobService)
+                .lakeImport(timeout, interval)
+                .build();
     }
 
     private static AuthenticatedUser caller() {
@@ -138,8 +122,8 @@ class DatasetLakeImportPollTest {
                 .thenAnswer(inv -> Optional.ofNullable(stored.get(inv.<UUID>getArgument(1))));
 
         DataRepository repository = postgres();
-        when(repositoryService.getRepository(any(), any(), any())).thenReturn(repository);
-        when(repositoryService.listAvailableDatasets(any(), any(), any())).thenReturn(List.of("venue"));
+        when(repositoryService.getRepository(any(), any(), any(), any())).thenReturn(repository);
+        when(repositoryService.listAvailableDatasets(any(), any(), any(), any())).thenReturn(List.of("venue"));
         when(repositoryService.buildPostgresConnectionUri(any()))
                 .thenReturn("postgresql://u:p@db.internal:5432/sales");
     }
@@ -193,5 +177,47 @@ class DatasetLakeImportPollTest {
         assertThat(job.status()).isEqualTo(JobStatus.FAILED);
         assertThat(job.errorCode()).isEqualTo("LAKE_POLL_FAILED");
         assertThat(job.errorMessage()).contains(LAKE_JOB_ID);
+    }
+
+    @Test
+    @DisplayName("an import past the job deadline leaves its dataset FAILED and does not attach a late copy")
+    void import_past_the_job_deadline() {
+        java.util.concurrent.atomic.AtomicReference<java.time.Instant> now =
+                new java.util.concurrent.atomic.AtomicReference<>(java.time.Instant.parse("2026-12-09T10:00:00Z"));
+        java.time.Clock clock = new java.time.Clock() {
+            @Override public java.time.ZoneId getZone() { return java.time.ZoneOffset.UTC; }
+            @Override public java.time.Clock withZone(java.time.ZoneId zone) { return this; }
+            @Override public java.time.Instant instant() { return now.get(); }
+        };
+        JobService timed = new JobService(jobs, Runnable::run, (jobId, snapshot) -> { }, clock, Duration.ofHours(2));
+        List<edu.upc.dtak.aran.core.domain.DatasetStatus> atTimeout = new java.util.ArrayList<>();
+        ScriptedLakeClient lake = new ScriptedLakeClient(0, true) {
+            @Override
+            public LakeJob getLakeJob(UUID tenantId, String jobId) {
+                // The lake is still copying when the deadline sweep runs, then finishes anyway.
+                now.set(now.get().plus(Duration.ofHours(3)));
+                timed.endOverdue();
+                Thread.interrupted();
+                atTimeout.add(stored.values().iterator().next().bootstrapStatus());
+                return super.getLakeJob(tenantId, jobId);
+            }
+        };
+        DatasetService service = DatasetServiceFixture.over(datasetRepository, repositoryService, lake)
+                .operators(new NoopBootstrapOperator()).jobService(timed)
+                .lakeImport(Duration.ofSeconds(30), Duration.ofMillis(1))
+                .build();
+
+        UUID jobId = java.util.Objects.requireNonNull(service
+                .registerDatasetFromRepositoryTable(caller(), PROJECT, REPOSITORY, "venue").bootstrapJobId());
+
+        assertThat(atTimeout)
+                .as("the sweep fails the waiting dataset itself, without waiting for the stuck import")
+                .containsExactly(edu.upc.dtak.aran.core.domain.DatasetStatus.FAILED);
+        Job job = jobs.findById(new edu.upc.dtak.aran.core.tenant.TenantContext(TENANT.toString()), jobId)
+                .orElseThrow();
+        assertThat(job.errorCode()).isEqualTo(JobService.TIMEOUT_CODE);
+        Dataset dataset = stored.values().iterator().next();
+        assertThat(dataset.bootstrapStatus()).isEqualTo(edu.upc.dtak.aran.core.domain.DatasetStatus.FAILED);
+        assertThat(dataset.snapshotId()).as("the late copy is not attached").isNull();
     }
 }

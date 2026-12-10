@@ -1,5 +1,6 @@
 package edu.upc.dtak.aran.app.web;
 
+import edu.upc.dtak.aran.app.identity.CurrentUserResolver;
 import edu.upc.dtak.aran.app.security.ApiTokenAuthentication;
 import edu.upc.dtak.aran.core.domain.ApiTokenScope;
 import edu.upc.dtak.aran.core.domain.TenantRole;
@@ -61,7 +62,7 @@ class MeControllerTest {
     @Test
     @DisplayName("cubes off is what a deployment that has not enabled them is told")
     void cubesOff() {
-        MeController.MeResponse me = new MeController(identity, false).me();
+        MeController.MeResponse me = new MeController(new CurrentUserResolver(identity), identity, false).me();
 
         assertThat(me.features().cubes()).isFalse();
         // The user half is untouched by the addition.
@@ -72,7 +73,7 @@ class MeControllerTest {
     @Test
     @DisplayName("cubes on is reported too — the SPA renders the wizard off this and nothing else")
     void cubesOn() {
-        assertThat(new MeController(identity, true).me().features().cubes()).isTrue();
+        assertThat(new MeController(new CurrentUserResolver(identity), identity, true).me().features().cubes()).isTrue();
     }
 
     @Test
@@ -85,7 +86,7 @@ class MeControllerTest {
                 new AuthenticatedUser(userId, "sub-1", tenantId, TenantRole.MEMBER),
                 ApiTokenScope.values()[0], UUID.randomUUID()));
 
-        MeController.MeResponse me = new MeController(identity, false).me();
+        MeController.MeResponse me = new MeController(new CurrentUserResolver(identity), identity, false).me();
 
         assertThat(me.userId()).isEqualTo(userId);
         assertThat(me.email()).isEqualTo("who@example.com");

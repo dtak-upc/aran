@@ -1,11 +1,10 @@
 """
 Aran-facing API schemas.
 
-Replaces the path-based ``app/models/schemas.py``. Everything is
-UUID-keyed; nothing accepts or returns a filesystem path.
+Everything is UUID-keyed; nothing accepts or returns a filesystem path.
 
-These models are the wire shape between Aran and FREYJA's optional
-sidecar. The library-mode entrypoint (``execute_profile``) uses the
+These models are the wire shape between Aran and FREYJA's HTTP sidecar.
+The library entrypoint beneath it (``execute_profile``) uses the
 native types (``UUID``, ``ProfileOptions``) and doesn't go through
 Pydantic at all — the API is the only place that validates.
 """
@@ -153,14 +152,20 @@ class ProfileResponse(BaseModel):
         default_factory=dict,
         description="Map of column_name to per-column failure message.",
     )
+    excluded: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Map of column_name to why the column carries no profile although nothing failed "
+            "(an entirely NULL column has nothing to measure)."
+        ),
+    )
     elapsed_seconds: float | None = None
 
 
 # ---- Distance ---- #
-# Distances are an in-process step in Aran's pipeline (PROFILE → ALIGN);
-# they don't talk to the lake. The schemas exist so the sidecar can
-# expose them for development/debugging, but Aran's production path
-# probably calls the library directly.
+# The request/response models of /operators/distance and /operators/rank,
+# which Aran's join-discovery operator calls over HTTP. Neither talks to the
+# lake: profiles arrive in the request.
 
 class DistancesRequest(BaseModel):
     """
@@ -178,15 +183,6 @@ class DistancesRequest(BaseModel):
     )
     candidates: list[ColumnProfileResponse] = Field(
         description="Candidate column profiles to compare against."
-    )
-    population_stats: dict[str, dict[str, float]] | None = Field(
-        default=None,
-        description=(
-            "Z-score normalization parameters keyed by metric name: "
-            "``{metric: {mean: m, std: s}, ...}``. If None, distances "
-            "are computed on raw values — typically only sensible for "
-            "training data, not online discovery."
-        ),
     )
 
 
@@ -216,7 +212,6 @@ class RankingRequest(BaseModel):
 
     tenant_id: UUID
     distances: list[DistanceRow]
-    top_k: int = Field(default=10, ge=1, le=10_000)
     method: str = Field(default="ml", description="Method to rank: 'ml' (predict using GB model) or 'exact' (calculate using MJ and K)")
     strictness: float = Field(default=0.25, ge=0.0, le=1.0, description="Strictness parameter for exact join quality calculation")
 

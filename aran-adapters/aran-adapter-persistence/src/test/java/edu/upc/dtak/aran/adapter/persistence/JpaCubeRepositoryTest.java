@@ -108,7 +108,7 @@ class JpaCubeRepositoryTest {
     }
 
     @Test
-    @DisplayName("find and list name the tenant themselves — the @Filter is not the boundary")
+    @DisplayName("find and list name the tenant themselves")
     void readsAreTenantScoped() {
         JpaCubeRepository repository = new JpaCubeRepository(jpa);
         UUID projectId = UUID.randomUUID();

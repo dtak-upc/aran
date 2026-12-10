@@ -119,7 +119,8 @@ class KeycloakAdminAdapterIT {
         JsonNode back = user(subject);
         assertThat(back.path("enabled").asBoolean()).isTrue();
         assertThat(back.path("email").asText()).isEqualTo(email);
-        assertThat(back.path("firstName").asText()).isEqualTo("Marta Pérez");
+        assertThat(back.path("firstName").asText()).isEqualTo("Marta");
+        assertThat(back.path("lastName").asText()).isEqualTo("Pérez");
         assertThat(back.path("username").asText()).isEqualTo(email);
     }
 
@@ -183,6 +184,60 @@ class KeycloakAdminAdapterIT {
         assertThat(passwordGrantError(email, "NewPassw0rd-b2"))
                 .as("the right password, held at the forced change")
                 .isNotEqualTo("Invalid user credentials");
+    }
+
+    /**
+     * The shipped realm's user profile requires a first name, and Keycloak sends an account that
+     * lacks a required name to an "update your profile" form at its first sign-in. A member's
+     * display name is split at its last space; a one-word name has no last name, which the realm
+     * does not require. Proven through Keycloak's own login: with a settled password, a password
+     * grant answers a token, which it refuses ("Account is not fully set up") while any action is
+     * pending.
+     */
+    @org.junit.jupiter.params.ParameterizedTest(name = "\"{0}\"")
+    @org.junit.jupiter.params.provider.CsvSource(delimiter = '|', value = {
+            "Marta Pérez|Marta|Pérez",
+            "Joan|Joan|",
+            "Anna Maria  Puig|Anna Maria|Puig"})
+    @DisplayName("a new account signs in without a profile form, its name split into first and last")
+    void newAccountSignsInWithoutAProfileForm(String displayName, String first, String last)
+            throws Exception {
+        KeycloakAdminAdapter adapter = adapter();
+        String email = "name-" + UUID.randomUUID() + "@example.org";
+        String subject = adapter.createUser(email, email, displayName);
+
+        JsonNode back = user(subject);
+        assertThat(back.path("firstName").asText()).isEqualTo(first);
+        assertThat(back.path("lastName").asText()).isEqualTo(last == null ? "" : last);
+        assertThat(back.path("requiredActions")).isEmpty();
+
+        String password = "Pw-" + UUID.randomUUID();
+        settlePassword(subject, password);
+        assertThat(passwordGrantError(email, password))
+                .as("no action pending: the grant answers a token, not an error")
+                .isEmpty();
+        assertThat(user(subject).path("requiredActions")).isEmpty();
+    }
+
+    /** A non-temporary password, so the only thing that could hold a sign-in is the profile. */
+    private static void settlePassword(String subject, String password) throws Exception {
+        String form = "grant_type=client_credentials&client_id=" + CLIENT_ID
+                + "&client_secret=" + URLEncoder.encode(CLIENT_SECRET, StandardCharsets.UTF_8);
+        HttpResponse<String> token = HTTP.send(HttpRequest.newBuilder()
+                .uri(URI.create(baseUrl + "/realms/" + REALM + "/protocol/openid-connect/token"))
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .POST(HttpRequest.BodyPublishers.ofString(form)).build(),
+                HttpResponse.BodyHandlers.ofString());
+        String bearer = JSON.readTree(token.body()).path("access_token").asText();
+        String body = JSON.writeValueAsString(java.util.Map.of(
+                "type", "password", "value", password, "temporary", false));
+        HttpResponse<String> response = HTTP.send(HttpRequest.newBuilder()
+                .uri(URI.create(baseUrl + "/admin/realms/" + REALM + "/users/" + subject + "/reset-password"))
+                .header("Authorization", "Bearer " + bearer)
+                .header("Content-Type", "application/json")
+                .PUT(HttpRequest.BodyPublishers.ofString(body)).build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(response.statusCode()).isEqualTo(204);
     }
 
     /** A password grant through the realm's public CLI client; the error_description it answers. */

@@ -117,33 +117,20 @@ class SourceAccessTest {
     }
 
     @Nested
-    @DisplayName("supportsFederation — the capability question")
+    @DisplayName("capability is not resolution")
     class Capability {
-
-        @ParameterizedTest
-        @ValueSource(strings = {"POSTGRESQL", "MYSQL", "MARIADB"})
-        @DisplayName("capability does not depend on whether federation was requested")
-        void capability_is_independent_of_configuration(String engine) {
-            // This is what separates "you have not turned it on" from "this engine cannot do it".
-            // Telling a user the first when the second is true is the honesty gap that runs one
-            // level below the repository-type fix.
-            assertThat(SourceAccess.supportsFederation(relational(engine, false))).isTrue();
-            assertThat(SourceAccess.supportsFederation(relational(engine, true))).isTrue();
-        }
-
-        @ParameterizedTest
-        @ValueSource(strings = {"ORACLE", "HBASE"})
-        @DisplayName("an engine with no scanner reports no capability")
-        void no_capability(String engine) {
-            assertThat(SourceAccess.supportsFederation(relational(engine, true))).isFalse();
-        }
 
         @Test
         @DisplayName("capability and resolution disagree exactly when federation was not requested")
         void capability_vs_resolution() {
+            // This is what separates "you have not turned it on" from "this engine cannot do it".
+            // Telling a user the first when the second is true is the honesty gap that runs one
+            // level below the repository-type fix. The engine's capability is its DuckDB extension,
+            // which RelationalEnginesTest pins per engine.
             RelationalDatabaseRepository pg = relational("POSTGRESQL", false);
 
-            assertThat(SourceAccess.supportsFederation(pg)).isTrue();
+            assertThat(RelationalEngines.defaults().find(pg.engine())
+                    .flatMap(RelationalEngine::duckDbExtension)).isPresent();
             assertThat(SourceAccess.resolve(pg, "papers")).isEqualTo(AccessMode.MATERIALIZED);
         }
     }

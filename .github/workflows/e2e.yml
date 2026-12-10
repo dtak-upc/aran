@@ -1,9 +1,9 @@
 name: E2E Tests
 
-# The e2e suite is this repo's most effective bug finder (it produced findings
-# F1–F24), so it also runs on merges to main rather than
-# only overnight — a nightly-only signal means a regression is found the morning
-# after and attributed to whichever of the day's merges is guessed first.
+# The e2e suite is this repo's most effective bug finder, so it also runs on
+# merges to main rather than only overnight — a nightly-only signal means a
+# regression is found the morning after and attributed to whichever of the
+# day's merges is guessed first.
 on:
   push:
     branches: [main]
@@ -47,35 +47,11 @@ jobs:
           cache: 'npm'
           cache-dependency-path: aran-web/package-lock.json
 
-      - name: Install Frontend Dependencies
-        working-directory: aran-web
-        run: npm ci
-
-      - name: Install Playwright Browsers
-        working-directory: aran-web
-        run: npx playwright install --with-deps chromium
-
-      # `make aran-lake` cannot be used here for two reasons: it starts the DEV
-      # compose stack (the suite's globalSetup owns its own stack on offset ports)
-      # and it ends in `exec uvicorn --reload`, a foreground server that never
-      # returns — so this step hung until the 60-minute job timeout. globalSetup
-      # runs the migrations and starts both services itself; all it needs is the
-      # venv, with freyja's dependencies in it (it launches freyja from the lake
-      # venv, which nothing here installed).
-      - name: Bootstrap Lake venv (no containers, no server)
-        run: make aran-lake-venv freyja-deps
-
-      # p1-mcp-live-client.spec.ts execs aran-mcp/.venv/bin/python directly
-      # (execFileSync, no existence check) to drive a real MCP client subprocess
-      # against this run's live Aran. Nothing else in this job creates that venv —
-      # globalSetup only touches the lake venv — so without this step the spec
-      # fails with ENOENT on every fresh checkout.
-      - name: Bootstrap aran-mcp venv (p1-mcp-live-client.spec.ts execs it directly)
-        run: make aran-mcp
-
-      - name: Run E2E Suite
-        working-directory: aran-web
-        run: npm run test:e2e
+      # The target installs what the suite runs from — aran-web's node modules (`npm ci` on a
+      # fresh runner), the lake venv with freyja's dependencies, aran-mcp's venv, Chromium —
+      # and then runs it; its Makefile comment says why each one is needed.
+      - name: Run E2E Suite (make e2e)
+        run: make e2e
         env:
           CI: true
 

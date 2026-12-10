@@ -151,7 +151,7 @@ public final class JdbcBulkExtractor {
             if (i > 0) {
                 sql.append(", ");
             }
-            sql.append('"').append(columns.get(i).replace("\"", "\"\"")).append('"')
+            sql.append(Names.sqlIdentifier(columns.get(i)))
                .append(' ')
                .append(duckDbType(sqlTypes.get(i), meta.getPrecision(i + 1), meta.getScale(i + 1)));
         }

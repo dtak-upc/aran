@@ -15,7 +15,8 @@ v0.2 changes vs v0.1
 * ``content_type`` is no longer defaulted to parquet — caller must pick.
 * New ``GET /api/snapshots/{id}/download`` mints a presigned GET URL.
 * Snapshot responses include ``derived_from_snapshot_id`` and ``derived_via_job_id``
-  for materialize lineage.
+  for lineage. Imports set ``derived_via_job_id``; nothing writes
+  ``derived_from_snapshot_id`` today (the field stays on the response).
 * Snapshot creation records the bearer caller-id for audit.
 """
 from __future__ import annotations
@@ -33,6 +34,13 @@ from aran_lake.auth.bearer import CallerIdentity, require_bearer
 from aran_lake.catalog import repositories as repo
 from aran_lake.catalog.session import get_session
 from aran_lake.config import Settings, get_settings
+from aran_lake.query.formats import (
+    CSV_TYPES,
+    EXCEL_TYPES,
+    JSON_TYPES,
+    PARQUET_TYPES,
+    normalize_content_type,
+)
 from aran_lake.storage.garage import (
     ObjectStore,
     is_tenant_owned_key,
@@ -76,24 +84,16 @@ class ExcelFormatOptions(BaseModel):
     model_config = ConfigDict(extra="forbid")
     sheet: str|int|None = Field(default=None)
 
-_PARQUET_PREFIXES = ("application/vnd.apache.parquet", "application/x-parquet", "application/parquet")
-_CSV_PREFIXES     = ("text/csv", "application/csv", "text/tab-separated-values")
-_JSON_PREFIXES    = ("application/x-ndjson", "application/jsonl", "application/json")
-_EXCEL_PREFIXES   = (
-    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    "application/vnd.ms-excel",
-)
-
 def _validate_format_options(content_type: str, options: dict[str, Any]) -> None:
     """Raise ValueError with a readable message if options don't match content_type."""
-    ct = content_type.lower().split(";", 1)[0].strip()
-    if ct in _PARQUET_PREFIXES:
+    ct = normalize_content_type(content_type)
+    if ct in PARQUET_TYPES:
         model, label = ParquetFormatOptions, "Parquet"
-    elif ct in _CSV_PREFIXES:
+    elif ct in CSV_TYPES:
         model, label = CSVFormatOptions, "CSV"
-    elif ct in _JSON_PREFIXES:
+    elif ct in JSON_TYPES:
         model, label = JSONFormatOptions, "JSON/NDJSON"
-    elif ct in _EXCEL_PREFIXES:
+    elif ct in EXCEL_TYPES:
         model, label = ExcelFormatOptions, "Excel"
     else:
         return  # unknown types are accepted; they'll fail at query time with a clear error
@@ -129,10 +129,7 @@ class SnapshotInitRequest(BaseModel):
 
     @model_validator(mode="after")
     def check_format_options(self) -> SnapshotInitRequest:
-        try:
-            _validate_format_options(self.content_type, self.format_options)
-        except ValueError as exc:
-            raise ValueError(str(exc)) from exc
+        _validate_format_options(self.content_type, self.format_options)
         return self
 
 

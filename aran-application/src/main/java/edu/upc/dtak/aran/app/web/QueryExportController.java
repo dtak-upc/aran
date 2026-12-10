@@ -1,9 +1,17 @@
 package edu.upc.dtak.aran.app.web;
 
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
+import io.swagger.v3.oas.annotations.tags.Tag;
 import edu.upc.dtak.aran.app.identity.CurrentUserResolver;
 import edu.upc.dtak.aran.core.identity.AuthenticatedUser;
 import edu.upc.dtak.aran.core.service.QueryExportService;
-import edu.upc.dtak.aran.core.tenant.TenantContext;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
+import edu.upc.dtak.aran.core.identity.ProjectAccess;
+import java.util.UUID;
+import org.jspecify.annotations.Nullable;
 import org.springframework.core.io.InputStreamResource;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
@@ -25,19 +33,23 @@ import java.nio.file.Files;
  * {@code Map<String,String>} inside a JSON envelope, which is the wrong shape for a file that may
  * be hundreds of megabytes. This streams instead.
  */
+@Tag(name = "Queries")
 @RestController
 @RequestMapping("/api/query")
 public class QueryExportController {
 
-    /** Body of {@code POST /api/query/export}. */
-    public record ExportRequest(String oql, String format) {}
+    /** Body of {@code POST /api/query/export}: the query runs over {@code projectId}'s live schema. */
+    public record ExportRequest(@NotNull UUID projectId, @NotBlank String oql, @Nullable String format) {}
 
     private final QueryExportService exportService;
     private final CurrentUserResolver currentUser;
+    private final ProjectAccess projectAccess;
 
-    public QueryExportController(QueryExportService exportService, CurrentUserResolver currentUser) {
+    public QueryExportController(QueryExportService exportService, CurrentUserResolver currentUser,
+                                 ProjectAccess projectAccess) {
         this.exportService = exportService;
         this.currentUser = currentUser;
+        this.projectAccess = projectAccess;
     }
 
     /**
@@ -50,12 +62,19 @@ public class QueryExportController {
      * the body is streamed <em>after</em> this method returns, so deleting eagerly would race the
      * transfer and hand the client a truncated file.
      */
+    @Operation(operationId = "exportQueryResult")
+    @ApiResponse(responseCode = "402", description = "The organization has used its monthly egress allowance.")
+    @ApiResponse(responseCode = "404", description = "The project named in the body is not one the caller can read.")
+    @ApiResponse(responseCode = "422")
     @PostMapping("/export")
-    public ResponseEntity<InputStreamResource> export(@RequestBody ExportRequest body)
+    public ResponseEntity<InputStreamResource> export(@Valid @RequestBody ExportRequest body)
             throws IOException {
         AuthenticatedUser caller = currentUser.require();
+        // A read: a viewer may export. A project the caller cannot read is not found.
+        projectAccess.requireReadable(caller, body.projectId());
         QueryExportService.Export export = exportService.export(
-                new TenantContext(caller.tenantId().toString()),
+                caller.tenant(),
+                body.projectId(),
                 caller.userId(),
                 body.oql(),
                 body.format());

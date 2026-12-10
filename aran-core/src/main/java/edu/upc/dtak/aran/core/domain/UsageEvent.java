@@ -21,6 +21,8 @@ import java.util.UUID;
  *                   means "not measured" becomes a wrong average on a dashboard.
  * @param rowCount rows produced, where that is meaningful for the kind.
  * @param byteCount bytes moved, where that is meaningful for the kind.
+ * @param productId the data product this action read or built (V49, UI Tier C1) — what a product's
+ *                  page counts as its readers; null for work that served no single product.
  */
 @NullMarked
 public record UsageEvent(
@@ -32,9 +34,17 @@ public record UsageEvent(
         @Nullable Long durationMs,
         @Nullable Long rowCount,
         @Nullable Long byteCount,
-        Map<String, String> metadata
+        Map<String, String> metadata,
+        @Nullable UUID productId
 ) {
     public UsageEvent {
         metadata = metadata == null ? Map.of() : Map.copyOf(metadata);
+    }
+
+    /** An event that served no single product. */
+    public UsageEvent(UUID id, UUID tenantId, @Nullable UUID userId, UsageKind kind, Instant occurredAt,
+                      @Nullable Long durationMs, @Nullable Long rowCount, @Nullable Long byteCount,
+                      Map<String, String> metadata) {
+        this(id, tenantId, userId, kind, occurredAt, durationMs, rowCount, byteCount, metadata, null);
     }
 }

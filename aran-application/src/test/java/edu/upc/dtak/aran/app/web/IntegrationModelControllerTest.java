@@ -71,7 +71,8 @@ class IntegrationModelControllerTest {
             mock(edu.upc.dtak.aran.core.service.AuditService.class);
 
     private final IntegrationModelController controller = new IntegrationModelController(
-            modelService, jobService, currentUser, projectAccess, objectMapper, versionPort, audit);
+            modelService, jobService, new ProjectCaller(currentUser, projectAccess), objectMapper, versionPort, audit,
+            mock(edu.upc.dtak.aran.core.service.DatasetService.class));
 
     private final UUID tenantId = UUID.randomUUID();
     private final UUID userId = UUID.randomUUID();
@@ -165,7 +166,7 @@ class IntegrationModelControllerTest {
         // Both active-graph answers arrive through ONE call, from one read of the graph — V49.
         // Stubbing the two single-answer methods instead would pass here and miss the endpoint
         // going back to two Fuseki round trips, which is what widened V49's race.
-        when(modelService.activeModelFacts(any()))
+        when(modelService.activeModelFacts(any(), any()))
                 .thenReturn(new IntegrationModelService.ActiveModelFacts(List.of(), activeClasses));
         return controller.get(projectId);
     }
@@ -222,12 +223,12 @@ class IntegrationModelControllerTest {
     // ── J4-F2 / J4-F5: where the model stands, after a reload ────────────────────────────
 
     private GraphVersion version(UUID id, int number, String status) {
-        return new GraphVersion(id, tenantId, number, status, Instant.now(), userId, null, null);
+        return new GraphVersion(id, tenantId, projectId, number, status, Instant.now(), userId, null, null);
     }
 
     private IntegrationRun draftRun(UUID draftVersionId) {
         return new IntegrationRun(UUID.randomUUID(), tenantId, UUID.randomUUID(), IntegrationRunMode.REBUILD,
-                IntegrationRunStatus.DRAFT, null, null, draftVersionId, null, null, null,
+                IntegrationRunStatus.DRAFT, null, null, draftVersionId, null, null, null, null,
                 Instant.now(), Instant.now());
     }
 
@@ -305,7 +306,7 @@ class IntegrationModelControllerTest {
     @DisplayName("review UA5: a compile still running rides on the bundle, so a reload re-attaches instead of starting another")
     void aRunningCompileRidesOnTheBundle() {
         Job running = job("model:incremental-integrate", edu.upc.dtak.aran.core.domain.JobStatus.RUNNING);
-        when(jobService.listRecent(any(), eq(projectId), anyInt())).thenReturn(List.of(
+        when(jobService.findInFlight(any(), eq(projectId), any())).thenReturn(List.of(
                 job("bootstrap", edu.upc.dtak.aran.core.domain.JobStatus.RUNNING),
                 running,
                 job("model:compile", edu.upc.dtak.aran.core.domain.JobStatus.SUCCEEDED)));
@@ -319,9 +320,42 @@ class IntegrationModelControllerTest {
     }
 
     @Test
+    @DisplayName("a rebuild or an incremental add while a compile of the model is pending or running is a 409 naming that job, and submits nothing")
+    void aSecondCompileIsRefusedWithTheRunningJob() {
+        when(currentUser.require())
+                .thenReturn(new AuthenticatedUser(userId, "sub", tenantId, TenantRole.MEMBER));
+        Job pending = job("model:compile", edu.upc.dtak.aran.core.domain.JobStatus.PENDING);
+        when(jobService.findInFlight(any(), eq(projectId), any())).thenReturn(List.of(pending));
+
+        assertThatThrownBy(() -> controller.compile(projectId))
+                .isInstanceOfSatisfying(CompileAlreadyRunningException.class, e -> {
+                    assertThat(e.errorCode()).isEqualTo("COMPILE_ALREADY_RUNNING");
+                    assertThat(e.jobId()).isEqualTo(pending.id());
+                });
+        assertThatThrownBy(() -> controller.incrementalIntegrate(projectId,
+                new edu.upc.dtak.aran.app.web.dto.ModelDtos.AddSourceRequest(datasetId)))
+                .isInstanceOfSatisfying(CompileAlreadyRunningException.class,
+                        e -> assertThat(e.jobId()).isEqualTo(pending.id()));
+        verify(jobService, org.mockito.Mockito.never()).submit(any(), any(), anyString(), anyMap(), any(), any());
+    }
+
+    @Test
+    @DisplayName("a compile is submitted when the model's last compile has finished")
+    void aCompileIsSubmittedWhenNoneIsRunning() {
+        when(currentUser.require())
+                .thenReturn(new AuthenticatedUser(userId, "sub", tenantId, TenantRole.MEMBER));
+        when(jobService.findInFlight(any(), eq(projectId), any())).thenReturn(List.of(
+                job("model:compile", edu.upc.dtak.aran.core.domain.JobStatus.SUCCEEDED)));
+        when(jobService.submit(any(), any(), anyString(), anyMap(), any(), any()))
+                .thenReturn(Job.pending(jobId, tenantId, projectId, "model:compile", Map.of(), userId, Instant.now()));
+
+        assertThat(controller.compile(projectId).getBody().jobId()).isEqualTo(jobId);
+    }
+
+    @Test
     @DisplayName("review UA5: a finished compile is not re-attached — only PENDING or RUNNING ones are")
     void aFinishedCompileIsNotReattached() {
-        when(jobService.listRecent(any(), eq(projectId), anyInt())).thenReturn(List.of(
+        when(jobService.findInFlight(any(), eq(projectId), any())).thenReturn(List.of(
                 job("model:compile", edu.upc.dtak.aran.core.domain.JobStatus.FAILED),
                 job("model:compile", edu.upc.dtak.aran.core.domain.JobStatus.SUCCEEDED)));
 
@@ -333,7 +367,9 @@ class IntegrationModelControllerTest {
     void invisible_project_is_refused_before_any_job_is_submitted() {
         when(currentUser.require())
                 .thenReturn(new AuthenticatedUser(userId, "sub", tenantId, TenantRole.MEMBER));
-        when(projectAccess.getVisibleProject(any(), eq(projectId)))
+        when(projectAccess.requireReadable(any(), eq(projectId)))
+                .thenThrow(new ResourceNotFoundException("project not found: " + projectId));
+        when(projectAccess.requireEditable(any(), eq(projectId)))
                 .thenThrow(new ResourceNotFoundException("project not found: " + projectId));
 
         assertThatThrownBy(() -> controller.get(projectId)).isInstanceOf(ResourceNotFoundException.class);
@@ -351,9 +387,10 @@ class IntegrationModelControllerTest {
         when(currentUser.require()).thenReturn(caller);
         UUID runId = UUID.randomUUID();
         UUID versionId = UUID.randomUUID();
-        when(modelService.promoteRun(any(), eq(projectId), eq(runId), eq(userId)))
-                .thenReturn(new edu.upc.dtak.aran.core.domain.GraphVersion(versionId, tenantId, 3,
-                        "ACTIVE", Instant.now(), userId, Instant.now(), null));
+        when(modelService.promoteRunWithOutcome(any(), eq(projectId), eq(runId), eq(userId)))
+                .thenReturn(new IntegrationModelService.PromoteOutcome(
+                        new edu.upc.dtak.aran.core.domain.GraphVersion(versionId, tenantId, projectId, 3,
+                                "ACTIVE", Instant.now(), userId, Instant.now(), null), false));
 
         controller.promoteRun(projectId, runId);
 
@@ -367,9 +404,10 @@ class IntegrationModelControllerTest {
         when(currentUser.require()).thenReturn(caller);
         UUID runId = UUID.randomUUID();
         UUID versionId = UUID.randomUUID();
-        when(modelService.promoteRun(any(), eq(projectId), eq(runId), eq(userId)))
-                .thenReturn(new edu.upc.dtak.aran.core.domain.GraphVersion(versionId, tenantId, 3,
-                        "ACTIVE", Instant.now(), userId, Instant.now(), null));
+        when(modelService.promoteRunWithOutcome(any(), eq(projectId), eq(runId), eq(userId)))
+                .thenReturn(new IntegrationModelService.PromoteOutcome(
+                        new edu.upc.dtak.aran.core.domain.GraphVersion(versionId, tenantId, projectId, 3,
+                                "ACTIVE", Instant.now(), userId, Instant.now(), null), false));
         org.mockito.Mockito.doThrow(new IllegalStateException("audit insert failed"))
                 .when(audit).schemaPromoted(any(), any(), org.mockito.ArgumentMatchers.anyInt(),
                         any());
@@ -380,12 +418,29 @@ class IntegrationModelControllerTest {
     }
 
     @Test
+    @DisplayName("a promote whose model changed after its run read it says so")
+    void promoteReportsLaterModelChanges() {
+        when(currentUser.require())
+                .thenReturn(new AuthenticatedUser(userId, "sub", tenantId, TenantRole.MEMBER));
+        UUID runId = UUID.randomUUID();
+        when(modelService.promoteRunWithOutcome(any(), eq(projectId), eq(runId), eq(userId)))
+                .thenReturn(new IntegrationModelService.PromoteOutcome(
+                        new edu.upc.dtak.aran.core.domain.GraphVersion(UUID.randomUUID(), tenantId, projectId, 4,
+                                "ACTIVE", Instant.now(), userId, Instant.now(), null), true));
+
+        var response = controller.promoteRun(projectId, runId);
+
+        assertThat(response.getBody()).isNotNull();
+        assertThat(response.getBody().laterModelChanges()).isTrue();
+    }
+
+    @Test
     @DisplayName("J7-F1: a promote that fails records nothing")
     void failedPromoteIsNotAudited() {
         when(currentUser.require())
                 .thenReturn(new AuthenticatedUser(userId, "sub", tenantId, TenantRole.MEMBER));
         UUID runId = UUID.randomUUID();
-        when(modelService.promoteRun(any(), any(), any(), any()))
+        when(modelService.promoteRunWithOutcome(any(), any(), any(), any()))
                 .thenThrow(new IllegalStateException("only a DRAFT run can be promoted"));
 
         assertThatThrownBy(() -> controller.promoteRun(projectId, runId))

@@ -1,8 +1,4 @@
-/** One source a fan-out could not read, named as the user knows it. */
-export interface SourceFailure {
-  name: string
-  error: unknown
-}
+import type { SourceFailure } from './listLoads'
 
 export interface FanOutResult<T> {
   items: T[]
@@ -10,16 +6,17 @@ export interface FanOutResult<T> {
 }
 
 /**
- * Read one list per source and keep both halves of the answer (UI audit J8-F2).
+ * Read one list per source and keep both halves of the answer (UI audit J8-F2): what loaded AND
+ * which source did not, named as the user knows it, so nothing is called "no matches" or
+ * "missing" while a source is unaccounted for.
  *
- * The list views aggregate across every project (repositories) or every repository (datasets),
- * one request each, and each used to swallow a failing request into `console.error` — so one
- * slow or failing project silently hid its rows, and a partial list read as complete. This
- * returns what loaded AND what did not, so a view can say "2 of 5 projects could not be read"
- * and must not call anything "missing" while a source is unaccounted for.
+ * It is for per-project reads that have no workspace-wide endpoint — today the command palette's
+ * data products and saved worksheets (`lib/paletteSearch`), where a failure is reported as "the
+ * data products of Finance" not searched. Repositories and datasets are one workspace-wide read
+ * each since UI Tier C7, through the query cache, and do not fan out.
  *
- * Items keep the sources' order, not completion order, so the list does not reshuffle between
- * two loads of the same data.
+ * Items keep the sources' order, not completion order, so a result does not reshuffle between two
+ * loads of the same data.
  */
 export async function fanOut<S, T>(
   sources: readonly S[],

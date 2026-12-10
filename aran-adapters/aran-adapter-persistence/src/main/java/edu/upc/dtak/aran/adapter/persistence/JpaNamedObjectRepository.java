@@ -18,8 +18,7 @@ import org.springframework.transaction.annotation.Transactional;
  * {@link NamedObjectRepository} as one projection query per kind — ids, names and projects only,
  * never the entities (a dataset's column profiles load eagerly with it).
  *
- * <p>Tenant scoping is in every predicate, as in {@code JpaDatasetRepository}: the shared
- * {@code tenantFilter} is defence in depth behind it, not the boundary.
+ * <p>Tenant scoping is in every predicate, as in {@code JpaDatasetRepository}.
  */
 @Repository
 @NullMarked
@@ -41,7 +40,7 @@ public class JpaNamedObjectRepository implements NamedObjectRepository {
                            AND d.tenantId = :tenantId AND r.tenantId = :tenantId
                            AND d.id IN :ids
                         """, Object[].class)
-                .setParameter("tenantId", tenantId(tenant))
+                .setParameter("tenantId", tenant.uuid())
                 .setParameter("ids", ids)
                 .getResultList());
     }
@@ -57,7 +56,7 @@ public class JpaNamedObjectRepository implements NamedObjectRepository {
                           FROM DataProductEntity p
                          WHERE p.tenantId = :tenantId AND p.id IN :ids
                         """, Object[].class)
-                .setParameter("tenantId", tenantId(tenant))
+                .setParameter("tenantId", tenant.uuid())
                 .setParameter("ids", ids)
                 .getResultList());
     }
@@ -73,7 +72,7 @@ public class JpaNamedObjectRepository implements NamedObjectRepository {
                           FROM ProjectEntity p
                          WHERE p.tenantId = :tenantId AND p.id IN :ids
                         """, Object[].class)
-                .setParameter("tenantId", tenantId(tenant))
+                .setParameter("tenantId", tenant.uuid())
                 .setParameter("ids", ids)
                 .getResultList());
     }
@@ -87,9 +86,5 @@ public class JpaNamedObjectRepository implements NamedObjectRepository {
             byId.put(id, new NamedObject(id, (String) row[1], (UUID) row[2], repositoryId));
         }
         return byId;
-    }
-
-    private static UUID tenantId(TenantContext tenant) {
-        return UUID.fromString(tenant.value());
     }
 }

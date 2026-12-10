@@ -53,6 +53,14 @@ import java.util.regex.Pattern;
  */
 final class PerfRun {
 
+    /**
+     * The suite plans with the opt-in join-elimination rule installed, because the
+     * {@code cbo-join-elimination} dimension measures it. Only that dimension's catalog carries a
+     * DECLARED edge, so for every other workload the rule matches nothing and the plan, the
+     * production count and the goldens are the shipped planner's.
+     */
+    private static final boolean JOIN_ELIMINATION = true;
+
     private PerfRun() {}
 
     /** View names the emitted SQL may legitimately mention. */
@@ -114,7 +122,7 @@ final class PerfRun {
         long lowerNanos = System.nanoTime() - s;
 
         s = System.nanoTime();
-        PlanExecutor.Optimized o = PlanExecutor.optimize(logical, PlannerBudget.DEFAULT);
+        PlanExecutor.Optimized o = PlanExecutor.optimize(logical, PlannerBudget.DEFAULT, JOIN_ELIMINATION);
         RelNode optimized = o.plan();
         long optimizeNanos = System.nanoTime() - s;
 
@@ -196,7 +204,7 @@ final class PerfRun {
         long lowerNanos = System.nanoTime() - s;
 
         s = System.nanoTime();
-        PlanExecutor.Optimized o = PlanExecutor.optimize(logical, PlannerBudget.DEFAULT);
+        PlanExecutor.Optimized o = PlanExecutor.optimize(logical, PlannerBudget.DEFAULT, JOIN_ELIMINATION);
         RelNode optimized = o.plan();
         long optimizeNanos = System.nanoTime() - s;
 

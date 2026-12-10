@@ -10,6 +10,7 @@ import com.tngtech.archunit.core.domain.JavaClasses;
 import com.tngtech.archunit.core.importer.ClassFileImporter;
 import com.tngtech.archunit.core.importer.ImportOption;
 import com.tngtech.archunit.lang.ArchRule;
+import edu.upc.dtak.aran.core.testing.InMemoryGraphStore;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.http.HttpClient;
@@ -29,7 +30,7 @@ import org.junit.jupiter.api.Test;
  * holding: they are the boundaries the module layout promises, which until now only the jars a
  * module happened to have kept — one dependency line in a build file, and the next
  * {@code import jakarta.persistence} in core compiles. <b>Frozen</b> rules describe
- * debt that is real today and registered (H-5/M-10: Jena, JDBC, Calcite and HTTP in core; ten
+ * debt that is real today and registered (H-5/M-10: Jena, JDBC and Calcite in core; ten
  * hand-rolled HTTP clients, S15-14; direct {@code DriverManager} use). Their current
  * violations are recorded in {@code src/test/resources/archunit-store}, which is committed and
  * which an ordinary run may neither create nor write ({@code archunit.properties}). So a new
@@ -43,9 +44,14 @@ import org.junit.jupiter.api.Test;
  *     -Darchunit.freeze.store.default.allowStoreUpdate=true
  * </pre>
  *
- * <p>then reading the store's diff and committing it — that diff is the ratchet moving, and a
- * line added to it is debt someone chose to accept. An edited rule's old text keeps its line in
- * {@code stored.rules} and its violation file; delete both by hand.
+ * <p>then reading the store's diff and committing it — that diff is the ratchet moving. That
+ * command only removes lines. A line added to the store is debt someone chose to accept, and is
+ * added by hand: run once more with {@code -Darchunit.freeze.refreeze=true}, copy the one new
+ * line into the pruned store and discard the rest of that run's diff, which only renumbers
+ * source lines. An edited rule's old text keeps its line in {@code stored.rules} and its
+ * violation file; delete both by hand, as for a frozen rule whose store has emptied and which
+ * then becomes a hard rule (the core's {@code java.net.http} rule did, when the last probe's
+ * HTTP call moved behind a port).
  *
  * <p>It lives in aran-application because only this module's test classpath holds every other
  * module (operators and adapters arrive {@code runtimeOnly}); a rule about how modules depend on
@@ -75,12 +81,21 @@ class ArchitectureTest {
             "edu.upc.dtak.aran.operators.constraintdiscovery",
             "edu.upc.dtak.aran.operators.queryengine");
 
+    /**
+     * aran-core's test fixtures (the connector kit and the shared test doubles) reach this module's
+     * test classpath as a jar the predefined option does not recognise as test code. Imported, they
+     * would count as core's production classes and grow its frozen Jena rule.
+     */
+    private static final ImportOption DO_NOT_INCLUDE_TEST_FIXTURES = location ->
+            !location.contains("-test-fixtures.jar") && !location.contains("/testFixtures/");
+
     private static JavaClasses classes;
 
     @BeforeAll
     static void importMainClasses() {
         classes = new ClassFileImporter()
                 .withImportOption(ImportOption.Predefined.DO_NOT_INCLUDE_TESTS)
+                .withImportOption(DO_NOT_INCLUDE_TEST_FIXTURES)
                 .importPackages("edu.upc.dtak.aran");
     }
 
@@ -100,6 +115,9 @@ class ArchitectureTest {
         assertThat(classes.stream().map(JavaClass::getName))
                 .as("test classes must not be analysed as production code")
                 .noneMatch(name -> name.equals(ArchitectureTest.class.getName()));
+        assertThat(classes.stream().map(JavaClass::getName))
+                .as("test fixtures must not be analysed as production code")
+                .noneMatch(name -> name.equals(InMemoryGraphStore.class.getName()));
     }
 
     @Test
@@ -140,6 +158,15 @@ class ArchitectureTest {
         // Core still opens DuckDB — through java.sql and DuckDbSession, which the java.sql freeze
         // below counts — but it names no DuckDB class, and a new one would make H-6 bigger.
         coreMustNotUse("org.duckdb..").check(classes);
+    }
+
+    @Test
+    @DisplayName("aran-core names no java.net.http type (M-10)")
+    void coreNamesNoHttpClientType() {
+        // What dials an HTTP endpoint is an adapter behind a port (EndpointProbe, the Iceberg
+        // catalog client, the driver downloader); a client's type in core would bring its
+        // timeouts and exceptions back into the domain.
+        coreMustNotUse("java.net.http..").check(classes);
     }
 
     @Test
@@ -194,12 +221,6 @@ class ArchitectureTest {
     @DisplayName("frozen: aran-core's Calcite dependencies do not grow")
     void coreCalciteIsFrozen() {
         freeze(coreMustNotUse("org.apache.calcite..")).check(classes);
-    }
-
-    @Test
-    @DisplayName("frozen: aran-core's java.net.http dependencies do not grow (M-10)")
-    void coreHttpIsFrozen() {
-        freeze(coreMustNotUse("java.net.http..")).check(classes);
     }
 
     @Test

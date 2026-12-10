@@ -6,12 +6,8 @@ import edu.upc.dtak.aran.core.domain.Job;
 import edu.upc.dtak.aran.core.domain.RelationalDatabaseRepository;
 import edu.upc.dtak.aran.core.domain.TenantRole;
 import edu.upc.dtak.aran.core.fake.CapturingLakeClient;
-import edu.upc.dtak.aran.core.fake.RecordingUsageEventRepository;
-import edu.upc.dtak.aran.core.fake.UncappedLicenses;
+import edu.upc.dtak.aran.core.fake.NoopBootstrapOperator;
 import edu.upc.dtak.aran.core.identity.AuthenticatedUser;
-import edu.upc.dtak.aran.core.operator.OperatorOrchestrator;
-import edu.upc.dtak.aran.core.operator.OperatorRequest;
-import edu.upc.dtak.aran.core.operator.OperatorResult;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
@@ -78,23 +74,10 @@ class DatasetLakeImportQualificationTest {
     private final ImportRecordingLakeClient lake = new ImportRecordingLakeClient();
     private final Map<UUID, Dataset> stored = new java.util.HashMap<>();
 
-    private static final edu.upc.dtak.aran.core.operator.Operator NOOP_BOOTSTRAP =
-            new edu.upc.dtak.aran.core.operator.Operator() {
-                @Override public String getOperatorId() { return "bootstrapping"; }
-                @Override public String getDisplayName() { return "no-op bootstrap"; }
-                @Override public OperatorResult execute(OperatorRequest request) {
-                    return OperatorResult.success(Map.of());
-                }
-            };
-
     private DatasetService service() {
-        return new DatasetService(
-                datasetRepository, repositoryService, lake,
-                new OperatorOrchestrator(List.of(NOOP_BOOTSTRAP)), jobService,
-                new UsageService(new RecordingUsageEventRepository()),
-                UncappedLicenses.create(), Optional.empty(), Optional.empty(), Optional.empty(),
-                Optional.empty(), org.mockito.Mockito.mock(IntegrationModelService.class),
-                Optional.empty());
+        return DatasetServiceFixture.over(datasetRepository, repositoryService, lake)
+                .operators(new NoopBootstrapOperator()).jobService(jobService)
+                .build();
     }
 
     private static AuthenticatedUser caller() {
@@ -117,7 +100,7 @@ class DatasetLakeImportQualificationTest {
         when(datasetRepository.findById(any(), any()))
                 .thenAnswer(inv -> Optional.ofNullable(stored.get(inv.<UUID>getArgument(1))));
         // Inline, like DatasetJdbcExtractImportTest: the import runs inside the job body.
-        when(jobService.submit(any(), any(), any(), any(), any(), any())).thenAnswer(inv -> {
+        when(jobService.submit(any(), any(), any(), any(), any(), any(), any())).thenAnswer(inv -> {
             JobService.JobTask task = inv.getArgument(5);
             task.run(edu.upc.dtak.aran.core.operator.ProgressReporter.NOOP);
             return new Job(
@@ -128,8 +111,8 @@ class DatasetLakeImportQualificationTest {
     }
 
     private void repositoryIs(DataRepository repository, String... tables) {
-        when(repositoryService.getRepository(any(), any(), any())).thenReturn(repository);
-        when(repositoryService.listAvailableDatasets(any(), any(), any())).thenReturn(List.of(tables));
+        when(repositoryService.getRepository(any(), any(), any(), any())).thenReturn(repository);
+        when(repositoryService.listAvailableDatasets(any(), any(), any(), any())).thenReturn(List.of(tables));
         when(repositoryService.buildPostgresConnectionUri(any()))
                 .thenReturn("postgresql://u:p@db.internal:5432/sales");
     }

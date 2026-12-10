@@ -6,6 +6,7 @@ import edu.upc.dtak.aran.core.domain.ProductAccessMode;
 import edu.upc.dtak.aran.core.domain.ProductCatalog;
 import edu.upc.dtak.aran.core.domain.ProductColumn;
 import edu.upc.dtak.aran.core.domain.ProductTable;
+import edu.upc.dtak.aran.core.source.SnapshotFormats;
 import edu.upc.dtak.aran.core.util.DuckDbSession;
 import edu.upc.dtak.aran.core.util.Names;
 import org.jspecify.annotations.NullMarked;
@@ -20,6 +21,7 @@ import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Duration;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -96,6 +98,8 @@ final class ProductSqlExecutor implements AutoCloseable {
     // against the active schema — a null means "skip this view", not "fail the statement".
     private @Nullable Function<DataProduct, @Nullable String> virtualBodyProvider;
     private @Nullable ConnectionSetup virtualConnectionSetup;
+    private boolean virtualConnectionPrepared;
+    private boolean lockedDown;
     /** The graph-tier views are installed once, on the first VIRTUAL product this executor binds. */
     private boolean graphContextInstalled = false;
 
@@ -127,8 +131,9 @@ final class ProductSqlExecutor implements AutoCloseable {
 
     /**
      * Supply the context a VIRTUAL product needs to bind (Phase 5). Call before
-     * {@link #registerReferencedBy} when — and only when — the statement names a virtual product;
-     * a purely-materialized statement leaves this unset so its path stays byte-identical.
+     * {@link #lockDown} and {@link #registerReferencedBy} when — and only when — the statement
+     * names a virtual product; a purely-materialized statement leaves this unset so its path stays
+     * byte-identical.
      *
      * <p>The operator owns the Calcite/GAV machinery core cannot depend on, so it hands this
      * executor two ready things: {@code graphSetupDdl} is {@code DuckDbExecutor.buildDdl}'s output
@@ -170,51 +175,85 @@ final class ProductSqlExecutor implements AutoCloseable {
         return registered;
     }
 
+    /** As {@code DuckDbExecutor.withMaxTempDirectorySize}; call before the lockdown. */
+    void limitTempDirectory(String size) throws SQLException {
+        try (Statement st = duckdb.createStatement()) {
+            st.execute(DuckDbExecutor.maxTempDirectorySizeStatement(size));
+        }
+    }
+
     /**
-     * T3.5 (audit JDBC_AVATICA-1): the second layer under the token screen, applied AFTER every
-     * view this statement needs is registered and BEFORE the client's SQL executes. This tier
+     * T3.5 (audit JDBC_AVATICA-1): the second layer under the token screen, applied BEFORE the
+     * views this statement needs are registered and before the client's SQL executes. This tier
      * runs the most hostile input in the system — arbitrary JDBC client SQL — and was the only
      * SQL-accepting path whose connection had no filesystem lockdown; the screen was
      * load-bearing alone, which {@code DuckDbExecutor}'s own javadoc rejects for every sibling
      * path. Views bind lazily, so files under {@code roots} (the query's own workspace + its
      * tenant's cache directories) stay readable after the lockdown.
      *
-     * <p>Skipped — exactly like the mediated tier's own skip rule ({@code DuckDbExecutor}) — when
-     * the installed virtual context needs external access: an S3-backed source's httpfs secrets
-     * ({@code virtualConnectionSetup}) or a federated read expression in the graph DDL (a table of an
-     * attached Postgres/MySQL catalog, {@code iceberg_scan}), which {@code enable_external_access=false} would cut
-     * off. There the screen stays the only layer, same fact decided the same way.
+     * <p>A virtual context over a live source is locked down too, to the remote prefixes its
+     * sources registered ({@code DuckDbExecutor.lockDownFilesystem} says what was verified). Its
+     * secrets, attachments and extensions are applied first, because the lockdown refuses an
+     * {@code ATTACH} and an extension download. Its graph views bind after it, and
+     * {@link #registerReferencedBy} refuses to bind them before it: an Iceberg view binding on an
+     * open connection reads the table's manifests wherever its manifest list says they are, and
+     * DuckDB's file cache then serves those bytes past the lockdown.
      */
-    void lockDownUnlessFederated(List<Path> roots) throws Exception {
-        // resolverSourceReads, not the whole graphSetupDdl: a per-class wrapper (w_ view) in the
-        // graph DDL carries user SQL, so a wrapper projecting the literal 's3://x' would otherwise
-        // trip the federation substring test and drop this tier's lockdown (sec-audit F-QUERY-2,
-        // same fix as DuckDbExecutor.lockDown). This tier runs the most hostile input in the system.
-        // A setup that carries nothing is not federation: the operator's resolver always builds
-        // one, so testing for its presence dropped the lockdown for every statement naming a
-        // VIRTUAL product, local snapshots or not. buildDdl has run the resolver by now, so the
-        // setup is complete and isEmpty() is the real answer.
-        if (graphSetupDdl != null
-                && ((virtualConnectionSetup != null && !virtualConnectionSetup.isEmpty())
-                        || DuckDbExecutor.isFederated(DuckDbExecutor.resolverSourceReads(graphSetupDdl)))) {
-            log.debug("Federated/object-storage virtual context — products-tier filesystem"
-                    + " lockdown skipped for this statement");
-            return;
-        }
+    void lockDown(List<Path> roots) throws SQLException {
         if (roots.isEmpty()) {
-            // queryFileRoots' degraded mode: no working dir means no allowlist to install.
+            // Defensive: the operator always passes queryFileRoots, which holds the query's own
+            // workspace. An empty allowlist would lock the connection out of every file,
+            // including the product snapshots its views read.
             return;
         }
         try (Statement st = duckdb.createStatement()) {
-            DuckDbExecutor.lockDownFilesystem(st, roots);
+            prepareVirtualConnection(st);
+            DuckDbExecutor.lockDownFilesystem(st, roots, virtualConnectionSetup == null
+                    ? List.of() : virtualConnectionSetup.readPrefixes());
         }
+        lockedDown = true;
     }
 
-    /** Run {@code sql} and write its whole result to {@code target} as parquet. */
-    void copyToParquet(String sql, Path target) throws SQLException {
+    /**
+     * The virtual context's connection setup and scanner extensions, once. A no-op on a
+     * purely-materialized statement.
+     */
+    private void prepareVirtualConnection(Statement st) throws SQLException {
+        if (virtualConnectionPrepared || graphSetupDdl == null) {
+            return;
+        }
+        // httpfs + per-repository S3 secrets, before any src_ view over read_parquet('s3://…')
+        // binds (DuckDB may read the object footer at view-creation time), and each attached
+        // catalog's secret and ATTACH. Never logged.
+        if (virtualConnectionSetup != null) {
+            virtualConnectionSetup.applyTo(st);
+        }
+        // The scanner extensions a read in the DDL needs (iceberg_scan; postgres_scan, which no
+        // engine emits now). An attached catalog loaded its own in the setup above.
+        DuckDbExecutor.ensureFederationExtensions(st, graphSetupDdl);
+        virtualConnectionPrepared = true;
+    }
+
+    /**
+     * Run {@code sql} and write its whole result to {@code target} as parquet, stopped after
+     * {@code ceiling}: a JDBC client's statement runs on the request thread, and nothing else
+     * stops one that never ends.
+     *
+     * @throws QueryTimeoutException when the ceiling stopped it
+     */
+    void copyToParquet(String sql, Path target, Duration ceiling) throws SQLException {
+        long started = System.nanoTime();
         try (Statement st = duckdb.createStatement()) {
-            st.execute("COPY (" + sql + ") TO '"
+            st.setQueryTimeout(QueryTimeoutException.seconds(ceiling));
+            // The client's text on lines of its own, as capRows writes it: on the same line a
+            // trailing -- would comment out the target below and leave the client's own TO.
+            st.execute("COPY (\n" + sql + "\n) TO '"
                     + Names.sqlLiteral(target.toAbsolutePath().toString()) + "' (FORMAT PARQUET)");
+        } catch (SQLException e) {
+            if (QueryTimeoutException.stoppedAt(e, started, ceiling)) {
+                throw QueryTimeoutException.resultCopy(ceiling, e);
+            }
+            throw e;
         }
     }
 
@@ -222,8 +261,7 @@ final class ProductSqlExecutor implements AutoCloseable {
     long rowCountOf(Path parquet) throws SQLException {
         try (Statement st = duckdb.createStatement();
              ResultSet rs = st.executeQuery(
-                     "SELECT count(*) FROM read_parquet('"
-                             + Names.sqlLiteral(parquet.toAbsolutePath().toString()) + "')")) {
+                     "SELECT count(*) FROM " + SnapshotFormats.readParquet(parquet))) {
             rs.next();
             return rs.getLong(1);
         }
@@ -240,8 +278,7 @@ final class ProductSqlExecutor implements AutoCloseable {
         try (Connection c = DuckDbSession.open();
              Statement st = c.createStatement();
              ResultSet rs = st.executeQuery(
-                     "SELECT * FROM read_parquet('"
-                             + Names.sqlLiteral(parquet.toAbsolutePath().toString()) + "') LIMIT 0")) {
+                     "SELECT * FROM " + SnapshotFormats.readParquet(parquet) + " LIMIT 0")) {
             return describe(rs.getMetaData());
         }
     }
@@ -285,8 +322,7 @@ final class ProductSqlExecutor implements AutoCloseable {
         Path parquet = snapshotFile(table);
         try (Statement st = duckdb.createStatement()) {
             st.execute("CREATE VIEW " + qualified(table.sqlName())
-                    + " AS SELECT * FROM read_parquet('"
-                    + Names.sqlLiteral(parquet.toAbsolutePath().toString()) + "')");
+                    + " AS SELECT * FROM " + SnapshotFormats.readParquet(parquet));
         }
     }
 
@@ -355,19 +391,15 @@ final class ProductSqlExecutor implements AutoCloseable {
         if (ddl == null) {
             throw new IllegalStateException("no graph setup DDL for virtual product execution");
         }
+        if (!lockedDown) {
+            throw new IllegalStateException("a virtual product's graph views bind only after lockDown");
+        }
         try (Statement st = duckdb.createStatement()) {
-            // httpfs + per-repository S3 secrets, before any src_ view over read_parquet('s3://…')
-            // binds (DuckDB may read the object footer at view-creation time). Never logged.
+            prepareVirtualConnection(st);
             if (virtualConnectionSetup != null) {
-                virtualConnectionSetup.applyTo(st);
-            }
-            // postgres/mysql scanner extensions, only if a federated source is actually in the DDL.
-            try {
-                DuckDbExecutor.ensureFederationExtensions(st, ddl);
-            } catch (SQLException e) {
-                throw e;
-            } catch (Exception e) {
-                throw new SQLException("failed to load federation extensions for a virtual product", e);
+                // Before the graph views bind: an Iceberg view that cannot read a manifest while
+                // it binds aborts the process, where the check fails the statement.
+                virtualConnectionSetup.checkIcebergTables(st);
             }
             st.execute("USE " + CATALOG + ".main");
             for (String statement : ddl) {
@@ -387,7 +419,8 @@ final class ProductSqlExecutor implements AutoCloseable {
      */
     private Path snapshotFile(ProductTable table) {
         String snapshotId = table.snapshotId();
-        Optional<Path> cached = cache.get(tenantId, snapshotId, "PARQUET");
+        Optional<Path> cached = cache.get(tenantId, snapshotId, "PARQUET",
+                QueryWorkspace.leasesFor(workDir));
         if (cached.isPresent()) {
             return cached.get();   // cache-owned: not tracked for deletion
         }
@@ -450,7 +483,7 @@ final class ProductSqlExecutor implements AutoCloseable {
     }
 
     private static String qualified(String table) {
-        return CATALOG + "." + SCHEMA + ".\"" + table.replace("\"", "\"\"") + "\"";
+        return CATALOG + "." + SCHEMA + "." + Names.sqlIdentifier(table);
     }
 
     private static String text(String value) {

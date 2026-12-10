@@ -266,3 +266,17 @@ describe('JoinDiscoveryModal marks a join that already exists (J3-F16 — carrie
     expect(html).not.toMatch(/data-testid="align-candidate-check-venue-affiliation"[^>]*disabled/)
   })
 })
+
+describe('JoinDiscoveryModal — the method list', () => {
+  it('lists the exact method first and labels the learned model experimental, with its caveat', () => {
+    const html = render(null)
+    const exact = html.indexOf('Exact value overlap')
+    const ml = html.indexOf('Predicted join quality (experimental)')
+    expect(exact).toBeGreaterThan(-1)
+    expect(ml).toBeGreaterThan(exact)
+    expect(html).not.toContain('learned model')
+    expect(html).toContain(
+      'Experimental: this model receives fewer inputs than it was trained on. Treat its scores as a rough ranking.')
+    expect(html).toMatch(/id="discovery-method-ml"[^>]*aria-describedby="discovery-method-ml-caveat"/)
+  })
+})

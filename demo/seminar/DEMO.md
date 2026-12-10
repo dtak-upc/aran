@@ -11,8 +11,14 @@ researcher communities. A third dataset holds researcher profiles. Aran integrat
 | Semantic Scholar | `semantic_papers.json` | JSON (one array: `authors`) | Source B → **IPaper** |
 | Researcher Profiles | `researchers.json` | JSON | **Int_researchers** |
 
+**The data is invented.** Every record in this folder was written for the demonstration: the
+papers, the researchers and their e-mail addresses, the identifiers, and the funding projects in
+`source-db/`. The source names and the institutions are real; the people and the publications are
+not, and the DOIs do not resolve. Any likeness to a real person or paper is a coincidence. The
+files are part of this repository and carry its licence.
+
 For a click-by-click version of Steps 1–3, see the docs walkthrough
-(`docs-site/docs/getting-started/walkthrough.md`). The browser test suite runs that walkthrough
+(`docs-site/docs/start-here/walkthrough.md`). The browser test suite runs that walkthrough
 as written (`aran-web/e2e/specs/t1-walkthrough.spec.ts`).
 
 ### Optional: add the relational sources
@@ -37,7 +43,7 @@ registration form. The host and port depend on whether Aran runs on your machine
 or in a container.
 
 **IPaper** is the union of both paper sources: one integrated class whose rows come from two
-different databases. **Int_researchers** joins IPaper through the **hasAuthor** relationship,
+different databases. **Int_researchers** joins IPaper through the **hasAuthor** join property,
 which matches `author_id` (ACM) and `authors[]` (Semantic Scholar) to `researcher_id`. Aran
 chooses its name. No other source describes researchers, so no class alignment names the class,
 and a class that only a join reaches is promoted automatically as `Int_<source class>`.
@@ -100,9 +106,9 @@ appear as nullable columns in the integrated view.)*
 - Label **`authorId`**, the same label as the datatype alignment above. The join matches IPaper
   rows on whatever sits under its label, and only that alignment put Semantic Scholar's unnested
   authors there. A new label also compiles, but then only ACM rows join.
-- Relationship **`hasAuthor`**: the name OQL traverses. It must differ from the label. A join
-  labelled and named `hasAuthor` compiles, then fails every query with
-  `Ambiguous join-property name 'hasAuthor'`.
+- Relationship name **`hasAuthor`**: the join property OQL traverses. It must differ from the
+  label. Aran refuses a join labelled and named `hasAuthor` when you add it, because the label
+  and the join property would become one property.
 
 `researchers` needs no other alignment. The join auto-promotes it to **Int_researchers**, which
 keeps the source's own property names (`full_name`, `affiliation`, `country`, `h_index`,
@@ -131,8 +137,8 @@ citation_count IS NULL OR citation_count >= 0
 ```
 
 The last one must handle nulls. `citation_count` is null on every ACM row, and a bare
-`citation_count >= 0` is neither true nor false there, so it would drop all 40 ACM rows from
-IPaper and from its quarantine view.
+`citation_count >= 0` is neither true nor false there, so it would move all 40 ACM rows out
+of IPaper and into its quarantine view.
 
 **Int_researchers**
 ```
@@ -145,8 +151,8 @@ full_name IS NOT NULL
 
 ## Step 3: OQL queries
 
-Open **Query workbench → OQL mode**. Read the class names from the catalog. If yours differ,
-use them in place of `IPaper` and `Int_researchers` below.
+Open the **Query workbench** and keep the tab's language on **OQL**. Read the class names from
+the **Schema** panel. If yours differ, use them in place of `IPaper` and `Int_researchers` below.
 
 ### Q1: All papers from both sources (the union)
 ```
@@ -163,7 +169,7 @@ only ACM rows, because the union lists one source's rows before the other's.*
 SELECT IPaper.title, Int_researchers.full_name, Int_researchers.affiliation
 FROM IPaper -[hasAuthor]-> Int_researchers
 ```
-*The path join follows the `hasAuthor` relationship. A paper with several authors gives one
+*The path join follows the `hasAuthor` join property. A paper with several authors gives one
 row per author. Because the Semantic Scholar wrapper unnests its authors, both sources behave
 the same way.*
 
@@ -216,7 +222,7 @@ WHERE Int_researchers.country = 'Portugal'
 ## Step 4: OQL aggregate queries
 
 OQL supports `GROUP BY`, `HAVING` and the aggregate functions `COUNT`, `SUM`, `AVG`, `MIN` and
-`MAX`. Stay in **OQL mode**; you do not need SQL for these.
+`MAX`. Keep the language on **OQL**; you do not need SQL for these.
 
 ### A1: Paper count per institution
 ```
@@ -264,12 +270,13 @@ LIMIT 10
 ## Step 5: SQL mode for more advanced aggregates
 
 Some queries cannot be written in OQL yet, for example DISTINCT inside an aggregate or CASE
-expressions. For those, switch to **SQL mode** and write DuckDB SQL over the `int_` views.
-Column names are full global property IRIs. Look them up in the Mappings tab, or run
-`SELECT *` first to see the column headers.
+expressions. For those, switch the tab's language to **SQL** and write DuckDB SQL over the
+`int_` views. Column names are full global property IRIs. Look them up in the **Schema** panel,
+under a class's **Mappings — global and source IRIs**, or run `SELECT *` first to see the column
+headers.
 
 The queries below use shorthand. Replace `<pid>`, `<year>` and the others with the IRIs shown
-in the Mappings tab.
+there.
 
 ---
 
@@ -310,8 +317,7 @@ FROM   int_Int_researchers AS r
 GROUP  BY r.<country>
 ORDER  BY avg_h_index DESC
 ```
-*USA (MIT and CMU) should top the list. Japan has two researchers with very different
-profiles.*
+*USA (MIT and CMU) should top the list, with an average of 22.5 over its two researchers.*
 
 ---
 
@@ -371,6 +377,6 @@ result neither source can produce on its own.*
 | **Array flattening** | the generated wrapper's `UNNEST(s."authors")` normalises the JSON array before integration |
 | **Join** | `FROM IPaper -[hasAuthor]-> Int_researchers` in OQL; the planner generates a SQL JOIN |
 | **Global schema** | Researchers query with local names (`affiliation`, `h_index`); the IRIs stay hidden |
-| **Denial constraints** | Prevent h_index < 0, future years, null keys entering the integrated view |
+| **Denial constraints** | Prevent h_index < 0, years outside 1990–2030 and null keys entering the integrated view |
 | **Join prediction** | Profiler detects ACM `author_id` ↔ `researcher_id` overlap (all 20 IDs appear in both) |
-| **Aggregate queries** | SQL mode over `int_` views supports full DuckDB SQL (GROUP BY, HAVING, COUNT, AVG) |
+| **Aggregate queries** | A SQL tab over the `int_` views supports full DuckDB SQL (GROUP BY, HAVING, COUNT, AVG) |

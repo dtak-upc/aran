@@ -50,9 +50,43 @@ boundary.
 | 3. Constant-time comparison | `compare_digest` is called; the comparison loop has no early `break` |
 | 4. Wire behaviour | Correct token names the caller; scheme is case-insensitive; absent/blank/scheme-only/empty/wrong-scheme/wrong-secret all 401; whitespace tolerated; the right caller is named among several; a misconfigured service denies |
 
+`test_profiling_sql.py` checks one more thing the two services must agree on: every
+statement freyja composes to profile a snapshot passes the lake's SQL screen, for
+column headers that spell a statement type or a reader (`Export Value`, `load`,
+`Update Date`, `read_csv`).
+
 Rule 3 is checked structurally, by parsing the module, because a timing assertion in
 CI would be flaky. It is parsed rather than grepped because both modules mention "break"
 in prose explaining why they do not do it.
+
+## The lake's HTTP contract
+
+`lake_http_contract.json` is a second contract, about wire shapes rather than
+security: every `aran-lake` route Aran's Java client (`HttpLakeClient`) calls, with
+its method, path template, the headers the lake reads on it (names only), the query
+parameters and request fields with their JSON types, the status, and the response
+fields the client reads. Each entry carries a sample. One entry, `health`, is Aran's
+health probe rather than the client's: it names its `caller`, and
+`ComponentHealthIndicatorsTest` in `aran-application` checks that the probe asks for
+it. This suite does not read the file; two others do:
+
+- `aran-adapters/aran-adapter-persistence`'s `LakeHttpContractTest` (plain JUnit, no
+  Docker) runs the real client against an in-process stub built from the file. The
+  stub refuses a request the file does not describe and answers with only the listed
+  fields, and the test fails on a `LakeClient` method with no entry or an entry no
+  call reaches.
+- `aran-lake/tests/test_java_client_contract.py` (the lake's suite, Testcontainers
+  Postgres) checks that the lake's OpenAPI operation declares every listed query
+  parameter, header and request field (the lake ignores a name it does not know, so
+  without this a renamed parameter would answer 200 and drop the client's value),
+  then sends each sample request to the real app, in file order, and checks the
+  status and the listed response fields. `{{<route>.<field>}}` in a sample quotes an
+  earlier route's answer: the upload a completion names, the job a poll reads.
+
+A field the lake adds is not listed and breaks nothing. Renaming or dropping a listed
+route, header, query parameter, request field or response field on either side fails
+one of the two tests. The presigned upload and
+download go to the object store, whose contract is S3's, and are not entries.
 
 ## More
 

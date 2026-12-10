@@ -20,6 +20,8 @@ describe('roleChangeCopy', () => {
     const copy = roleChangeCopy(member(), 'OWNER', false)
     expect(copy.title).toBe('Make Marta an owner?')
     expect(copy.confirmLabel).toBe('Make owner')
+    // The read boundary projects exist for is the biggest change, so it comes first.
+    expect(copy.consequences[0]).toBe('They see every project in the organization and manage its members.')
     expect(copy.consequences.join(' ')).toMatch(/revoke anyone’s API tokens/)
     expect(copy.consequences.join(' ')).toMatch(/recorded in Activity/)
   })
@@ -60,11 +62,11 @@ describe('removeMemberCopy', () => {
     expect(copy.confirmLabel).toBe('Remove Marta')
   })
 
-  it('says a project only they belong to is shared with you — never that everything simply "stays"', () => {
+  it('says a project only they administer is given to you as its admin — never that everything simply "stays"', () => {
     // Review of UI-OD9: "Their datasets, alignments and products stay." was false for the most
     // common case, a project its creator never shared, which removal made unreachable for good.
     const text = removeMemberCopy(member(), null).consequences.join(' ')
-    expect(text).toMatch(/A project only they belong to is shared with you, so none becomes unreachable/)
+    expect(text).toMatch(/A project only they administer is given to you as its admin, so every project keeps someone who manages its members/)
     expect(text).not.toMatch(/products stay/)
   })
 })
@@ -76,8 +78,8 @@ describe('removalSummary', () => {
       projectsHandedOver: [{ id: 'p1', name: 'Q3 forecast' }, { id: 'p2', name: 'Sales' }],
     })
     expect(s.headline).toBe('Marta was removed — 2 API tokens revoked.')
-    expect(s.handedOver).toContain('Only Marta could see Q3 forecast and Sales')
-    expect(s.handedOver).toContain('now shared with you')
+    expect(s.handedOver).toContain('Only Marta administered Q3 forecast and Sales')
+    expect(s.handedOver).toContain('you are now their admin')
   })
 
   it('says nothing changed hands when nothing did', () => {

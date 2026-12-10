@@ -1,5 +1,6 @@
 package edu.upc.dtak.aran.core.service;
 
+import edu.upc.dtak.aran.core.domain.IdentityProviderPort;
 import edu.upc.dtak.aran.core.domain.Membership;
 import edu.upc.dtak.aran.core.domain.LicensePlan;
 import edu.upc.dtak.aran.core.domain.Tenant;
@@ -54,6 +55,7 @@ public class TenantAdminService {
     private final LicenseService licensing;
     private final AuditService audit;
     private final GraphStore graphStore;
+    private final IdentityProviderPort identityProvider;
 
     /**
      * {@code licenseAdmin} arrives as an {@link ObjectProvider} because it is the one dependency
@@ -77,13 +79,15 @@ public class TenantAdminService {
                               ObjectProvider<LicenseAdminPort> licenseAdmin,
                               LicenseService licensing,
                               AuditService audit,
-                              GraphStore graphStore) {
+                              GraphStore graphStore,
+                              IdentityProviderPort identityProvider) {
         this.tenants = tenants;
         this.users = users;
         this.licenseAdmin = licenseAdmin.getIfAvailable();
         this.licensing = licensing;
         this.audit = audit;
         this.graphStore = graphStore;
+        this.identityProvider = identityProvider;
     }
 
     /**
@@ -115,12 +119,14 @@ public class TenantAdminService {
                     + "could not be licensed. This deployment mode does not issue licenses — see "
                     + "aran.licensing.mode.");
         }
+        TenantMemberService.refuseDemonstrationAccount(identityProvider, firstOwnerSubject,
+                "This account");
 
         UUID tenantId = UUID.randomUUID();
         Tenant tenant = tenants.save(new Tenant(tenantId, slug, name, Instant.now()));
 
         // Provision dynamic graph store (Jena Fuseki dataset)
-        graphStore.provision(new TenantContext(tenantId.toString()));
+        graphStore.provision(TenantContext.of(tenantId));
 
         // The first owner must already be a known user (their Keycloak login
         // provisions the User row JIT). Rejecting unknown subjects here keeps
@@ -160,8 +166,10 @@ public class TenantAdminService {
         var entitlements = licensing.entitlementsFor(tenantId);
         if (!entitlements.allowsMutations()) {
             throw new LicenseExpiredException(
-                    "tenant license is " + entitlements.status() + "; cannot add members");
+                    "the organization's license is " + entitlements.status() + "; cannot add members",
+                    entitlements.status(), entitlements.expiresAt());
         }
+        TenantMemberService.refuseDemonstrationAccount(identityProvider, subject, "This account");
         licensing.requireWithinUserLimit(tenantId);
 
         User user = users.findBySubject(subject)

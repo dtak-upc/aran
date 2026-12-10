@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
+import { QueryClient } from '@tanstack/react-query'
+import { queryKeys } from '@/services/queryKeys'
 import {
-  formatDuration,
+  heldVersionPending,
   jobDurationMs,
   jobHref,
   jobKind,
@@ -17,6 +19,12 @@ import {
   datasetBusyLabel,
   shouldReattach,
   retryFor,
+  awaitsDecision,
+  decisionReason,
+  jobForCard,
+  historyLabel,
+  jobDot,
+  profilingSkipped,
   type RetryApi,
 } from './jobs'
 import type { Job } from '@/services/types'
@@ -90,13 +98,6 @@ describe('durations', () => {
 
   it('has no duration for a job that never started', () => {
     expect(jobDurationMs(job({ startedAt: null, status: 'PENDING' }), NOW)).toBeNull()
-  })
-
-  it('formats seconds, minutes and hours', () => {
-    expect(formatDuration(900)).toBe('< 1 s')
-    expect(formatDuration(42_000)).toBe('42 s')
-    expect(formatDuration(185_000)).toBe('3 min 5 s')
-    expect(formatDuration(3_720_000)).toBe('1 h 2 min')
   })
 })
 
@@ -177,6 +178,28 @@ describe('resolveProductStatus — J6-F7', () => {
   })
 })
 
+describe('a job the server ended at its time limit (JOB_TIMEOUT)', () => {
+  const timedOut = job({
+    jobType: 'product:materialize', status: 'FAILED', parameters: { productId: 'prod-1' },
+    errorCode: 'JOB_TIMEOUT',
+    errorMessage: 'The job ran longer than the limit of 2 hours and was stopped. Run it again; if it reads a slow source, make it read less or ask your administrator to raise the limit.',
+  })
+
+  it('is a failure with the server\'s sentence, and frees the product\'s refresh', () => {
+    expect(resolveProductStatus('MATERIALIZING', timedOut)).toEqual({
+      status: 'FAILED', reason: timedOut.errorMessage, live: false,
+    })
+    expect(materializeBusy('MATERIALIZING', timedOut, true)).toBe(false)
+    expect(jobSections([timedOut]).failed).toEqual([timedOut])
+  })
+
+  it('offers the same retry as any failed build', () => {
+    const materializeProduct = vi.fn()
+    const action = retryFor(timedOut, { materializeProduct } as unknown as RetryApi)
+    expect(action?.label).toBe('Retry materialize')
+  })
+})
+
 describe('datasetBusyLabel — what the dataset\'s refresh control says while a job runs', () => {
   it('names the running job, and is null once nothing runs', () => {
     expect(datasetBusyLabel(job({ jobType: 'dataset:refresh' }))).toBe('Refreshing…')
@@ -238,6 +261,7 @@ describe('retryFor — the same operation, re-invoked', () => {
     incrementalIntegrate: vi.fn(async (p, d) => { calls.push(`incremental ${p}/${d}`); return { jobId: 'n' } }),
     discoverConstraints: vi.fn(async (p, b) => { calls.push(`discover ${p}/${b.datasetId}/${b.classIri}`); return { jobId: 'n' } }),
     submitOperator: vi.fn(async (o, b) => { calls.push(`operator ${o}:${b.operation}:${JSON.stringify(b.parameters)}`); return { jobId: 'n' } }),
+    applyPendingVersion: vi.fn(async (p, r, d) => { calls.push(`apply ${p}/${r}/${d}`); return { jobId: 'n' } }),
   }
 
   it('is offered only for a failed or cancelled job', () => {
@@ -277,6 +301,24 @@ describe('retryFor — the same operation, re-invoked', () => {
     expect(calls).toEqual(['operator join-discovery:discover:{"a":"1","b":"2"}'])
   })
 
+  it('a held version offers no retry — it waits on a review, not a second try; a failed apply retries the apply (J2-F23)', async () => {
+    expect(retryFor(job({ status: 'FAILED', jobType: 'dataset:version', errorCode: 'VERSION_HELD_FOR_REVIEW' }), ops)).toBeNull()
+    const again = retryFor(job({ status: 'FAILED', jobType: 'dataset:version-apply', projectId: 'p1',
+      parameters: { datasetId: 'ds-1' },
+      subject: { kind: 'dataset', id: 'ds-1', name: 'acm', repositoryId: 'r1' } }), ops)
+    expect(again?.label).toBe('Retry apply')
+    calls.length = 0
+    await again!.run()
+    expect(calls).toEqual(['apply p1/r1/ds-1'])
+  })
+
+  it('names the new-version jobs, and a running one keeps the dataset\'s Refresh busy', () => {
+    expect(jobKind('dataset:version').label).toBe('New version')
+    expect(jobKind('dataset:version-apply').label).toBe('Apply new version')
+    expect(datasetBusyLabel(job({ jobType: 'dataset:version' }))).toBe('Checking the new version…')
+    expect(datasetBusyLabel(job({ jobType: 'dataset:version-apply' }))).toBe('Applying the new version…')
+  })
+
   it('offers nothing it cannot run: an import whose repository is unknown, or a job without a project', () => {
     expect(retryFor(job({ status: 'FAILED', jobType: 'dataset:refresh',
       subject: { kind: 'dataset', id: 'ds-1', name: null, repositoryId: null } }), ops)).toBeNull()
@@ -305,5 +347,133 @@ describe('jobSections — the drawer\'s three lists', () => {
       job({ status: 'FAILED', finishedAt: '2026-09-25T10:01:00Z' }),
       job({ status: 'SUCCEEDED', finishedAt: '2026-09-25T10:02:00Z' }),
     ], seen)).toBe(1)
+  })
+})
+
+describe('awaitsDecision — a held version is an outcome, not a failure (C3 review)', () => {
+  const held = job({
+    jobType: 'dataset:version', status: 'SUCCEEDED', finishedAt: '2026-09-25T11:59:00Z',
+    result: { held: 'true', applied: 'false', driftVerdict: 'BREAKING',
+      message: 'The new version was not applied.', driftSummary: "column 'author_ref' renamed" },
+  })
+
+  it('a new version held for review, or a schema the gate withheld, waits on a decision', () => {
+    expect(awaitsDecision(held)).toBe(true)
+    expect(awaitsDecision(job({ status: 'SUCCEEDED', result: { applied: 'false', driftSummary: 'x' } }))).toBe(true)
+    expect(awaitsDecision(job({ status: 'SUCCEEDED', result: { applied: 'true' } }))).toBe(false)
+    expect(awaitsDecision(job({ status: 'FAILED', result: null }))).toBe(false)
+  })
+
+  it('is never counted as a failure, nor listed among the failed', () => {
+    expect(unseenFailures([held], 0)).toBe(0)
+    const sections = jobSections([held])
+    expect(sections.failed).toEqual([])
+    expect(sections.recent).toEqual([held])
+  })
+
+  it('says why it waits in the job\'s own words, never a blank', () => {
+    expect(decisionReason(held)).toEqual({ message: 'The new version was not applied.', summary: "column 'author_ref' renamed" })
+    expect(decisionReason({ result: { applied: 'false', driftSummary: 'one change' } })).toEqual({ message: 'one change', summary: null })
+    expect(decisionReason({ result: { applied: 'false' } }).message).toMatch(/waits for your review/)
+  })
+})
+
+describe('jobForCard — the job an object\'s own card shows', () => {
+  const held = job({ jobType: 'dataset:version', status: 'SUCCEEDED', result: { held: 'true' } })
+
+  it('shows a running job even once dismissed, and nothing without a job', () => {
+    const live = job({ status: 'RUNNING' })
+    expect(jobForCard(live, { [live.id]: true })).toBe(live)
+    expect(jobForCard(null, {})).toBeNull()
+  })
+
+  it('shows a failure until it is dismissed, and never a plain success', () => {
+    const failed = job({ status: 'FAILED', errorMessage: 'boom' })
+    expect(jobForCard(failed, {})).toBe(failed)
+    expect(jobForCard(failed, { [failed.id]: true })).toBeNull()
+    expect(jobForCard(job({ status: 'SUCCEEDED' }), {})).toBeNull()
+  })
+
+  it('shows a job held for review only while the caller says its decision waits', () => {
+    expect(jobForCard(held, {})).toBeNull()
+    expect(jobForCard(held, {}, { awaitingDecision: false })).toBeNull()
+    expect(jobForCard(held, {}, { awaitingDecision: true })).toBe(held)
+    expect(jobForCard(held, { [held.id]: true }, { awaitingDecision: true })).toBeNull()
+  })
+})
+
+describe('historyLabel — a dataset History tab\'s line', () => {
+  it('says what the job did to the dataset, for the jobs it has a phrase for', () => {
+    expect(historyLabel('dataset:bootstrap')).toBe('Bootstrap (schema read)')
+    expect(historyLabel('operator:bootstrapping:bootstrap')).toBe('Bootstrap (schema read)')
+    expect(historyLabel('dataset:import')).toBe('Import (copy into the lake)')
+    expect(historyLabel('dataset:refresh')).toBe('Refresh (copy taken again)')
+    expect(historyLabel('operator:profiling:profile')).toBe('Profiling')
+    expect(historyLabel('dataset:version')).toBe('New version uploaded')
+    expect(historyLabel('dataset:version-apply')).toBe('New version applied')
+  })
+
+  it('shows any other type as stored', () => {
+    expect(historyLabel('something-new')).toBe('something-new')
+  })
+})
+
+describe('jobDot — the job card\'s and the drawer\'s status dot', () => {
+  it('colours each status and says it in lower case; no job yet is pending', () => {
+    expect(jobDot(job({ status: 'RUNNING' }))).toEqual({ variant: 'accent', label: 'running' })
+    expect(jobDot(job({ status: 'FAILED' }))).toEqual({ variant: 'err', label: 'failed' })
+    expect(jobDot(job({ status: 'CANCELLED' }))).toEqual({ variant: 'warn', label: 'cancelled' })
+    expect(jobDot(job({ status: 'SUCCEEDED' }))).toEqual({ variant: 'ok', label: 'succeeded' })
+    expect(jobDot(null)).toEqual({ variant: 'idle', label: 'pending' })
+  })
+
+  it('says a job held for review in the warning tone', () => {
+    expect(jobDot(job({ status: 'SUCCEEDED', result: { held: 'true' } }))).toEqual({ variant: 'warn', label: 'held for review' })
+  })
+})
+
+describe('profilingSkipped', () => {
+  const base = {
+    id: 'j', projectId: 'p', jobType: 'dataset:bootstrap', parameters: {}, progressStage: null,
+    progressPercent: null, errorCode: null, errorMessage: null, createdBy: null,
+    createdAt: '2026-09-25T11:50:00Z', startedAt: null, finishedAt: null,
+  } as const
+
+  it('says a succeeded job whose profiling failed, in one sentence, with the reason the server recorded', () => {
+    expect(profilingSkipped({ ...base, status: 'SUCCEEDED', result: { profiling: 'failed', profilingError: 'the sidecar answered 503.' } }))
+      .toBe('Profiling did not run: the sidecar answered 503. Run it again from the Profile tab.')
+  })
+
+  it('says nothing for a job that profiled, or that failed outright', () => {
+    expect(profilingSkipped({ ...base, status: 'SUCCEEDED', result: { applied: 'true' } })).toBeNull()
+    expect(profilingSkipped({ ...base, status: 'FAILED', result: { profiling: 'failed' } })).toBeNull()
+    expect(profilingSkipped(null)).toBeNull()
+  })
+})
+
+// The drawer reads the dataset list this tab holds; a list read before the job ended cannot say
+// the decision was made, or a version that still waits would read as resolved.
+describe('heldVersionPending reads only a dataset list fetched after the job ended', () => {
+  const FINISHED = '2026-09-25T11:56:00Z'
+  const listWith = (pendingVersion: unknown, updatedAt: number) => {
+    const client = new QueryClient()
+    client.setQueryData(queryKeys.datasets, [{ id: 'd1', pendingVersion }], { updatedAt })
+    return client
+  }
+  const read = (client: QueryClient) => heldVersionPending(client.getQueryState(queryKeys.datasets), 'd1', FINISHED)
+
+  it('claims nothing from a list read before the job finished', () => {
+    expect(read(listWith(null, Date.parse(FINISHED) - 60_000))).toBeUndefined()
+  })
+
+  it('claims nothing from a list marked stale since', async () => {
+    const client = listWith(null, Date.parse(FINISHED) + 60_000)
+    await client.invalidateQueries({ queryKey: queryKeys.datasets, refetchType: 'none' })
+    expect(read(client)).toBeUndefined()
+  })
+
+  it('answers from a list read after the job finished', () => {
+    expect(read(listWith(null, Date.parse(FINISHED) + 60_000))).toBe(false)
+    expect(read(listWith({ id: 'v' }, Date.parse(FINISHED) + 60_000))).toBe(true)
   })
 })

@@ -4,13 +4,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import edu.upc.dtak.aran.core.domain.AuditedActor;
 import edu.upc.dtak.aran.core.domain.DatasetRepository;
-import edu.upc.dtak.aran.core.domain.GraphVersion;
 import edu.upc.dtak.aran.core.domain.IntegrationModel;
 import edu.upc.dtak.aran.core.domain.MappingKinds;
 import edu.upc.dtak.aran.core.domain.ModelSource;
 import edu.upc.dtak.aran.core.fake.InMemoryIntegrationModelRepository;
+import edu.upc.dtak.aran.core.fake.StubOperator;
 import edu.upc.dtak.aran.core.operator.Operator;
 import edu.upc.dtak.aran.core.operator.OperatorOrchestrator;
 import edu.upc.dtak.aran.core.operator.OperatorRequest;
@@ -21,7 +20,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import org.apache.jena.rdf.model.Model;
 import org.apache.jena.rdf.model.ModelFactory;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -45,7 +43,7 @@ class IntegrationJobStagesTest {
             new SchemaVersionServiceRollbackTest.InMemoryNamedGraphStore(port);
 
     /** Records each stage, in order. */
-    private static final class RecordingProgress implements ProgressReporter {
+    private static class RecordingProgress implements ProgressReporter {
         final List<String> stages = new ArrayList<>();
 
         @Override public void stage(String stage) { stages.add(stage); }
@@ -55,22 +53,8 @@ class IntegrationJobStagesTest {
 
     /** Writes a draft (rebuild or incremental) and applies nothing — only the stages matter here. */
     private Operator stubOperator() {
-        return new Operator() {
-            @Override public String getOperatorId() { return "schema-integration"; }
-            @Override public String getDisplayName() { return "stub"; }
-            @Override public OperatorResult execute(OperatorRequest req) {
-                Model graph = ModelFactory.createDefaultModel();
-                AuditedActor auditedActor = new AuditedActor(req.userId());
-                GraphVersion draft = "incremental-integrate".equals(req.operation())
-                        ? store.replaceDraftFromBase(tenant,
-                                UUID.fromString(req.parameters().get("baseVersionId")), graph, auditedActor)
-                        : store.replaceDraft(tenant, graph, auditedActor);
-                return OperatorResult.success(Map.of(
-                        "draftVersionId", draft.id().toString(),
-                        "appliedMappingIds", "",
-                        "deferredMappingIds", ""));
-            }
-        };
+        return StubOperator.of("schema-integration",
+                req -> StubOperator.draftWritten(store, tenant, req, ModelFactory.createDefaultModel()));
     }
 
     private IntegrationModelService service() {
@@ -120,5 +104,101 @@ class IntegrationJobStagesTest {
         assertThat(progress.stages).containsExactly(
                 "integrating the new source onto the promoted baseline",
                 "profiling wrapper output of the draft");
+    }
+
+    @Test
+    @DisplayName("a rebuild whose job was ended past its deadline does not offer its draft")
+    void rebuildEndedPastTheDeadlineOffersNoDraft() {
+        IntegrationModel model = repo.getOrCreate(tenant, projectId);
+        enrol(model, UUID.randomUUID(), "http://a/Person");
+        RecordingProgress ended = new RecordingProgress() {
+            @Override public void requireLive() {
+                throw new JobFailureException(JobService.TIMEOUT_CODE, "The job ran longer than the limit.");
+            }
+        };
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                        () -> service().rebuildToDraft(tenant, projectId, actor, ended))
+                .isInstanceOf(JobFailureException.class);
+
+        assertThat(repo.latestDraftRun(tenant, model.id())).as("no draft is recorded for promotion").isEmpty();
+        assertThat(ended.stages).doesNotContain("profiling wrapper output of the draft");
+    }
+
+    /** A store that, like a socket on an interrupted virtual thread, refuses to write while the interrupt is set. */
+    private static final class InterruptSensitiveRepository extends InMemoryIntegrationModelRepository {
+        final List<UUID> started = new ArrayList<>();
+
+        @Override
+        public synchronized edu.upc.dtak.aran.core.domain.IntegrationRun startRun(TenantContext tenant, UUID modelId,
+                edu.upc.dtak.aran.core.domain.IntegrationRunMode mode, UUID baseVersionId, UUID datasetId,
+                Long modelRebuildSeq) {
+            edu.upc.dtak.aran.core.domain.IntegrationRun run =
+                    super.startRun(tenant, modelId, mode, baseVersionId, datasetId, modelRebuildSeq);
+            started.add(run.id());
+            return run;
+        }
+
+        @Override
+        public synchronized void markRunFailed(TenantContext tenant, UUID runId, String code, String message) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw new IllegalStateException("Closed by interrupt");
+            }
+            super.markRunFailed(tenant, runId, code, message);
+        }
+    }
+
+    /**
+     * Runs a rebuild as a job whose operator comes back only after the deadline sweep has ended
+     * the job and interrupted its thread, as a native call that ignores the interrupt does.
+     */
+    private edu.upc.dtak.aran.core.domain.IntegrationRun rebuildEndedWhileTheOperatorRan(
+            java.util.function.Function<OperatorRequest, OperatorResult> operatorReturns) {
+        InterruptSensitiveRepository runs = new InterruptSensitiveRepository();
+        java.util.concurrent.atomic.AtomicReference<java.time.Instant> now =
+                new java.util.concurrent.atomic.AtomicReference<>(java.time.Instant.parse("2026-12-09T10:00:00Z"));
+        java.time.Clock clock = new java.time.Clock() {
+            @Override public java.time.ZoneId getZone() { return java.time.ZoneOffset.UTC; }
+            @Override public java.time.Clock withZone(java.time.ZoneId zone) { return this; }
+            @Override public java.time.Instant instant() { return now.get(); }
+        };
+        JobService jobs = new JobService(new edu.upc.dtak.aran.core.fake.InMemoryJobRepository(), Runnable::run,
+                (jobId, snapshot) -> { }, clock, java.time.Duration.ofHours(2));
+        Operator hung = StubOperator.of("schema-integration", req -> {
+            now.set(now.get().plus(java.time.Duration.ofHours(3)));
+            assertThat(jobs.endOverdue()).isEqualTo(1);
+            return operatorReturns.apply(req);
+        });
+        IntegrationModelService service = new IntegrationModelService(runs, store,
+                new OperatorOrchestrator(List.of(hung)), new ObjectMapper(),
+                mock(DatasetRepository.class), mock(DataProductService.class));
+        IntegrationModel model = runs.getOrCreate(tenant, projectId);
+        runs.addSource(tenant, new ModelSource(UUID.randomUUID(), UUID.fromString(tenant.value()),
+                model.id(), UUID.randomUUID(), "http://a/Person", null, null, null, false));
+
+        jobs.submit(tenant, projectId, "model:compile", Map.of(), actor,
+                progress -> service.rebuildToDraft(tenant, projectId, actor, progress));
+
+        return runs.findRun(tenant, runs.started.getFirst()).orElseThrow();
+    }
+
+    @Test
+    @DisplayName("a rebuild that finishes after its job was ended fails its run, though the thread was interrupted")
+    void lateRebuildFailsItsRun() {
+        edu.upc.dtak.aran.core.domain.IntegrationRun run = rebuildEndedWhileTheOperatorRan(
+                req -> StubOperator.draftWritten(store, tenant, req, ModelFactory.createDefaultModel()));
+
+        assertThat(run.status()).isEqualTo(edu.upc.dtak.aran.core.domain.IntegrationRunStatus.FAILED);
+        assertThat(run.errorCode()).isEqualTo(JobService.TIMEOUT_CODE);
+    }
+
+    @Test
+    @DisplayName("a rebuild whose operator fails after its job was ended fails its run with the timeout")
+    void lateFailedRebuildFailsItsRun() {
+        edu.upc.dtak.aran.core.domain.IntegrationRun run = rebuildEndedWhileTheOperatorRan(
+                req -> OperatorResult.failure("COMPILE_FAILED", "Closed by interrupt"));
+
+        assertThat(run.status()).isEqualTo(edu.upc.dtak.aran.core.domain.IntegrationRunStatus.FAILED);
+        assertThat(run.errorCode()).isEqualTo(JobService.TIMEOUT_CODE);
     }
 }

@@ -1,14 +1,17 @@
 // ===========================================================================
 //  aran-core
-//  The rewritten platform core: tenant context, plugin registry/orchestration,
-//  domain model. Depends on the plugin API (to load plugins) but NOT on any
-//  concrete plugin or adapter — those are wired in at the application layer.
+//  The platform core: tenant context, operator orchestration, the domain model
+//  and its ports. Depends on no other module — the concrete operators and
+//  adapters are wired in at the application layer.
 // ===========================================================================
 plugins {
     id 'java-library'
     // The connector conformance kit ships from here so every module that implements a
     // SourceConnector can run it — aran-operators today, a third-party connector later.
-    // Test sources are not publishable to other modules; fixtures are.
+    // Test sources are not publishable to other modules; fixtures are. The ColumnProfile test
+    // builder, the parquet file helpers and the other shared test helpers in core.testing ship
+    // the same way, so a module consuming only those still inherits the kit's api-scoped
+    // testcontainers on its test classpath.
     id 'java-test-fixtures'
 }
 
@@ -17,10 +20,8 @@ dependencies {
     // but deliberately NOT spring-boot-starter-web — the core is transport
     // agnostic. HTTP lives in aran-application.
     api 'org.springframework:spring-context'
-    implementation 'org.springframework.boot:spring-boot'
 
     implementation 'org.springframework:spring-tx'
-    implementation 'org.springframework:spring-context'
 
     // Caffeine — used by IdentityService for a small, short-TTL cache that
     // keeps per-request user provisioning from hitting the DB every time.
@@ -43,13 +44,13 @@ dependencies {
     // should not depend on DuckDB at all, which is H-6 and belongs with M10's extraction rather
     // than with a version bump.
     implementation "org.duckdb:duckdb_jdbc:${duckdbJdbcVersion}"
-    implementation 'org.apache.calcite:calcite-core:1.41.0'
+    implementation "org.apache.calcite:calcite-core:${calciteVersion}"
 }
 
 dependencies {
     // The root build applies the Boot BOM to `implementation` only, and the test-fixtures
     // configurations are not that — without this every version below resolves to nothing.
-    testFixturesApi platform('org.springframework.boot:spring-boot-dependencies:4.0.6')
+    testFixturesApi platform(org.springframework.boot.gradle.plugin.SpringBootPlugin.BOM_COORDINATES)
 
     // The contract asserts on the RDFS graph a connector emits and is written in JUnit/AssertJ,
     // so all three are api-scoped: a module extending it must not re-declare them.
@@ -61,13 +62,19 @@ dependencies {
     // GarageContainer extends GenericContainer, so consumers compile against it. Version from the
     // Boot BOM, which is what every module's testcontainers core already resolves to.
     testFixturesApi 'org.testcontainers:testcontainers'
+
+    // ParquetFiles reaches DuckDB through DriverManager, so the driver is needed at run time only.
+    testFixturesRuntimeOnly "org.duckdb:duckdb_jdbc:${duckdbJdbcVersion}"
+    // LogCapture attaches a Logback appender. Implementation-scoped: the conformance kit's api
+    // stays logging-free, and every consumer already runs on the Boot BOM's Logback.
+    testFixturesImplementation 'ch.qos.logback:logback-classic'
 }
 
 tasks.named('test') {
     // DuckDbSessionArchitectureTest, SqlLiteralArchitectureTest and
     // SourceDatabaseConnectionArchitectureTest scan every module's main sources, not this one's.
     // Undeclared, a change that adds a second `jdbc:duckdb` site to another module leaves this
-    // task UP-TO-DATE and the rule unchecked. The roots are the tests' MODULE_ROOTS.
+    // task UP-TO-DATE and the rule unchecked. The roots are MainSources.MODULE_ROOTS.
     inputs.files(['aran-core', 'aran-application', 'aran-adapters', 'aran-operators', 'aran-client'].collect { root ->
         fileTree(rootProject.file(root)) {
             include '**/src/main/java/**/*.java'

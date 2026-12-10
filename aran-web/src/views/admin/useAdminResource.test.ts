@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { formatRefreshed, initialResource, resourceReducer } from './useAdminResource'
+import { initialResource, resourceReducer } from './useAdminResource'
 
 /**
  * Audit J7-F11: switching the reporting window blanked the table and one failed read blanked
@@ -33,11 +33,5 @@ describe('resourceReducer', () => {
   it('a retry clears the error before it runs, and a success replaces it', () => {
     const failed = resourceReducer(initialResource<number[]>(), { type: 'failure', error: 'x' })
     expect(resourceReducer(failed, { type: 'start' }).error).toBeNull()
-  })
-})
-
-describe('formatRefreshed', () => {
-  it('states the zone — this line gets pasted into tickets', () => {
-    expect(formatRefreshed(new Date('2026-09-25T14:02:59Z'))).toBe('14:02 UTC')
   })
 })

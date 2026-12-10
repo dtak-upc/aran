@@ -78,7 +78,7 @@ class JpaDataProductRepositoryTest {
                 original.oql(), original.schemaVersionId(), mode, original.status(),
                 original.snapshotId(), original.rowCount(), original.outputSchema(),
                 original.materializedAt(), original.lastError(), original.createdBy(),
-                original.createdAt(), null);
+                original.createdAt(), null, null, null, null);
 
         // accessMode is updatable=false (fixed at creation, like schemaVersionId): the update path
         // never calls setAccessMode, so this proves the *existing row's* mode survives a status
@@ -103,7 +103,7 @@ class JpaDataProductRepositoryTest {
         DataProductEntity existingRow = new DataProductEntity(
                 id, TENANT_ID, draft.projectId(), draft.name(), draft.description(), draft.oql(),
                 draft.schemaVersionId(), draft.accessMode(), draft.status(), null, null, null,
-                null, null, null, now, null);
+                null, null, null, now, null, null, null, null);
         when(jpa.findByIdAndTenantId(id, TENANT_ID)).thenReturn(Optional.of(existingRow));
         when(jpa.save(any(DataProductEntity.class))).thenAnswer(inv -> inv.getArgument(0));
 
@@ -111,6 +111,63 @@ class JpaDataProductRepositoryTest {
 
         assertThat(reloaded.builtAgainstVersionId()).isEqualTo(builtAgainst);
         assertThat(existingRow.getBuiltAgainstVersionId()).isEqualTo(builtAgainst);
+    }
+
+    @Test
+    @DisplayName("what a build read is written on update and read back, and a later save keeps it (UI Tier D6)")
+    void roundTripsTheBuildProvenance() {
+        JpaDataProductRepository repository = new JpaDataProductRepository(jpa);
+        UUID id = UUID.randomUUID();
+        Instant now = Instant.now();
+        String provenance = "{\"planning\":{\"degradation\":\"NONE\"},\"leaves\":[]}";
+        DataProduct draft = DataProduct.draft(id, TENANT_ID, UUID.randomUUID(), "p", null,
+                "SELECT Paper.title FROM Paper", UUID.randomUUID(), null, now);
+        DataProductEntity existingRow = new DataProductEntity(
+                id, TENANT_ID, draft.projectId(), draft.name(), draft.description(), draft.oql(),
+                draft.schemaVersionId(), draft.accessMode(), draft.status(), null, null, null,
+                null, null, null, now, null, null, null, null);
+        when(jpa.findByIdAndTenantId(id, TENANT_ID)).thenReturn(Optional.of(existingRow));
+        when(jpa.save(any(DataProductEntity.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        DataProduct built = draft.materialized("snap-1", 3L, null, now, UUID.randomUUID(), provenance);
+        assertThat(repository.save(TENANT, built).buildProvenance()).isEqualTo(provenance);
+        assertThat(existingRow.getBuildProvenance()).isEqualTo(provenance);
+
+        // The status moves on (STALE, a failed refresh): the account of the build still served stays.
+        assertThat(repository.save(TENANT, built.withStatus(DataProductStatus.STALE)).buildProvenance())
+                .isEqualTo(provenance);
+        assertThat(repository.save(TENANT, built.failed("the source is down")).buildProvenance())
+                .isEqualTo(provenance);
+    }
+
+    @Test
+    @DisplayName("lineage is written on insert and never on update — the row keeps what it recorded (W-B10)")
+    void lineageIsInsertOnly() {
+        JpaDataProductRepository repository = new JpaDataProductRepository(jpa);
+        UUID id = UUID.randomUUID();
+        UUID worksheet = UUID.randomUUID();
+        Instant now = Instant.now();
+        DataProduct draft = DataProduct.draft(id, TENANT_ID, UUID.randomUUID(), "p", null,
+                "SELECT Paper.title FROM Paper", UUID.randomUUID(), null, now).withOrigin(worksheet, "tab-1");
+        when(jpa.findByIdAndTenantId(id, TENANT_ID)).thenReturn(Optional.empty());
+        when(jpa.save(any(DataProductEntity.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        DataProduct inserted = repository.save(TENANT, draft);
+        assertThat(inserted.originWorksheetId()).isEqualTo(worksheet);
+        assertThat(inserted.originTabId()).isEqualTo("tab-1");
+
+        // The database nulled the link (the worksheet was deleted); the product, loaded before,
+        // is saved again with the id it still carries — and the row is not given it back.
+        DataProductEntity existingRow = new DataProductEntity(
+                id, TENANT_ID, draft.projectId(), draft.name(), draft.description(), draft.oql(),
+                draft.schemaVersionId(), draft.accessMode(), draft.status(), null, null, null,
+                null, null, null, now, null, null, "tab-1", null);
+        when(jpa.findByIdAndTenantId(id, TENANT_ID)).thenReturn(Optional.of(existingRow));
+        DataProduct reloaded = repository.save(TENANT, draft.withStatus(DataProductStatus.STALE));
+
+        assertThat(existingRow.getOriginWorksheetId()).isNull();
+        assertThat(reloaded.originWorksheetId()).isNull();
+        assertThat(reloaded.originTabId()).isEqualTo("tab-1");
     }
 
     @Test

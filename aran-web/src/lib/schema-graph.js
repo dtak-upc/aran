@@ -120,6 +120,45 @@
   /** Enter and Space activate a focused node, as they would a button. */
   function activatesNode(key) { return key === 'Enter' || key === ' ' || key === 'Spacebar'; }
 
+  // J4-F20: classes and properties differed by a 4 px dot, and every box was 116 px wide whatever
+  // its label — long names overflowed into their neighbours, short ones wasted the space a wide
+  // source needs. Each kind now has its own outline (the legend beside the canvas reads the same
+  // table), and a box is as wide as its label, within bounds.
+  const NODE_MIN_WIDTH = 84;
+  const NODE_MAX_WIDTH = 220;
+  const NODE_CHAR_WIDTH = 7.3;        // 12 px JetBrains Mono
+  const NODE_TEXT_INSET = 33;         // the dot and both paddings
+  const NODE_MAX_CHARS = Math.floor((NODE_MAX_WIDTH - NODE_TEXT_INSET) / NODE_CHAR_WIDTH);
+
+  /** A node's box width: its longest line, measured, within [84, 220] px. */
+  function nodeWidth(d) {
+    const label = String(d.label || d.id || '');
+    const sub = d.sublabel ? String(d.sublabel) : '';
+    const chars = Math.max(label.length, Math.ceil(sub.length * 0.8));
+    return Math.max(NODE_MIN_WIDTH, Math.min(NODE_MAX_WIDTH, Math.round(NODE_TEXT_INSET + chars * NODE_CHAR_WIDTH)));
+  }
+
+  /** A label cut to what the widest box holds, with an ellipsis; the full text is the node's title. */
+  function fitLabel(text) {
+    const t = String(text || '');
+    return t.length > NODE_MAX_CHARS ? t.slice(0, NODE_MAX_CHARS - 1) + '\u2026' : t;
+  }
+
+  /**
+   * Each node kind's outline: a class is a square box with a solid bar on its left, an integrated
+   * class the same with a double edge, a property a pill, a relationship a dashed box, an xsd type
+   * a small rounded tag. Named so the legend and the canvas cannot disagree.
+   */
+  const NODE_SHAPES = {
+    class:      { rx: 3,  dash: null,  bar: true,  label: 'Class' },
+    integrated: { rx: 3,  dash: null,  bar: true,  label: 'Integrated class', double: true },
+    datatype:   { rx: 13, dash: null,  bar: false, label: 'Property' },
+    object:     { rx: 3,  dash: '4 2', bar: false, label: 'Relationship' },
+    xsd:        { rx: 8,  dash: '1 2', bar: false, label: 'Datatype (xsd)' },
+  };
+
+  function nodeShape(type) { return NODE_SHAPES[type] || NODE_SHAPES.class; }
+
   // Fits the view when the force layout settles — the simulation's own 'end' — instead of only at
   // a wall-clock guess: under load a layout still expanding at the guess stayed unfitted, with
   // nodes outside the clipped pane where a click could not reach them (e2e b1/b2). The timer stays
@@ -158,8 +197,8 @@
     let w = container.clientWidth || 800;
     let h = container.clientHeight || 480;
 
-    // Normalise data
-    const nodes = (opts.nodes || []).map(n => ({ ...n }));
+    // Normalise data — each node carries its measured width (J4-F20).
+    const nodes = (opts.nodes || []).map(n => ({ ...n, w: nodeWidth(n) }));
     const nodeIds = new Set(nodes.map(n => n.id));
     const links = (opts.edges || [])
       .map(e => Array.isArray(e)
@@ -235,7 +274,7 @@
         .strength(0.45))
       .force('charge', d3.forceManyBody().strength(opts.chargeStrength))
       .force('center', d3.forceCenter(w / 2, h / 2))
-      .force('collide', d3.forceCollide(d => isLeafType(d.type) ? opts.leafCollideRadius : opts.collideRadius))
+      .force('collide', d3.forceCollide(d => Math.max(isLeafType(d.type) ? opts.leafCollideRadius : opts.collideRadius, d.w / 2 + 6)))
       .alphaDecay(0.04);
 
     // ── Render: links ────────────────────────────────────────────────────────
@@ -302,30 +341,55 @@
     // The keyboard focus ring: the browser's own outline is clipped or absent on SVG groups.
     nodeSel.append('rect')
       .attr('class', 'aran-focus-ring')
-      .attr('width', opts.nodeWidth + 8)
+      .attr('width', d => d.w + 8)
       .attr('height', opts.nodeHeight + 8)
-      .attr('x', -opts.nodeWidth / 2 - 4)
+      .attr('x', d => -d.w / 2 - 4)
       .attr('y', -opts.nodeHeight / 2 - 4)
-      .attr('rx', 5)
+      .attr('rx', d => nodeShape(d.type).rx + 2)
       .attr('fill', 'none')
       .attr('stroke', theme.accent)
       .attr('stroke-width', 2)
       .attr('opacity', 0)
       .attr('pointer-events', 'none');
 
+    // The full name, for a label the box cuts (and for every sighted pointer user who hovers).
+    nodeSel.append('title').text(d => d.sublabel ? `${d.label || d.id} — ${d.sublabel}` : (d.label || d.id));
+
+    nodeSel.filter(d => !!nodeShape(d.type).double).append('rect')
+      .attr('class', 'aran-node-double')
+      .attr('width', d => d.w + 4)
+      .attr('height', opts.nodeHeight + 4)
+      .attr('x', d => -d.w / 2 - 2)
+      .attr('y', -opts.nodeHeight / 2 - 2)
+      .attr('rx', d => nodeShape(d.type).rx + 1)
+      .attr('fill', 'none')
+      .attr('stroke', d => theme.types[d.type] || theme.types.class)
+      .attr('stroke-width', 1);
+
     nodeSel.append('rect')
       .attr('class', 'aran-node-box')
-      .attr('width', opts.nodeWidth)
+      .attr('width', d => d.w)
       .attr('height', opts.nodeHeight)
-      .attr('x', -opts.nodeWidth / 2)
+      .attr('x', d => -d.w / 2)
       .attr('y', -opts.nodeHeight / 2)
-      .attr('rx', 3)
+      .attr('rx', d => nodeShape(d.type).rx)
       .attr('fill', theme.card)
+      .attr('stroke-dasharray', d => nodeShape(d.type).dash)
       .attr('stroke', d => d.id === selectedId ? theme.accent : theme.hair)
       .attr('stroke-width', d => d.id === selectedId ? 1.6 : 1);
 
+    // A class's solid left bar — the shape, not only the colour, says "class" (J4-F20).
+    nodeSel.filter(d => nodeShape(d.type).bar).append('rect')
+      .attr('class', 'aran-node-bar')
+      .attr('width', 3)
+      .attr('height', opts.nodeHeight - 6)
+      .attr('x', d => -d.w / 2 + 3)
+      .attr('y', -opts.nodeHeight / 2 + 3)
+      .attr('rx', 1)
+      .attr('fill', d => theme.types[d.type] || theme.types.class);
+
     nodeSel.append('circle')
-      .attr('cx', -opts.nodeWidth / 2 + 13)
+      .attr('cx', d => -d.w / 2 + 13)
       .attr('cy', 0)
       .attr('r', 4)
       .attr('fill', d => theme.types[d.type] || theme.types.class);
@@ -333,22 +397,22 @@
     nodeSel.append('text')
       // Nodes carrying a sublabel (F18: the source qualifier) get a two-line layout;
       // plain nodes keep the original vertically-centered single line.
-      .attr('x', -opts.nodeWidth / 2 + 23)
+      .attr('x', d => -d.w / 2 + 23)
       .attr('y', d => d.sublabel ? -1 : 4)
       .attr('font-family', theme.fontMono)
       .attr('font-size', 12)
       .attr('font-weight', 500)
       .attr('fill', theme.ink)
-      .text(d => d.label || d.id);
+      .text(d => fitLabel(d.label || d.id));
 
     nodeSel.filter(d => !!d.sublabel).append('text')
-      .attr('x', -opts.nodeWidth / 2 + 23)
+      .attr('x', d => -d.w / 2 + 23)
       .attr('y', 11)
       .attr('font-family', theme.fontMono)
       .attr('font-size', 9.5)
       .attr('fill', theme.ink)
       .attr('opacity', 0.55)
-      .text(d => d.sublabel);
+      .text(d => fitLabel(d.sublabel));
 
     // ── Tick ─────────────────────────────────────────────────────────────────
     sim.on('tick', () => {
@@ -393,6 +457,20 @@
       svg.transition().duration(200).call(zoom.scaleBy, factor);
     }
 
+    /**
+     * Bring one node to the middle of the pane (J4-F20 "search that centres a node") without
+     * changing the selection; the view is then the person's, so a later settle does not refit it.
+     */
+    function centerOn(id) {
+      const n = nodes.find(x => x.id === id);
+      if (!n || typeof n.x !== 'number' || typeof n.y !== 'number') return false;
+      if (fitting) fitting.userMoved();
+      const k = Math.max(d3.zoomTransform(svg.node()).k, 1);
+      svg.transition().duration(350)
+        .call(zoom.transform, d3.zoomIdentity.translate(w / 2 - k * n.x, h / 2 - k * n.y).scale(k));
+      return true;
+    }
+
     function resize() {
       w = container.clientWidth || w;
       h = container.clientHeight || h;
@@ -421,7 +499,7 @@
     }
 
     return {
-      select, fit, zoomBy, resize, releaseAllPinned, destroy,
+      select, fit, zoomBy, centerOn, resize, releaseAllPinned, destroy,
       getSelected: () => selectedId,
       getNodes: () => nodes,
       // expose the underlying simulation for advanced cases
@@ -429,5 +507,5 @@
     };
   }
 
-  return { create, autoFit, nodeAccessibleName, activatesNode, DARK_THEME, LIGHT_THEME };
+  return { create, autoFit, nodeAccessibleName, activatesNode, nodeWidth, nodeShape, NODE_SHAPES, DARK_THEME, LIGHT_THEME };
 });

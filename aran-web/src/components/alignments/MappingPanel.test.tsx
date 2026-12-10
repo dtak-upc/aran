@@ -21,7 +21,7 @@ const noop = () => {}
 
 function render(m: ModelMapping) {
   return renderToStaticMarkup(
-    <MappingPanel acceptedMappings={[m]} suggestedMappings={[]} onDelete={noop} onAccept={noop} onReject={noop} />,
+    <MappingPanel acceptedMappings={[m]} onDelete={noop} />,
   )
 }
 
@@ -34,5 +34,17 @@ describe('MappingPanel — a join row names the relationship OQL uses', () => {
 
   it('shows <label>_join for a join accepted with the default relationship', () => {
     expect(render(join('join_author_ref_rid'))).toContain('-[join_author_ref_rid_join]-&gt;')
+  })
+})
+
+describe('MappingPanel — an accepted row keeps its reviewer\'s reason (J4-F26)', () => {
+  it('shows the comment a review decision kept on the row', () => {
+    const html = render({ ...join('join_author_ref_rid'), comment: 'same key in both systems' })
+    expect(html).toContain('data-testid="align-comment-m-1"')
+    expect(html).toContain('same key in both systems')
+  })
+
+  it('shows nothing for a row without one', () => {
+    expect(render(join('join_author_ref_rid'))).not.toContain('align-comment-')
   })
 })

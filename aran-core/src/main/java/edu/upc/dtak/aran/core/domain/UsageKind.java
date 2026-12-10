@@ -25,6 +25,13 @@ public enum UsageKind {
      * response — not the size of the file they came from.
      */
     ICEBERG(Direction.EGRESS),
+    /**
+     * A data product's first rows served by its preview route (V49, UI Tier C1) — the products
+     * page's preview and an agent's {@code read_product} both read it, so it is counted as one
+     * kind and said to be either. Classed as a workbench query is: a page of rows as JSON (at most
+     * 1,000), counted by rows and in no byte column, not a file whose size means egress.
+     */
+    PREVIEW(Direction.NONE),
     /** A data product materialised to the lake. */
     MATERIALIZE(Direction.STORED),
     /** Bytes uploaded as a dataset. */

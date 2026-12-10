@@ -1,11 +1,16 @@
 import React from 'react';
+import { useProjectPermissions } from '@/hooks/useProjectPermissions';
 import { OChip } from '@/components/OChip';
+import { Table, type TableColumn } from '@/components/ui/Table';
 import { AlertTriangle, ShieldAlert } from 'lucide-react';
 import { DatasetFreshness } from './DatasetFreshness';
+import { DatasetReachLine } from './DatasetReachLine';
+import { UploadVersionControl } from './UploadVersionControl';
 import type { DatasetRefreshPolicy } from '@/services/types';
-import type { AggregatedDataset } from './types';
+import { DATASET_READ_ONLY_NOTE, type AggregatedDataset } from './types';
 import type { SourceSchemaColumn } from './sourceSchema';
 import { accessLabel, accessNote } from '@/lib/datasetAccess';
+import { REPOSITORY_KIND_SHORT } from '@/lib/repositoryKinds';
 
 /**
  * The dataset's source schema as loaded for the Overview. Carries the dataset it is FOR: an answer
@@ -16,6 +21,13 @@ export type SourceSchemaState =
   | { datasetId: string; status: 'loading' }
   | { datasetId: string; status: 'error'; message: string }
   | { datasetId: string; status: 'ready'; columns: SourceSchemaColumn[] };
+
+// In `sourceSchemaColumns`' order (by class, then property) until a heading is pressed.
+const SCHEMA_COLUMNS: TableColumn<SourceSchemaColumn>[] = [
+  { key: 'className', label: 'Class', sortValue: true },
+  { key: 'property', label: 'Property', sortValue: true },
+  { key: 'datatype', label: 'Recorded type', sortValue: true },
+];
 
 interface DatasetOverviewTabProps {
   dataset: AggregatedDataset;
@@ -57,9 +69,9 @@ export function AccessBadge({ mode, testId }: { mode: AggregatedDataset['accessM
 
 /** Why a dataset has no schema yet, in terms of its own lifecycle — never "run profiling" (J2-F13). */
 function noSchemaReason(status: string | undefined): string {
-  if (status === 'PENDING') return 'Bootstrapping — the schema appears here when it finishes.';
-  if (status === 'FAILED') return 'The bootstrap failed, so no schema was extracted. Re-read the source schema from the dataset list.';
-  return 'No source schema recorded for this dataset. Bootstrap extracts it from the source.';
+  if (status === 'PENDING') return 'Its columns are being read; the schema appears here when that finishes.';
+  if (status === 'FAILED') return 'Its columns could not be read, so no schema was recorded. Re-read the source schema from the dataset list.';
+  return 'No source schema recorded for this dataset. Aran records it when it reads the dataset\'s columns.';
 }
 
 /** Metadata & schema tab: identifying fields on the left, the bootstrapped source schema on the right. */
@@ -74,8 +86,14 @@ export const DatasetOverviewTab: React.FC<DatasetOverviewTabProps> = ({
   onRetrySchema,
 }) => {
   const ownSchema = schema && schema.datasetId === dataset.id ? schema : null;
+  // A viewer sees the schedule and the refresh, disabled; the page's note says why.
+  const { canChange } = useProjectPermissions(dataset.projectId);
   return (
     <div className="grid grid-cols-1 md:grid-cols-3 gap-6 flex-1 overflow-auto">
+      {/* First: whether queries read it yet. The Copy ID below is the row's newest
+          copy, which is not what queries read until a rebuild that includes it is promoted. */}
+      <DatasetReachLine dataset={dataset} testId="dataset-reach"
+        className="md:col-span-3 border border-border rounded px-3 py-2 bg-muted/10" />
       {/* Left Metadata Pane */}
       <div className="md:col-span-1 space-y-4 border-b md:border-b-0 md:border-r border-border/40 pb-6 md:pb-0 md:pr-6 overflow-y-auto">
         <div className="space-y-1.5">
@@ -83,8 +101,17 @@ export const DatasetOverviewTab: React.FC<DatasetOverviewTabProps> = ({
           <div className="text-xs text-foreground font-mono bg-muted/20 px-2.5 py-1.5 rounded border border-border/50 select-all">{dataset.id}</div>
         </div>
         <div className="space-y-1.5">
-          <div className="text-[10px] text-muted-foreground uppercase">Name</div>
-          <div className="text-xs text-foreground font-semibold font-mono">{dataset.name}</div>
+          <div className="text-[10px] text-muted-foreground uppercase">Identifier</div>
+          <div className="text-xs text-foreground font-semibold font-mono select-all" data-testid="dataset-overview-identifier">{dataset.name}</div>
+          <div className="text-[10px] text-muted-foreground font-mono leading-relaxed">
+            Fixed at registration: its classes and properties are named from it.
+          </div>
+        </div>
+        <div className="space-y-1.5">
+          <div className="text-[10px] text-muted-foreground uppercase">Label</div>
+          <div className="text-xs text-foreground" data-testid="dataset-overview-label">
+            {dataset.displayLabel ?? <span className="text-muted-foreground italic font-mono">none — the identifier is shown</span>}
+          </div>
         </div>
         <div className="space-y-1.5">
           <div className="text-[10px] text-muted-foreground uppercase">Description</div>
@@ -104,7 +131,7 @@ export const DatasetOverviewTab: React.FC<DatasetOverviewTabProps> = ({
         <div className="space-y-1.5">
           <div className="text-[10px] text-muted-foreground uppercase">Repository Type</div>
           <div className="text-xs text-foreground font-mono">
-            <OChip label={dataset.repoType.replace('_', ' ')} type="class" sm />
+            <OChip label={REPOSITORY_KIND_SHORT[dataset.repoType]} type="class" />
           </div>
         </div>
         <div className="space-y-1.5">
@@ -115,13 +142,13 @@ export const DatasetOverviewTab: React.FC<DatasetOverviewTabProps> = ({
           <div className="text-[10px] text-muted-foreground font-mono leading-relaxed">{accessNote(dataset.accessMode)}</div>
         </div>
         <div className="space-y-1.5">
-          <div className="text-[10px] text-muted-foreground uppercase">Snapshot Binding ID</div>
+          <div className="text-[10px] text-muted-foreground uppercase">Copy ID</div>
           <div className="text-xs text-foreground font-mono">
             {dataset.snapshotId ? (
-              <span className="text-emerald-400 font-bold bg-emerald-500/10 border border-emerald-500/25 px-2 py-0.5 rounded text-[10px]">{dataset.snapshotId}</span>
+              <span className="text-success font-bold bg-success/10 border border-success/25 px-2 py-0.5 rounded text-[10px]">{dataset.snapshotId}</span>
             ) : (
               <span className="text-muted-foreground italic text-[10px]">
-                {dataset.accessMode === 'LIVE' ? 'none — read live' : '[none bound]'}
+                {dataset.accessMode === 'LIVE' ? 'none — read live' : 'none'}
               </span>
             )}
           </div>
@@ -135,6 +162,13 @@ export const DatasetOverviewTab: React.FC<DatasetOverviewTabProps> = ({
             onRefreshNow={onRefreshNow}
             onSetPolicy={onSetRefreshPolicy}
             busyLabel={refreshBusyLabel}
+            disabled={!canChange}
+            disabledNoteId={canChange ? undefined : DATASET_READ_ONLY_NOTE}
+            pendingVersion={dataset.pendingVersion ?? null}
+            // Only an upload has a file to replace (J2-F23); a live dataset has no copy at all.
+            uploadVersion={dataset.accessMode === 'SNAPSHOT'
+              ? <UploadVersionControl dataset={dataset} busyLabel={refreshBusyLabel} />
+              : null}
           />
         )}
       </div>
@@ -159,31 +193,32 @@ export const DatasetOverviewTab: React.FC<DatasetOverviewTabProps> = ({
             )}
           </div>
         ) : ownSchema.columns.length > 0 ? (
-          <div className="overflow-auto border border-border rounded flex-1">
-            <table className="w-full text-xs font-mono">
-              <thead>
-                <tr className="border-b border-border bg-muted/20">
-                  <th className="px-4 py-2 text-left text-[9px] uppercase text-muted-foreground border-r border-border">Class</th>
-                  <th className="px-4 py-2 text-left text-[9px] uppercase text-muted-foreground border-r border-border">Property</th>
-                  <th className="px-4 py-2 text-left text-[9px] uppercase text-muted-foreground">Type (as bootstrapped)</th>
-                </tr>
-              </thead>
-              <tbody>
-                {ownSchema.columns.map((col) => (
-                  <tr key={col.iri} title={col.iri} className="border-b border-border/50 last:border-b-0 hover:bg-muted/10 transition-colors">
-                    <td className="px-4 py-2 text-muted-foreground border-r border-border/50">{col.className}</td>
-                    <td className="px-4 py-2 text-foreground font-semibold border-r border-border/50 select-text">{col.property}</td>
-                    <td className="px-4 py-2">
-                      {col.datatype ? <OChip label={col.datatype} type="datatype" sm /> : <span className="text-muted-foreground">type not recorded</span>}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+          <>
+          <Table
+            caption="Source schema properties"
+            className="font-mono"
+            scrollBoxClassName="border border-border rounded flex-1"
+            columns={SCHEMA_COLUMNS}
+            rows={ownSchema.columns}
+            rowKey={(col) => col.iri}
+            renderCell={{
+              className: (col) => <span className="text-muted-foreground">{col.className}</span>,
+              // The property's IRI on hover, where the name it shortens is.
+              property: (col) => <span className="text-foreground font-semibold select-text" title={col.iri}>{col.property}</span>,
+              datatype: (col) => col.datatype
+                ? <OChip label={col.datatype} type="datatype" />
+                : <span className="text-muted-foreground">type not recorded</span>,
+            }}
+          />
+          {/* A CSV column is recorded as text whatever its values look like, so the Profile tab's
+              type can differ; without this, three types for one column read as a contradiction. */}
+          <p className="mt-2 text-[11px] text-muted-foreground" data-testid="dataset-schema-types-note">
+            Queries read each column as its recorded type. The Profile tab shows the type detected in the data, which can differ.
+          </p>
+          </>
         ) : (
           <div className="flex flex-col items-center justify-center p-8 border border-dashed border-border rounded flex-1 text-center text-xs text-muted-foreground space-y-2">
-            <ShieldAlert size={20} className="text-muted-foreground/60" aria-hidden="true" />
+            <ShieldAlert size={20} className="text-muted-foreground opacity-60" aria-hidden="true" />
             <div>{noSchemaReason(dataset.bootstrapStatus)}</div>
           </div>
         )}
@@ -191,5 +226,3 @@ export const DatasetOverviewTab: React.FC<DatasetOverviewTabProps> = ({
     </div>
   );
 };
-
-export default DatasetOverviewTab;

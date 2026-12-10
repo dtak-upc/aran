@@ -1,7 +1,6 @@
 ---
 title: 'Running the end-to-end suite'
 sidebar_label: 'End-to-end suite'
-sidebar_position: 5
 description: 'Run the Playwright browser suite against an isolated stack, and interpret what it reports.'
 # Diátaxis mode: how-to
 ---
@@ -23,17 +22,14 @@ The default run excludes tests tagged `@stress`. `ARAN_E2E_STRESS=1` runs
 those and nothing else, on one worker. Do not use `--grep @stress` instead:
 the config's exclusion still applies and the run selects no tests.
 
-Needs Docker. `make e2e` bootstraps most of what it needs itself: the
-`aran-mcp` venv (one spec drives a real MCP client subprocess), `aran-web`'s
-node modules, and the Chromium build. The one prerequisite it does not
-create is the lake venv with FREYJA's dependencies, because the suite's
-global setup starts both services from it:
+Needs Docker. `make e2e` bootstraps everything it needs itself: the lake
+venv with FREYJA's dependencies (the suite's global setup starts both
+services from it), the `aran-mcp` venv (one spec drives a real MCP client
+subprocess), `aran-web`'s node modules, and the Chromium build. CI's e2e
+workflow runs the same target. Running `npm run test:e2e` directly needs the
+first three in place; `make bootstrap` creates them without Docker.
 
-```bash
-make aran-lake-venv freyja-deps    # Docker-free; the same command CI runs
-```
-
-Do not use `make aran-lake` for this: it starts the lake's Docker
+Do not use `make aran-lake` to prepare the lake: it starts the lake's Docker
 dependencies and then blocks on a dev server.
 
 Include it in the merge gate with:
@@ -68,11 +64,11 @@ Every port is offset from the development defaults, so `make e2e` and
 The suite does not clean up between tests. Each spec gets its own Keycloak
 user, and therefore its own tenant.
 
-That follows from the tenancy model. The schema graph is one ACTIVE graph
-per tenant, not per project, and a user holds at most one membership, so
-there is no tenant switcher to disable. A per-project or per-user cleanup
-strategy could not isolate two specs that both promote a schema. A tenant
-each can, and that is what lets the specs run in parallel.
+That follows from the tenancy model. A user holds at most one membership, so
+there is no tenant switcher to disable. Platform tables such as repositories
+and datasets belong to the organisation, so a per-project or per-user cleanup
+strategy could not isolate two specs that share them. A tenant each can, and
+that is what lets the specs run in parallel.
 
 One list generates identities into both the Keycloak realm and the seed. To
 add an identity:
@@ -131,7 +127,7 @@ gate. Remove it with:
 docker compose -p aran-e2e -f docker/e2e/docker-compose.e2e.yml down -v
 ```
 
-:::danger Never pass `--reporter=line`
+:::danger[Never pass `--reporter=line`]
 It replaces the config's reporter list, and silently drops the keep-logs
 reporter that preserves `build/e2e-run/` after a failure. You lose exactly
 the evidence you were about to need.
@@ -145,8 +141,9 @@ they encode what the suite has learned about how this UI behaves.
 Three habits the existing suite settled on, each after a real failure:
 
 Assert positively, on the state you want. A dataset badge check that
-asserts "not BOOTSTRAPPING" also passes on BOOTSTRAP FAILED — the outcome it
-was written to catch. Assert the badge equals `GRAPH READY`.
+asserts "not `Bootstrapping…`" also passes on `Failed`, the outcome it was
+written to catch. Assert the badge equals `Ready`, as
+`DatasetsPage.waitForBootstrap` does.
 
 Count rows instead of checking visibility. Several UI actions no-op
 silently: adding a duplicate alignment, and accepting join-discovery candidates (each mapping

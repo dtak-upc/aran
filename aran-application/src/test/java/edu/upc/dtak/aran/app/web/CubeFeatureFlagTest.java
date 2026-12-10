@@ -49,9 +49,10 @@ class CubeFeatureFlagTest {
     private static final UUID PROJECT = UUID.randomUUID();
 
     /**
-     * Everything {@link CubeController} needs, mocked. The mocks are beans rather than fields so
-     * a test can pull one back out of the context and assert it was never touched — the claim
-     * that matters when the flag is off.
+     * Everything {@link CubeController} and its {@link ProjectCaller} need, mocked;
+     * {@code ProjectCaller} itself is registered for real over these mocks. The mocks are beans
+     * rather than fields so a test can pull one back out of the context and assert it was never
+     * touched — the claim that matters when the flag is off.
      */
     @Configuration
     @EnableWebMvc
@@ -76,12 +77,15 @@ class CubeFeatureFlagTest {
         }
     }
 
-    /** A web context holding the collaborators, the advice, and — conditionally — the controller. */
+    /**
+     * A web context holding the collaborators, {@link ProjectCaller}, the advice, and —
+     * conditionally — the controller.
+     */
     private static AnnotationConfigWebApplicationContext contextWith(String... properties) {
         AnnotationConfigWebApplicationContext ctx = new AnnotationConfigWebApplicationContext();
         ctx.setServletContext(new MockServletContext());
         TestPropertyValues.of(properties).applyTo(ctx);
-        ctx.register(Collaborators.class, CubeController.class, ApiExceptionHandler.class);
+        ctx.register(Collaborators.class, ProjectCaller.class, CubeController.class, ApiExceptionHandler.class);
         ctx.refresh();
         return ctx;
     }

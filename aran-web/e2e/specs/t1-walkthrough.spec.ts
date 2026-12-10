@@ -18,7 +18,7 @@ test.use(specUser('t1'));
 test.describe.configure({ timeout: 15 * 60 * 1000 });
 
 /**
- * T1 — the docs walkthrough (`docs-site/docs/getting-started/walkthrough.md`), performed as a
+ * T1 — the docs walkthrough (`docs-site/docs/start-here/walkthrough.md`), performed as a
  * reader performs it: one `test.step` per heading, in page order, with the page's own code
  * blocks and alignment tables as the input (`e2e/data/walkthrough.ts` reads them).
  *
@@ -43,7 +43,7 @@ const STEPS = [
   'Step 1: Create a project',
   'Step 2: Register a repository',
   'Step 3: Upload the three datasets',
-  'Step 4: Enroll the datasets and check their wrappers',
+  'Step 4: Enrol the datasets and check their wrappers',
   'Step 5: Align the schemas',
   'Step 6: Let Aran find the join for you',
   'Step 7: Integrate and promote',
@@ -220,7 +220,7 @@ test('a reader following the walkthrough gets the rows it promises', async ({
 
   await test.step(STEPS[1], async () => {
     const body = prose(section(STEPS[1]).body);
-    expect(body).toContain(`**Name:** \`${REPO}\``);
+    expect(body).toContain(`type \`${REPO}\` in **Repository Name**`);
     // The dialog has had no root-path field since D1: a page still asking for one strands its reader.
     expect(body).not.toContain('Root Directory Path');
     await repositories.goto();
@@ -383,8 +383,9 @@ test('a reader following the walkthrough gets the rows it promises', async ({
   });
 
   // UI audit J6-F22: the walkthrough used to end at a query, never saying how anyone else reads
-  // what was built. Step 10 saves Q5 — still on screen from the loop above — as a product,
-  // materializes it, and opens the agents configuration the page points at.
+  // what was built. Step 10 saves Q5 — still on screen from the loop above — as a product with
+  // the dialog's "save and build", which builds it with no further click, and opens the agents
+  // configuration the page points at.
   await test.step(STEPS[9], async () => {
     const body = prose(section(STEPS[9]).body);
     expect(body).toContain(`name it \`${PRODUCT}\``);
@@ -392,9 +393,7 @@ test('a reader following the walkthrough gets the rows it promises', async ({
 
     await products.saveCurrentQueryAsProduct({ project: PROJECT, name: PRODUCT, accessMode: 'MATERIALIZED' });
     await products.goto(PROJECT);
-    await expect(products.row(PRODUCT)).toContainText('DRAFT');
-    await products.refreshButton(PRODUCT).click();
-    // The row re-reads when its materialize job ends (ProductsView's JobCard onDone).
+    // The build the save started; the row re-reads when its job ends.
     await expect(products.row(PRODUCT)).toContainText('READY', { timeout: 180_000 });
 
     await products.openUseWithAgents(PRODUCT);

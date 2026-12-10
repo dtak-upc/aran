@@ -14,21 +14,34 @@ npm start            # http://localhost:3000, live reload
 
 ## The gate
 
-A documentation change is finished when all four of these pass:
+A documentation change is finished when all five of these pass:
 
 ```bash
 npm run build           # fails on any broken internal link or anchor
 npm run check-links     # crawls the built site; fails on dead links or an empty crawl
+npm run check-search    # fails when the search index leaves out a documentation page
 npm run check-diagrams  # renders every page in Chromium; fails if a diagram did not draw
 npm run check-prose     # fails on filler patterns, marketing words and em dash overuse
 ```
 
 `npm run validate` runs them in sequence. `.github/workflows/docs.yml` runs the same
-four, plus `npm run typecheck` (the site's TypeScript) and a check that the committed
-OpenAPI snapshot still matches the service, on every pull request that touches this
-directory, the workflow, or the backend sources the API reference is generated from
-(`aran-application/src/main`, `aran-core/src/main` and the two Gradle build files that
-pin Spring Boot and springdoc).
+five on every push and every pull request, plus `npm run typecheck` (the site's
+TypeScript). It then builds the site a second time with the published base path and
+checks that build's links and search index too:
+
+```bash
+npx docusaurus clear
+DOCS_BASE_URL=/aran/ npm run build -- --out-dir build-pages
+DOCS_BASE_URL=/aran/ npm run check-links -- build-pages
+DOCS_BASE_URL=/aran/ npm run check-search -- build-pages
+```
+
+Run `npx docusaurus clear` whenever `DOCS_BASE_URL` changes between two builds. The
+bundler's cache keeps the asset paths inside the stylesheet (the font files) from the
+previous build, and the link check then reports those fonts as broken.
+
+That the committed OpenAPI snapshot still matches the service is checked by the Java
+job of the `CI` workflow, after the test that generates a fresh one.
 
 The diagram check needs a Chromium (`npx playwright install chromium`, or an
 existing one found via `PLAYWRIGHT_BROWSERS_PATH`). Mermaid runs in the browser, so
@@ -53,8 +66,14 @@ renders nothing while the build and the link check stay green.
 
 ## Deployment
 
-`.github/workflows/docs.yml` builds the site on every pull request and publishes it to
-GitHub Pages (https://dtak-upc.github.io/aran/) on every push to `main`. Enable Pages
+`.github/workflows/docs.yml` builds the site on every push and every pull request, and
+publishes it to GitHub Pages (https://dtak-upc.github.io/aran/) on every push to `main`.
+What it publishes is the build whose links it has just checked. Enable Pages
 with "GitHub Actions" as the source in the repository settings. The build output is a
 plain static directory, so it can also be served from any static host; set
 `DOCS_SITE_URL` and `DOCS_BASE_URL` (the path prefix, `/` by default) at build time.
+
+The footer names the release the site documents. The build reads it from the
+`version = '…'` line of the repository's root `build.gradle`, so it needs the whole
+repository checked out, and it fails if that line is missing. The site also uses the
+app's fonts as they are, from `aran-web/src/fonts.css` and the font files beside it.

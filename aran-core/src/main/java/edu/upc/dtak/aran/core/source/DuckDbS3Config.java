@@ -1,5 +1,6 @@
 package edu.upc.dtak.aran.core.source;
 
+import edu.upc.dtak.aran.core.domain.IcebergRestRepository;
 import edu.upc.dtak.aran.core.domain.ObjectStorageRepository;
 import edu.upc.dtak.aran.core.util.Names;
 import java.util.List;
@@ -61,14 +62,24 @@ public final class DuckDbS3Config {
                 repo.secretKey(), repo.region());
     }
 
+    /** The data-plane S3 config carried by an {@link IcebergRestRepository}. */
+    public static DuckDbS3Config from(IcebergRestRepository repo) {
+        return new DuckDbS3Config(repo.provider(), repo.endpoint(), repo.accessKey(),
+                repo.secretKey(), repo.region());
+    }
+
     /**
      * The extension statements that must run before any {@code s3://} read, in order. Safe to log —
      * they carry no secret. {@code INSTALL} is a download the first time and a no-op afterwards; the
      * caller may skip it (try {@code LOAD} first) if it wants to avoid the network on a host where
-     * httpfs is already installed.
+     * httpfs is already installed. The same for every config, so a caller that holds none (an
+     * httpfs read authenticated by a bearer token) reads it here.
      */
+    public static final List<String> HTTPFS_SETUP = List.of("INSTALL httpfs", "LOAD httpfs");
+
+    /** {@link #HTTPFS_SETUP}, for a caller that holds a config. */
     public List<String> installAndLoadHttpfs() {
-        return List.of("INSTALL httpfs", "LOAD httpfs");
+        return HTTPFS_SETUP;
     }
 
     /**

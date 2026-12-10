@@ -11,7 +11,7 @@ import java.util.UUID;
 /** Maps {@code storage_sample}. See V25 for why a level does not belong in {@code usage_event}. */
 @Entity
 @Table(name = "storage_sample")
-public class StorageSampleEntity {
+public class StorageSampleEntity implements TenantOwned {
 
     @Id
     private UUID id;
@@ -48,6 +48,7 @@ public class StorageSampleEntity {
         return id;
     }
 
+    @Override
     public UUID getTenantId() {
         return tenantId;
     }

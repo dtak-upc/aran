@@ -1,6 +1,7 @@
 package edu.upc.dtak.aran.core.domain;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
@@ -19,6 +20,9 @@ import org.jspecify.annotations.Nullable;
  * @param testedAt when the test read the configuration it dialed — before the probe, so a save
  *     landing mid-probe is later than the check
  * @param testedBy the user who ran the test; null only for a row whose user was deleted
+ * @param cause    why the test failed, for the test as it ran; null on success and on a check read
+ *     back from storage, which keeps only the sentence
+ * @param fields   the form fields the cause concerns, first one first; empty when none
  */
 @NullMarked
 public record ConnectionCheck(
@@ -28,5 +32,17 @@ public record ConnectionCheck(
         String message,
         @Nullable String details,
         Instant testedAt,
-        @Nullable UUID testedBy) {
+        @Nullable UUID testedBy,
+        @Nullable ConnectionCause cause,
+        List<String> fields) {
+
+    public ConnectionCheck {
+        fields = List.copyOf(fields);
+    }
+
+    /** A check as storage holds it: the sentence, without the cause it was written from. */
+    public ConnectionCheck(UUID repositoryId, UUID tenantId, boolean success, String message,
+                           @Nullable String details, Instant testedAt, @Nullable UUID testedBy) {
+        this(repositoryId, tenantId, success, message, details, testedAt, testedBy, null, List.of());
+    }
 }

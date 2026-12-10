@@ -12,32 +12,21 @@ dependencies {
     implementation 'org.jspecify:jspecify'
     implementation 'com.fasterxml.jackson.core:jackson-databind'
     implementation 'org.springframework:spring-context'
-    implementation 'org.slf4j:slf4j-api'
     
     // LIMA dependencies.
     //
-    // javacsv is used by exactly one file, the vendored edu.upc.data.dataset.CSVDataset.
-    // The rest of the repo parses CSV with commons-csv (aran-core, bootstrapping), so this is
-    // a second parser for one class. Left in place deliberately: CSVDataset is vendored
-    // research code, and rewriting its parsing to change nothing observable is a poor trade
-    // against a suite that cannot exercise the constraint-discovery path end to end here.
-    implementation 'net.sourceforge.javacsv:javacsv:2.0'
+    // The vendored CSVDataset reads CSV with commons-csv, which is Apache-licensed. It replaces
+    // javacsv, which is LGPL and shipped in the product for this one class without a notice.
+    implementation 'org.apache.commons:commons-csv:1.14.1'
     implementation 'com.koloboke:koloboke-impl-jdk8:1.0.0'
     implementation 'com.koloboke:koloboke-api-jdk8:1.0.0'
-    implementation 'org.roaringbitmap:RoaringBitmap:0.8.12'
-    // univocity-parsers removed 2026-08-16: declared here, imported by zero files in the repo.
+    // univocity-parsers removed 2026-08-16, RoaringBitmap 2026-10-08: declared here, imported by
+    // zero files in the repo.
 
-    testImplementation 'org.junit.jupiter:junit-jupiter:5.11.4'
-    testImplementation 'org.assertj:assertj-core:3.27.3'
-    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
     // The wrapper-output discovery path (discover with wrapperSql) runs an in-process DuckDB to
-    // COPY the resolved wrapper output to a temp CSV before LIMA reads it. Main code reaches the
-    // driver via Class.forName + java.sql only (no runtime `implementation` dep — the driver is on
-    // aran-application's classpath, exactly as aran-operators:query-engine does it); its own tests
-    // need the real driver, so it is a test dependency here.
+    // COPY the resolved wrapper output to a temp CSV before LIMA reads it, and this module's tests
+    // run that path for real. Today the driver reaches them through aran-core's own dependency;
+    // it is declared here as well because core is meant to stop depending on DuckDB (H-6), and
+    // without this line these tests would lose the driver the day it does.
     testImplementation "org.duckdb:duckdb_jdbc:${duckdbJdbcVersion}"
-}
-
-tasks.named('test') {
-    useJUnitPlatform()
 }

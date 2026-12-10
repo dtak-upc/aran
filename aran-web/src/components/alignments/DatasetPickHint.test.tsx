@@ -8,17 +8,9 @@ const render = (state: DatasetPickState) =>
 
 /**
  * Review of UA2 (MAJOR, AlignmentsView half): the pane said "This project has no datasets yet —
- * Register a dataset" whenever the project's load had finished, including after some of its
- * repositories failed to be read.
+ * Add datasets" whenever the project's load had finished, including after it failed.
  */
 describe('DatasetPickHint', () => {
-  it('a partial load with nothing in it is not "no datasets yet", and offers no Register', () => {
-    const html = render('incomplete')
-    expect(html).toContain('could not be read')
-    expect(html).not.toContain('no datasets yet')
-    expect(html).not.toContain('href="/datasets"')
-  })
-
   it('only a complete, empty load says "no datasets yet" and links to Register', () => {
     const html = render('empty')
     expect(html).toContain('This project has no datasets yet.')

@@ -1,7 +1,10 @@
 import React from 'react'
 import { Link, NavLink } from 'react-router-dom'
-import { Activity, ArrowLeft, BarChart3, Database, HeartPulse, KeyRound, ShieldCheck, Users } from 'lucide-react'
+import { ArrowLeft, ShieldCheck } from 'lucide-react'
 import { useAuthStore } from '@/stores/authStore'
+import { SimulationBadge } from '@/components/SimulationBadge'
+import { LicenseBanner } from '@/components/LicenseBanner'
+import { ADMIN_SECTIONS } from './adminSections'
 import './admin-shell.css'
 
 /**
@@ -56,27 +59,33 @@ export const AdminLayout: React.FC<{
               <span className="admin-slug">{tenant.slug}</span>
             </span>
           )}
+          {/* Demo mode is on in this chrome too, but Administration is not simulated — its own
+              wording, so the badge does not contradict the page's heading. */}
+          <SimulationBadge variant="admin" />
           {me && <span className="admin-whoami">{me.displayName}</span>}
         </div>
       </header>
 
+      <LicenseBanner />
+
       <div className="admin-main">
         {!restricted && (
-          <nav className="admin-nav" aria-label="Administration">
-            <span className="admin-nav-heading">Tenant</span>
-            <AdminNavLink to="/admin/users" icon={Users} label="Users" />
-            <AdminNavLink to="/admin/usage" icon={BarChart3} label="Usage" />
-            <AdminNavLink to="/admin/storage" icon={Database} label="Storage" />
-            <AdminNavLink to="/admin/credentials" icon={KeyRound} label="Credentials" />
-            <AdminNavLink to="/admin/activity" icon={Activity} label="Activity" />
-            <AdminNavLink to="/admin/system" icon={HeartPulse} label="System" />
-
+          // A sidebar below 768 px becomes a row of tabs above the content that scrolls sideways
+          // inside itself (D1, J7-F22): an owner offboarding a compromised account from a phone had
+          // a 239 px navigation and 150 px of content. The note stays, under the tabs.
+          <div className="admin-sidebar">
+            <nav className="admin-nav" aria-label="Administration">
+              <span className="admin-nav-heading">Organization</span>
+              {ADMIN_SECTIONS.map((s) => (
+                <AdminNavLink key={s.id} to={`/admin/${s.id}`} icon={s.icon} label={s.label} />
+              ))}
+            </nav>
             <p className="admin-nav-note">
-              Users changes accounts and Credentials can revoke a token; both are recorded in
+              Members changes accounts and Credentials can revoke a token; both are recorded in
               Activity. Usage, Storage and Activity are records — nothing here can edit the
               history it displays.
             </p>
-          </nav>
+          </div>
         )}
 
         <main className="admin-content">{children}</main>
@@ -95,5 +104,3 @@ function AdminNavLink({
     </NavLink>
   )
 }
-
-export default AdminLayout

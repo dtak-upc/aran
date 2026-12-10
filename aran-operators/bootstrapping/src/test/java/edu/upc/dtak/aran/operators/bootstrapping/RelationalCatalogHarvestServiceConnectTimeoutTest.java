@@ -42,7 +42,16 @@ class RelationalCatalogHarvestServiceConnectTimeoutTest {
                         + "blackholed host fails fast rather than hanging the caller")
                 .isPositive()
                 .isLessThanOrEqualTo(30);
-        assertThat(Integer.parseInt(value)).isEqualTo(RelationalCatalogHarvestService.CONNECT_TIMEOUT_SECONDS);
+        assertThat(Integer.parseInt(value)).isEqualTo(10);
+    }
+
+    @Test
+    @DisplayName("connectionProperties bounds the read too, so a server that accepts and never speaks cannot hang the request")
+    void socketTimeoutIsSet() {
+        Properties props = RelationalCatalogHarvestService.connectionProperties(repo());
+
+        // PgJDBC reads socketTimeout in seconds.
+        assertThat(props.getProperty("socketTimeout")).isEqualTo("60");
     }
 
     @Test
@@ -66,6 +75,6 @@ class RelationalCatalogHarvestServiceConnectTimeoutTest {
         assertThat(props.getProperty("user")).isNull();
         assertThat(props.getProperty("password")).isNull();
         assertThat(props.getProperty("connectTimeout"))
-                .isEqualTo(String.valueOf(RelationalCatalogHarvestService.CONNECT_TIMEOUT_SECONDS));
+                .isEqualTo("10");
     }
 }

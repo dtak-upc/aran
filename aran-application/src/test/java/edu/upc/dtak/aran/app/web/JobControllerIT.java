@@ -44,6 +44,7 @@ class JobControllerIT extends BaseIntegrationTest {
     @Autowired UserRepository userRepository;
     @Autowired TenantRepository tenantRepository;
     @Autowired JobRepository jobs;
+    @Autowired edu.upc.dtak.aran.core.domain.ProjectRepository projectRepository;
     @Autowired ObjectMapper objectMapper;
 
     @jakarta.persistence.PersistenceContext
@@ -56,15 +57,23 @@ class JobControllerIT extends BaseIntegrationTest {
      *
      * <p>The test method and the MockMvc request share one transaction, so an
      * unflushed insert would be flushed <em>inside</em> the request — under the
-     * caller's tenant scope, where {@code TenantSecurityEventListener} rightly
+     * caller's tenant scope, where {@code TenantMismatchTripwire} rightly
      * rejects it as a boundary crossing. Flushing here, with no tenant bound,
-     * is the same situation the listener allows for background writes.
+     * is the same situation the tripwire allows for background writes.
      */
     private Job persist(TenantContext tenant, Job job) {
         Job saved = jobs.save(tenant, job);
         entityManager.flush();
         entityManager.clear();
         return saved;
+    }
+
+    private UUID aProject() {
+        UUID projectId = edu.upc.dtak.aran.app.testsupport.TenantSeeder.project(
+                userRepository, projectRepository, TENANT_ID);
+        entityManager.flush();
+        entityManager.clear();
+        return projectId;
     }
 
     @BeforeEach
@@ -83,15 +92,21 @@ class JobControllerIT extends BaseIntegrationTest {
     @Test
     @DisplayName("POST /submit returns 202 with a job id, and the job is readable immediately")
     void submit_returns_202_and_a_persisted_job() throws Exception {
-        String body = mockMvc.perform(post("/api/operators/{operatorId}/submit", "schema-integration")
+        // Any operation a client may call will do; explain is the cheapest. It reads one project's
+        // live schema, so it names a project of the tenant (alice, an owner, reads every one).
+        UUID projectId = edu.upc.dtak.aran.app.testsupport.TenantSeeder.project(
+                userRepository, projectRepository, TENANT_ID);
+        entityManager.flush();
+        entityManager.clear();
+        String body = mockMvc.perform(post("/api/operators/{operatorId}/submit", "query-engine")
                         .with(JwtTestHelper.alice(TENANT_ID))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {
-                                  "operation": "ping",
-                                  "parameters": {}
+                                  "operation": "explain",
+                                  "parameters": {"projectId": "%s"}
                                 }
-                                """))
+                                """.formatted(projectId)))
                 .andExpect(status().isAccepted())
                 .andReturn().getResponse().getContentAsString();
 
@@ -104,7 +119,7 @@ class JobControllerIT extends BaseIntegrationTest {
         mockMvc.perform(get("/api/jobs/{id}", submission.jobId()).with(JwtTestHelper.alice(TENANT_ID)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.id").value(submission.jobId().toString()))
-                .andExpect(jsonPath("$.jobType").value("operator:schema-integration:ping"));
+                .andExpect(jsonPath("$.jobType").value("operator:query-engine:explain"));
     }
 
     @Test
@@ -135,7 +150,8 @@ class JobControllerIT extends BaseIntegrationTest {
     @DisplayName("GET /api/jobs lists this tenant's jobs, newest first")
     void list_returns_tenant_jobs() throws Exception {
         var ctx = new TenantContext(TENANT_ID.toString());
-        Job job = persist(ctx, Job.pending(UUID.randomUUID(), TENANT_ID, null,
+        // A job is listed under its project, which alice, an owner, reads.
+        Job job = persist(ctx, Job.pending(UUID.randomUUID(), TENANT_ID, aProject(),
                 "test:listed", Map.of(), null, Instant.now()));
 
         mockMvc.perform(get("/api/jobs?limit=50").with(JwtTestHelper.alice(TENANT_ID)))
@@ -147,7 +163,7 @@ class JobControllerIT extends BaseIntegrationTest {
     @DisplayName("GET /api/jobs/{id}/events streams text/event-stream")
     void events_endpoint_is_an_event_stream() throws Exception {
         var ctx = new TenantContext(TENANT_ID.toString());
-        Job job = persist(ctx, new Job(UUID.randomUUID(), TENANT_ID, null, "test:terminal",
+        Job job = persist(ctx, new Job(UUID.randomUUID(), TENANT_ID, aProject(), "test:terminal",
                 JobStatus.SUCCEEDED, Map.of(), "done", 100, "{\"rows\":\"1\"}", null, null,
                 null, Instant.now(), Instant.now(), Instant.now()));
 

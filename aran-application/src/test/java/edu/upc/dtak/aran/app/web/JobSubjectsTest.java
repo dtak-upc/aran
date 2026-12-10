@@ -48,7 +48,7 @@ class JobSubjectsTest {
     private final JobSubjects subjects = new JobSubjects(names, projectAccess);
 
     JobSubjectsTest() {
-        when(projectAccess.visibleProjectIds(any())).thenReturn(Set.of(PROJECT));
+        when(projectAccess.readableProjectIds(any())).thenReturn(Set.of(PROJECT));
     }
 
     /** Counts its calls, so the test can say how many queries a list costs. */
@@ -168,7 +168,7 @@ class JobSubjectsTest {
 
         subjectOf(job("dataset:refresh", Map.of("datasetId", datasetId.toString()), PROJECT));
 
-        verify(projectAccess, never()).visibleProjectIds(any());
+        verify(projectAccess, never()).readableProjectIds(any());
     }
 
     @Test
@@ -184,6 +184,6 @@ class JobSubjectsTest {
         subjects.subjectsOf(caller, jobs);
 
         assertThat(names.calls).isEqualTo(3);
-        verify(projectAccess, times(1)).visibleProjectIds(any());
+        verify(projectAccess, times(1)).readableProjectIds(any());
     }
 }

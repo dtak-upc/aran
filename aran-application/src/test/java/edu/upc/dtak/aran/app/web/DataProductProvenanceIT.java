@@ -1,19 +1,17 @@
 package edu.upc.dtak.aran.app.web;
 
 import edu.upc.dtak.aran.app.BaseIntegrationTest;
-import edu.upc.dtak.aran.app.JwtTestHelper;
+import edu.upc.dtak.aran.app.testsupport.TenantSeeder;
+import edu.upc.dtak.aran.core.domain.BuildProvenance;
 import edu.upc.dtak.aran.core.domain.DataProduct;
 import edu.upc.dtak.aran.core.domain.DataProductRepository;
 import edu.upc.dtak.aran.core.domain.DataProductStatus;
 import edu.upc.dtak.aran.core.domain.GraphVersion;
 import edu.upc.dtak.aran.core.domain.GraphVersionPort;
 import edu.upc.dtak.aran.core.domain.LicensePlan;
-import edu.upc.dtak.aran.core.domain.Membership;
 import edu.upc.dtak.aran.core.domain.ProductColumn;
-import edu.upc.dtak.aran.core.domain.Tenant;
 import edu.upc.dtak.aran.core.domain.TenantRepository;
 import edu.upc.dtak.aran.core.domain.TenantRole;
-import edu.upc.dtak.aran.core.domain.User;
 import edu.upc.dtak.aran.core.domain.UserRepository;
 import edu.upc.dtak.aran.core.domain.cube.CubeRecord;
 import edu.upc.dtak.aran.core.domain.cube.CubeRepository;
@@ -67,16 +65,11 @@ class DataProductProvenanceIT extends BaseIntegrationTest {
                            GraphVersion v1, GraphVersion v2) {}
 
     private Fixture fixture() throws Exception {
-        String suffix = UUID.randomUUID().toString().substring(0, 8);
-        UUID tenantId = UUID.randomUUID();
-        tenants.save(new Tenant(tenantId, "prov-" + suffix, "Prov " + suffix, Instant.now()));
-        licenseAdmin.issueInitialLicense(tenantId, LicensePlan.PRO);
-        String ownerSubject = "prov-owner-" + suffix;
-        User owner = users.save(new User(UUID.randomUUID(), ownerSubject,
-                ownerSubject + "@example.com", "Owner", Instant.now()));
-        tenants.saveMembership(new Membership(
-                UUID.randomUUID(), owner.id(), tenantId, TenantRole.OWNER, Instant.now()));
-        var asOwner = JwtTestHelper.subject(ownerSubject, tenantId);
+        TenantSeeder seeder = new TenantSeeder(tenants, users, licenseAdmin);
+        TenantSeeder.Seeded seeded = seeder.tenant("prov", "Prov", LicensePlan.PRO);
+        UUID tenantId = seeded.tenantId();
+        String suffix = seeded.suffix();
+        var asOwner = seeder.member(tenantId, "prov-owner-" + suffix, "Owner", TenantRole.OWNER).as();
 
         String projectBody = mockMvc.perform(post("/api/projects").with(asOwner)
                         .contentType(MediaType.APPLICATION_JSON)
@@ -85,11 +78,11 @@ class DataProductProvenanceIT extends BaseIntegrationTest {
                 .andReturn().getResponse().getContentAsString();
         UUID project = UUID.fromString(com.jayway.jsonpath.JsonPath.read(projectBody, "$.id"));
 
-        TenantContext tenant = new TenantContext(tenantId.toString());
+        TenantContext tenant = seeded.context();
         GraphVersion v1 = graphVersions.save(tenant, new GraphVersion(
-                UUID.randomUUID(), tenantId, 1, "HISTORICAL", Instant.now(), null, null, null));
+                UUID.randomUUID(), tenantId, project, 1, "HISTORICAL", Instant.now(), null, null, null));
         GraphVersion v2 = graphVersions.save(tenant, new GraphVersion(
-                UUID.randomUUID(), tenantId, 2, "ACTIVE", Instant.now(), null, null, null));
+                UUID.randomUUID(), tenantId, project, 2, "ACTIVE", Instant.now(), null, null, null));
         return new Fixture(tenant, tenantId, project, asOwner, v1, v2);
     }
 
@@ -115,6 +108,85 @@ class DataProductProvenanceIT extends BaseIntegrationTest {
                 .andExpect(jsonPath("$.builtAgainstVersionId").value(f.v2().id().toString()))
                 .andExpect(jsonPath("$.tableName").value("Papers_per_year__2024_"))
                 .andExpect(jsonPath("$.memberOfCube").value(nullValue()));
+    }
+
+    @Test
+    @DisplayName("what a build read round-trips through V52 and the API, survives STALE, and is absent for a product built before it (UI Tier D6, J6-F16)")
+    void buildProvenanceRoundTripsThroughV52AndTheApi() throws Exception {
+        Fixture f = fixture();
+        String account = "{\"planning\":{\"productions\":120000,\"budget\":100000,\"elapsedMillis\":4200,"
+                + "\"degradation\":\"BEST_SO_FAR\",\"tripped\":\"PRODUCTION_BUDGET\",\"productionsByRule\":{}},"
+                + "\"leaves\":[{\"datasetId\":\"d1\",\"datasetName\":\"people\",\"repositoryName\":\"warehouse\","
+                + "\"read\":\"COPY\",\"snapshotId\":\"row-snap-2\",\"copyAt\":\"2026-09-30T06:30:00Z\","
+                + "\"reason\":\"snapshot wins on cost: 20 <= 10\"},"
+                + "{\"datasetId\":\"d2\",\"datasetName\":\"orders\",\"repositoryName\":\"warehouse\",\"read\":\"LIVE\","
+                + "\"snapshotId\":null,\"copyAt\":null,\"reason\":null}]}";
+        DataProduct built = products.save(f.tenant(), DataProduct.draft(
+                        UUID.randomUUID(), f.tenantId(), f.project(), "built", "", "SELECT P.a FROM P",
+                        f.v2().id(), null, Instant.now())
+                .materialized("snap-1", 12L, null, Instant.now(), f.v2().id(), account));
+        DataProduct before = products.save(f.tenant(), DataProduct.draft(
+                        UUID.randomUUID(), f.tenantId(), f.project(), "before-v52", "", "SELECT P.a FROM P",
+                        f.v2().id(), null, Instant.now())
+                .materialized("snap-0", 3L, null, Instant.now(), f.v2().id()));
+
+        assertThat(products.findById(f.tenant(), built.id()).orElseThrow().buildProvenance())
+                .as("V52 persisted the column").isEqualTo(account);
+        // A later status move (promote → STALE) must not drop it: the snapshot it describes still serves.
+        products.save(f.tenant(), built.withStatus(DataProductStatus.STALE));
+
+        mockMvc.perform(get("/api/projects/{p}/products/{id}", f.project(), built.id()).with(f.asOwner()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.build.planning.degraded").value(true))
+                .andExpect(jsonPath("$.build.planning.degradation").value("BEST_SO_FAR"))
+                .andExpect(jsonPath("$.build.planning.tripped").value("PRODUCTION_BUDGET"))
+                .andExpect(jsonPath("$.build.leaves[0].datasetName").value("people"))
+                .andExpect(jsonPath("$.build.leaves[0].read").value("COPY"))
+                .andExpect(jsonPath("$.build.leaves[0].snapshotId").value("row-snap-2"))
+                .andExpect(jsonPath("$.build.leaves[0].copyAt").value("2026-09-30T06:30:00Z"))
+                .andExpect(jsonPath("$.build.leaves[1].read").value("LIVE"))
+                .andExpect(jsonPath("$.build.leaves[1].snapshotId").value(nullValue()));
+        mockMvc.perform(get("/api/projects/{p}/products/{id}", f.project(), before.id()).with(f.asOwner()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.build").value(nullValue()))
+                .andExpect(jsonPath("$.buildProvenanceUnavailable").value(false));
+        mockMvc.perform(get("/api/projects/{p}/products/{id}", f.project(), built.id()).with(f.asOwner()))
+                .andExpect(jsonPath("$.buildProvenanceUnavailable").value(false));
+    }
+
+    @Test
+    @DisplayName("a build that could not record what it read stores the unavailable marker, and the API says so instead of serving an empty account (UD2.B2)")
+    void anUnavailableMarkerRoundTripsAndIsFlagged() throws Exception {
+        Fixture f = fixture();
+        String marker = BuildProvenance.unavailableDocument("the lookup failed");
+        DataProduct built = products.save(f.tenant(), DataProduct.draft(
+                        UUID.randomUUID(), f.tenantId(), f.project(), "unrecorded-build", "", "SELECT P.a FROM P",
+                        f.v2().id(), null, Instant.now())
+                .materialized("snap-1", 12L, null, Instant.now(), f.v2().id(), marker));
+
+        assertThat(products.findById(f.tenant(), built.id()).orElseThrow().buildProvenance()).isEqualTo(marker);
+
+        mockMvc.perform(get("/api/projects/{p}/products/{id}", f.project(), built.id()).with(f.asOwner()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.build").value(nullValue()))
+                .andExpect(jsonPath("$.buildProvenanceUnavailable").value(true));
+    }
+
+    @Test
+    @DisplayName("UD3.B3: the startup re-record asks Postgres which tenants hold a VIRTUAL product — tenant-blind, and only those")
+    void tenantsWithVirtualProductsAreFoundWithoutATenantBound() throws Exception {
+        Fixture withVirtual = fixture();
+        Fixture materializedOnly = fixture();
+        products.save(withVirtual.tenant(), DataProduct.draft(
+                UUID.randomUUID(), withVirtual.tenantId(), withVirtual.project(), "virtual", "", "SELECT P.a FROM P",
+                withVirtual.v2().id(), null, Instant.now(), edu.upc.dtak.aran.core.domain.ProductAccessMode.VIRTUAL));
+        products.save(materializedOnly.tenant(), DataProduct.draft(
+                UUID.randomUUID(), materializedOnly.tenantId(), materializedOnly.project(), "mat", "",
+                "SELECT P.a FROM P", materializedOnly.v2().id(), null, Instant.now()));
+
+        assertThat(products.tenantsWithVirtualProducts())
+                .contains(withVirtual.tenantId())
+                .doesNotContain(materializedOnly.tenantId());
     }
 
     @Test

@@ -1,5 +1,10 @@
 package edu.upc.dtak.aran.app.jdbc;
 
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.media.Content;
+import io.swagger.v3.oas.annotations.media.Schema;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
+import io.swagger.v3.oas.annotations.tags.Tag;
 import org.apache.calcite.avatica.remote.Handler;
 import org.apache.calcite.avatica.remote.JsonHandler;
 import org.jspecify.annotations.NullMarked;
@@ -27,6 +32,7 @@ import org.springframework.web.bind.annotation.RestController;
  * embedded web server, a second port, or a second security configuration to keep in step with
  * this one.
  */
+@Tag(name = "JDBC endpoint")
 @RestController
 @RequestMapping("/api/jdbc")
 @NullMarked
@@ -47,6 +53,12 @@ public class JdbcEndpointController {
      * error, which arrives as a structured Avatica error the driver turns back into a
      * {@code SQLException} carrying the engine's message.
      */
+    @Operation(operationId = "executeJdbcRequest")
+    @ApiResponse(responseCode = "200", description = "Avatica's response.")
+    @ApiResponse(responseCode = "500", description = "The statement or request failed: Avatica's error response, "
+            + "which the JDBC driver turns into a SQLException carrying the message.",
+            content = @Content(mediaType = MediaType.APPLICATION_JSON_VALUE,
+                    schema = @Schema(type = "object", description = "Avatica's error response.")))
     @PostMapping(consumes = MediaType.ALL_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<String> handle(@RequestBody String request) {
         Handler.HandlerResponse<String> response = handler.apply(request);

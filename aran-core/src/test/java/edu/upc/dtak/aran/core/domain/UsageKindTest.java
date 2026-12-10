@@ -47,6 +47,12 @@ class UsageKindTest {
     }
 
     @Test
+    @DisplayName("a product preview is a page of rows, like a workbench query: no byte column (C1)")
+    void previewCarriesNoBytes() {
+        assertThat(UsageKind.namesWithDirection(Direction.NONE)).containsExactlyInAnyOrder("QUERY", "PREVIEW");
+    }
+
+    @Test
     @DisplayName("every kind is classified into exactly one direction")
     void everyKindIsPartitioned() {
         long classified = Arrays.stream(Direction.values())

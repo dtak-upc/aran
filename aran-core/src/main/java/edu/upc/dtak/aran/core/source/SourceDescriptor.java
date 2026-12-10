@@ -7,8 +7,8 @@ import org.jspecify.annotations.Nullable;
  * Everything a {@link SourceConnector} needs to identify and introspect one dataset,
  * without depending on JPA, web, or lake transport types.
  *
- * <p>For file-backed sources the {@code bytes} are the already-downloaded snapshot
- * (small, in the lake); {@code contentType} and {@code filenameHint} drive format
+ * <p>For file-backed sources the snapshot is either already in memory ({@code bytes}) or
+ * downloaded to disk ({@code file}); {@code contentType} and {@code filenameHint} drive format
  * detection. For live/API sources (added later) the bytes are absent and the
  * connector reaches the system via its own configuration carried elsewhere.
  *
@@ -18,7 +18,9 @@ import org.jspecify.annotations.Nullable;
  * @param contentType  the snapshot's MIME type, if known.
  * @param filenameHint an optional filename/extension hint for format detection.
  * @param explicitKind a caller-forced source kind (e.g. "JSON"), overriding detection; may be null.
- * @param bytes        the raw source bytes for file sources; null for live/API sources.
+ * @param bytes        the raw source bytes for a file source held in memory; null otherwise.
+ * @param file         the snapshot on disk for a file source downloaded to a file; null otherwise.
+ *                     The caller owns the file and deletes it once introspection returns.
  * @param connection   how to reach a JDBC database; null for every other kind.
  * @param objectStorage how to reach an object-storage object ({@code s3://bucket/key}); null for
  *                      every other kind.
@@ -33,6 +35,7 @@ public record SourceDescriptor(
         @Nullable String filenameHint,
         @Nullable String explicitKind,
         byte @Nullable [] bytes,
+        java.nio.file.@Nullable Path file,
         @Nullable Connection connection,
         @Nullable ObjectStorage objectStorage,
         @Nullable Iceberg iceberg) {
@@ -171,8 +174,50 @@ public record SourceDescriptor(
                                           @Nullable String filenameHint, @Nullable String explicitKind,
                                           byte[] bytes) {
         return new SourceDescriptor(datasetId, datasetName, snapshotId, contentType,
-                filenameHint, explicitKind, bytes, null, null, null);
+                filenameHint, explicitKind, bytes, null, null, null, null);
     }
+
+    /**
+     * A file-backed descriptor whose snapshot is on disk, not in memory. A lake import can produce
+     * a parquet snapshot far larger than the heap, and a byte array cannot exceed 2 GiB, so
+     * bootstrap reads the downloaded file in place rather than as bytes.
+     */
+    public static SourceDescriptor ofSnapshotFile(String datasetId, String datasetName,
+                                                  @Nullable String snapshotId,
+                                                  @Nullable String contentType,
+                                                  @Nullable String filenameHint,
+                                                  @Nullable String explicitKind,
+                                                  java.nio.file.Path file) {
+        return new SourceDescriptor(datasetId, datasetName, snapshotId, contentType,
+                filenameHint, explicitKind, null, file, null, null, null);
+    }
+
+    /**
+     * The file source's whole content in memory: {@code bytes}, or {@code file} read whole. For a
+     * reader that needs the content in memory; a reader that can take a path reads {@link #file()}
+     * instead, so a large snapshot never becomes an array.
+     *
+     * @return null for a source that is not a file
+     * @throws java.io.IOException also when the file is larger than an array can hold, so the job
+     *         fails with its size named instead of an {@code OutOfMemoryError} escaping it
+     */
+    public byte @Nullable [] contentBytes() throws java.io.IOException {
+        if (bytes != null) {
+            return bytes;
+        }
+        if (file == null) {
+            return null;
+        }
+        long size = java.nio.file.Files.size(file);
+        if (size > MAX_IN_MEMORY_BYTES) {
+            throw new java.io.IOException("The snapshot is " + size
+                    + " bytes, too large to read into memory for this format");
+        }
+        return java.nio.file.Files.readAllBytes(file);
+    }
+
+    /** The largest array the JVM reliably allocates; {@code Files.readAllBytes} refuses beyond it. */
+    static final long MAX_IN_MEMORY_BYTES = Integer.MAX_VALUE - 8;
 
     /**
      * A source reached over JDBC. Carries no bytes and no snapshot: the whole point of the JDBC
@@ -181,7 +226,7 @@ public record SourceDescriptor(
     public static SourceDescriptor ofJdbc(String datasetId, String datasetName,
                                           @Nullable String explicitKind, Connection connection) {
         return new SourceDescriptor(datasetId, datasetName, null, null, null, explicitKind,
-                null, connection, null, null);
+                null, null, connection, null, null);
     }
 
     /**
@@ -193,7 +238,7 @@ public record SourceDescriptor(
                                                    @Nullable String explicitKind,
                                                    ObjectStorage objectStorage) {
         return new SourceDescriptor(datasetId, datasetName, null, null, null, explicitKind,
-                null, null, objectStorage, null);
+                null, null, null, objectStorage, null);
     }
 
     /**
@@ -204,6 +249,6 @@ public record SourceDescriptor(
     public static SourceDescriptor ofIceberg(String datasetId, String datasetName,
                                              @Nullable String explicitKind, Iceberg iceberg) {
         return new SourceDescriptor(datasetId, datasetName, null, null, null, explicitKind,
-                null, null, null, iceberg);
+                null, null, null, null, iceberg);
     }
 }

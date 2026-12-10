@@ -8,7 +8,8 @@
 #   (no flag)     the full gate, every part — requires Docker
 #   --offline     the Docker-free subset of whichever parts are selected
 #   --java        only the Gradle build and the Java suites (+ RUN_PERF)
-#   --web         only aran-web: build, lint, Vitest
+#   --web         only aran-web: build, lint, Vitest, and the demo-mode browser checks when a
+#                 Playwright Chromium is installed (skipped, with what is missing, when it is not)
 #   --python      only ruff and the Python suites (lake, freyja, SDK, MCP, sidecar contract)
 #
 # Selectors combine (`--java --web`), and naming none means all three, so the bare command is
@@ -18,8 +19,9 @@
 # missing one is named at once with the make target that creates it.
 #
 # Docker-gated Java tests carry @Tag("docker") — the aran-application integration tests (by
-# inheritance from BaseIntegrationTest) plus a few Garage/Postgres-backed operator tests —
-# and `--offline` excludes that tag. The full gate additionally needs Docker for:
+# inheritance from BaseIntegrationTest) plus a few Garage/Postgres/Keycloak/Fuseki-backed adapter and
+# operator tests — and `--offline` excludes that tag in every module. The full gate
+# additionally needs Docker for:
 #   * those tagged tests      (Testcontainers)
 #   * aran-lake's pytest suite (Testcontainers Postgres)
 set -euo pipefail
@@ -135,48 +137,78 @@ run_perf_if_requested() {
   fi
 }
 
-# Modules whose tests need neither Docker nor a live database.
-OFFLINE_MODULES=(
-  :aran-core:test
-  :aran-adapters:aran-adapter-persistence:test
-  :aran-adapters:aran-adapter-license-token:test
-  :aran-adapters:aran-adapter-iceberg:test
-  :aran-operators:bootstrapping:test
-  :aran-operators:profiling:test
-  :aran-operators:join-discovery:test
-  :aran-operators:schema-integration:test
-  :aran-operators:constraint-discovery:test
-  :aran-operators:query-engine:test
-)
-
 run_java() {
   echo "── java ──"
   make build
   if (( OFFLINE )); then
-    # -PexcludeTags=docker drops the Garage/Postgres-backed tests in :bootstrapping and
-    # :query-engine; for the modules that declare no docker tag the flag is a harmless no-op.
-    ./gradlew "${OFFLINE_MODULES[@]}" -PexcludeTags=docker
-    # aran-application's suite is mostly Testcontainers-backed, but not all of it: the security
-    # and service unit tests there need no daemon. They are tagged rather than listed, so a new
-    # Docker-free test in that module is covered here the day it is written.
-    ./gradlew :aran-application:test -PexcludeTags=docker
+    # Every module's test task, as `make test` runs them, with each module's @Tag("docker")
+    # tests dropped (the root build.gradle turns the property into a JUnit tag filter). What
+    # needs Docker is tagged rather than listed, by class or by module: a new Docker-free test —
+    # or a new module — is covered here the day it is written. aran-application's suite is
+    # mostly Testcontainers-backed, but its security and service unit tests need no daemon.
+    ./gradlew test -PexcludeTags=docker
   else
     make test
   fi
   run_perf_if_requested
 }
 
+# What is missing for the demo-mode browser checks, as one line on stdout — empty when nothing is.
+# Asks the installed @playwright/test where it expects its Chromium (which honours
+# PLAYWRIGHT_BROWSERS_PATH), rather than guessing at a cache directory per OS.
+playwright_chromium_problem() {
+  (cd aran-web && node -e '
+    let chromium;
+    try { ({ chromium } = require("@playwright/test")); }
+    catch { console.log("@playwright/test is not installed in aran-web/node_modules (make web-deps)"); process.exit(0); }
+    let exe;
+    try { exe = chromium.executablePath(); } catch { exe = undefined; }
+    if (!exe || !require("fs").existsSync(exe)) {
+      console.log("no Playwright Chromium at " + (exe || "its default location")
+        + " (PLAYWRIGHT_BROWSERS_PATH=" + (process.env.PLAYWRIGHT_BROWSERS_PATH || "unset")
+        + "; npx playwright install chromium)");
+    }
+  ' 2>/dev/null) || echo "node could not probe for a Playwright Chromium"
+}
+
+# The demo-mode browser checks (aran-web/e2e/demo): the real SPA on a VITE_DEMO dev server in
+# Chromium, signed in by a stand-in OpenID provider — no Docker, no backend, about a minute. They
+# sat outside every gate and would have rotted unseen, so they run in both modes. Without a
+# Chromium the step says what is missing and is skipped, as RUN_E2E and RUN_PERF are: this script
+# does not run `playwright install` on a machine on its own. Under CI (the variable every CI
+# service sets) a missing Chromium is a failure: a skipped step there is a green job that checked
+# nothing.
+run_demo_browser_checks() {
+  local problem
+  problem=$(playwright_chromium_problem)
+  if [[ -n "$problem" ]]; then
+    if [[ -n "${CI:-}" ]]; then
+      echo "FAILED: demo-mode browser checks (aran-web/e2e/demo) cannot run under CI — $problem" >&2
+      return 1
+    fi
+    echo "SKIPPED: demo-mode browser checks (aran-web/e2e/demo) — $problem"
+    return 0
+  fi
+  echo "── web: demo-mode browser checks ──"
+  (cd aran-web && npx playwright test -c playwright.demo.config.ts)
+}
+
 run_web() {
   echo "── web ──"
   (cd aran-web && npm run build && npm run lint && npm test)
+  run_demo_browser_checks
 }
 
 run_python() {
   echo "── python ──"
   # This gate ran NO Python linter until 2026-08-16 — it was weaker than CI, which at least ran
-  # ruff over aran-lake. One repo-root ruff.toml covers aran-lake, freyja and aran-client, so
-  # `ruff check .` from here is the whole Python surface.
+  # ruff over aran-lake. One repo-root ruff.toml covers every Python tree (aran-lake, freyja,
+  # aran-client, aran-mcp, tests/), so `ruff check .` from here is the whole Python surface.
   run_ruff
+
+  # The feed collector is standard-library Python with local fixtures only: no Docker, no venv
+  # of its own, so it runs in both modes.
+  "$LAKE_PY" -m pytest scenarios/barcelona/collect/tests -q
 
   # The lake's dependencies live in its own venv (see aran-lake/README.md); there is no
   # project-wide `python` with pytest on it. Its suite needs Testcontainers.
@@ -237,9 +269,9 @@ if (( OFFLINE )); then
     echo "VALIDATION (offline subset; parts: $(selected_parts)): GREEN — unselected parts were NOT run"
   fi
   echo "NOT covered — re-run without --offline once Docker is available:"
-  (( JAVA )) && echo "  * the @Tag(\"docker\") Java tests (aran-application ITs, Garage/Postgres operator tests)"
+  (( JAVA )) && echo "  * the @Tag(\"docker\") Java tests (aran-application ITs, Garage/Postgres/Keycloak/Fuseki-backed adapter and operator tests)"
   (( PYTHON )) && echo "  * aran-lake pytest suite   (Testcontainers)"
-  (( PYTHON )) && echo "  * freyja docker-marked tests (live postgres_scan, Testcontainers)"
+  (( PYTHON )) && echo "  * freyja docker-marked tests (live attached-catalog scans, Testcontainers)"
   echo "  * aran-web/e2e Playwright  (npx playwright test)"
   exit 0
 fi

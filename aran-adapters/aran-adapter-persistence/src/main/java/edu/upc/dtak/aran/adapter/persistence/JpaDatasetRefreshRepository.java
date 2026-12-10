@@ -37,19 +37,29 @@ class JpaDatasetRefreshRepository implements DatasetRefreshRepository {
 
     @Override
     public Optional<DatasetRefresh> findByDataset(TenantContext tenant, UUID datasetId) {
-        return refreshes.findByDatasetIdAndTenantId(datasetId, tenantId(tenant))
+        return refreshes.findByDatasetIdAndTenantId(datasetId, tenant.uuid())
                 .map(JpaDatasetRefreshRepository::toDomain);
     }
 
     @Override
     public List<DatasetRefresh> findAllByRepository(TenantContext tenant, UUID repositoryId) {
-        return refreshes.findAllByTenantIdAndRepositoryId(tenantId(tenant), repositoryId)
+        return refreshes.findAllByTenantIdAndRepositoryId(tenant.uuid(), repositoryId)
+                .stream().map(JpaDatasetRefreshRepository::toDomain).toList();
+    }
+
+    /** One {@code IN} query; an empty list asks nothing. */
+    @Override
+    public List<DatasetRefresh> findAllByRepositories(TenantContext tenant, java.util.Collection<UUID> repositoryIds) {
+        if (repositoryIds.isEmpty()) {
+            return List.of();
+        }
+        return refreshes.findAllByTenantIdAndRepositoryIdIn(tenant.uuid(), repositoryIds)
                 .stream().map(JpaDatasetRefreshRepository::toDomain).toList();
     }
 
     @Override
     public DatasetRefresh save(TenantContext tenant, DatasetRefresh refresh) {
-        UUID tenantId = tenantId(tenant);
+        UUID tenantId = tenant.uuid();
         if (!tenantId.equals(refresh.tenantId())) {
             // The record carries its own tenant so the scheduler can hand it around outside any
             // context; that makes it possible to save one into the wrong context, so it is checked
@@ -62,7 +72,7 @@ class JpaDatasetRefreshRepository implements DatasetRefreshRepository {
 
     @Override
     public void delete(TenantContext tenant, UUID datasetId) {
-        refreshes.findByDatasetIdAndTenantId(datasetId, tenantId(tenant)).ifPresent(refreshes::delete);
+        refreshes.findByDatasetIdAndTenantId(datasetId, tenant.uuid()).ifPresent(refreshes::delete);
     }
 
     /**
@@ -120,9 +130,5 @@ class JpaDatasetRefreshRepository implements DatasetRefreshRepository {
                     "dataset_refresh row " + e.getDatasetId() + " is EVERY with no interval");
         }
         return seconds;
-    }
-
-    private static UUID tenantId(TenantContext tenant) {
-        return UUID.fromString(tenant.value());
     }
 }

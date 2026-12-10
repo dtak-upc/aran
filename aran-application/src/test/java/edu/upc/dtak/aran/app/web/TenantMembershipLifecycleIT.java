@@ -178,6 +178,60 @@ class TenantMembershipLifecycleIT extends BaseIntegrationTest {
     }
 
     @Test
+    @DisplayName("removing a member waits for a role change of their project under way, so the project keeps an admin")
+    void departureWaitsForARoleChangeUnderWay() throws Exception {
+        UUID martaId = UUID.fromString(JsonPath.read(createMember(201), "$.member.userId"));
+        User marta = users.findById(martaId).orElseThrow();
+        email = "bea-" + UUID.randomUUID() + "@example.org";
+        UUID beaId = UUID.fromString(JsonPath.read(createMember(201), "$.member.userId"));
+        String body = mockMvc.perform(post("/api/projects")
+                        .with(JwtTestHelper.subject(marta.subject(), TENANT))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"Sales\",\"description\":\"\"}"))
+                .andExpect(status().isCreated())
+                .andReturn().getResponse().getContentAsString();
+        UUID sales = UUID.fromString(JsonPath.read(body, "$.id"));
+        mockMvc.perform(post("/api/projects/{id}/members", sales)
+                        .with(JwtTestHelper.subject(marta.subject(), TENANT))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"userId\":\"" + beaId + "\",\"role\":\"ADMIN\"}"))
+                .andExpect(status().isCreated());
+
+        java.util.concurrent.atomic.AtomicReference<Throwable> failed = new java.util.concurrent.atomic.AtomicReference<>();
+        Thread removal = new Thread(() -> {
+            try {
+                mockMvc.perform(delete("/api/tenant/members/{id}", martaId).with(JwtTestHelper.alice(TENANT)))
+                        .andExpect(status().isOk());
+            } catch (Throwable t) {
+                failed.set(t);
+            }
+        }, "departure");
+        // Marta demotes Bea, the project's other admin, and has not committed: the lock and the
+        // update a role change makes, held open on a connection of the test's own.
+        try (java.sql.Connection roleChange = java.util.Objects.requireNonNull(jdbc.getDataSource()).getConnection()) {
+            roleChange.setAutoCommit(false);
+            try (java.sql.Statement st = roleChange.createStatement()) {
+                st.execute("SELECT id FROM project WHERE id = '" + sales + "' FOR UPDATE");
+                st.executeUpdate("UPDATE project_member SET role = 'EDITOR' WHERE project_id = '" + sales
+                        + "' AND user_id = '" + beaId + "'");
+            }
+            removal.start();
+            removal.join(1500);
+            assertThat(removal.isAlive())
+                    .as("the departure waits: Bea's role is not decided until the change commits")
+                    .isTrue();
+            roleChange.commit();
+        }
+        removal.join(20_000);
+
+        assertThat(failed.get()).isNull();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM project_member WHERE project_id = ? AND role = 'ADMIN'",
+                Integer.class, sales))
+                .as("Bea is an editor now, so the project was handed to the owner")
+                .isEqualTo(1);
+    }
+
+    @Test
     @DisplayName("UI-OD9 review: an account another organization removed is a 409 here, not re-enabled")
     void accountRemovedElsewhereIsAConflict() throws Exception {
         UUID otherTenant = UUID.randomUUID();
@@ -199,12 +253,80 @@ class TenantMembershipLifecycleIT extends BaseIntegrationTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"email\":\"" + email + "\",\"displayName\":\"Marta\"}"))
                 .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.errorCode").value("NOT_REMOVED_FROM_THIS_ORGANIZATION"))
                 .andExpect(jsonPath("$.detail").value(org.hamcrest.Matchers
                         .containsString("was not removed from this organization")));
 
         Integer memberships = jdbc.queryForObject(
                 "SELECT count(*) FROM membership WHERE user_id = ?", Integer.class, marta.id());
         assertThat(memberships).isZero();
+    }
+
+    @Test
+    @DisplayName("the seeded demonstration account is refused with a 409, even when it would reinstate")
+    void demonstrationAccountIsRefused() throws Exception {
+        String demoEmail = TestIdentityConfig.DEMO_EMAIL;
+        String demoSubject = identityProvider.findSubjectByUsername("demo").orElseThrow();
+        // The most permissive state there is: it signed in once and this organization removed
+        // it, so without the refusal the request would reinstate it with a fresh password.
+        User demo = users.findBySubject(demoSubject).orElseGet(() -> users.save(
+                new User(UUID.randomUUID(), demoSubject, demoEmail, "Demo", Instant.now())));
+        jdbc.update("""
+                INSERT INTO audit_event (tenant_id, action, target_type, target_id, metadata)
+                VALUES (?, 'tenant.member.removed', 'tenant', ?,
+                        jsonb_build_object('removedUserId', ?::text))""",
+                TENANT, TENANT, demo.id().toString());
+
+        mockMvc.perform(post("/api/tenant/members")
+                        .with(JwtTestHelper.alice(TENANT))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"email\":\"" + demoEmail + "\",\"displayName\":\"Demo\"}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.errorCode").value("DEMONSTRATION_ACCOUNT"))
+                .andExpect(jsonPath("$.detail").value(org.hamcrest.Matchers
+                        .containsString("built-in demonstration account")));
+
+        Integer memberships = jdbc.queryForObject(
+                "SELECT count(*) FROM membership WHERE user_id = ?", Integer.class, demo.id());
+        assertThat(memberships).isZero();
+    }
+
+    @Test
+    @DisplayName("the demonstration account is refused by account id too: owner, platform admin, first owner")
+    void demonstrationAccountIsRefusedOnEveryRoute() throws Exception {
+        String demoSubject = identityProvider.findSubjectByUsername("demo").orElseThrow();
+        // Signed in once, so its User row exists: the state the by-id routes need to add it.
+        User demo = users.findBySubject(demoSubject).orElseGet(() -> users.save(new User(
+                UUID.randomUUID(), demoSubject, TestIdentityConfig.DEMO_EMAIL, "Demo",
+                Instant.now())));
+        String addBody = "{\"subject\":\"" + demoSubject + "\",\"role\":\"MEMBER\"}";
+        String slug = "demo-owned-" + UUID.randomUUID().toString().substring(0, 8);
+
+        for (var request : List.of(
+                post("/api/tenants/" + TENANT + "/members")
+                        .with(JwtTestHelper.alice(TENANT))
+                        .contentType(MediaType.APPLICATION_JSON).content(addBody),
+                post("/api/admin/tenants/" + TENANT + "/members")
+                        .with(JwtTestHelper.platformAdmin())
+                        .contentType(MediaType.APPLICATION_JSON).content(addBody),
+                post("/api/admin/tenants")
+                        .with(JwtTestHelper.platformAdmin())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"slug\":\"" + slug + "\",\"name\":\"Demo owned\","
+                                + "\"plan\":\"FREE\",\"firstOwnerSubject\":\"" + demoSubject + "\"}"))) {
+            mockMvc.perform(request)
+                    .andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.errorCode").value("DEMONSTRATION_ACCOUNT"))
+                    .andExpect(jsonPath("$.detail").value(org.hamcrest.Matchers
+                            .containsString("built-in demonstration account")));
+        }
+
+        Integer memberships = jdbc.queryForObject(
+                "SELECT count(*) FROM membership WHERE user_id = ?", Integer.class, demo.id());
+        assertThat(memberships).isZero();
+        Integer tenantsCreated = jdbc.queryForObject(
+                "SELECT count(*) FROM tenant WHERE slug = ?", Integer.class, slug);
+        assertThat(tenantsCreated).isZero();
     }
 
     @Test
@@ -217,6 +339,7 @@ class TenantMembershipLifecycleIT extends BaseIntegrationTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"email\":\"" + email + "\",\"displayName\":\"Marta\"}"))
                 .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.errorCode").value("ALREADY_A_MEMBER"))
                 .andExpect(jsonPath("$.detail").value(org.hamcrest.Matchers
                         .containsString("already a member")));
     }
@@ -281,17 +404,18 @@ class TenantMembershipLifecycleIT extends BaseIntegrationTest {
     }
 
     @Test
-    @DisplayName("J1-F4: the project's last member cannot be removed")
+    @DisplayName("J1-F4: the project's last admin cannot be removed — 409 LAST_PROJECT_ADMIN")
     void lastProjectMemberStays() throws Exception {
         UUID projectId = createProject("solo");
 
         mockMvc.perform(delete("/api/projects/{id}/members/{userId}", projectId, aliceId())
                         .with(JwtTestHelper.alice(TENANT)))
-                .andExpect(status().isBadRequest());
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.errorCode").value("LAST_PROJECT_ADMIN"));
     }
 
     @Test
-    @DisplayName("UI-OD11: a member's dashboard feed holds only lines of projects they can see")
+    @DisplayName("UI-OD11: a member's activity holds only lines of projects they can see — the dashboard's feed reads it")
     void memberFeedIsScoped() throws Exception {
         UUID martaId = UUID.fromString(JsonPath.read(createMember(201), "$.member.userId"));
         User marta = users.findById(martaId).orElseThrow();
@@ -299,23 +423,23 @@ class TenantMembershipLifecycleIT extends BaseIntegrationTest {
         UUID hidden = createProject("hidden");
         addToProject(visible, martaId);
 
-        String summary = mockMvc.perform(get("/api/dashboard/summary")
+        String feed = mockMvc.perform(get("/api/activity?limit=15")
                         .with(JwtTestHelper.subject(marta.subject(), TENANT)))
                 .andExpect(status().isOk())
                 .andReturn().getResponse().getContentAsString();
-        List<String> targets = JsonPath.read(summary, "$.recentAudit[*].target");
-        List<String> actions = JsonPath.read(summary, "$.recentAudit[*].action");
+        List<String> targets = JsonPath.read(feed, "$.events[*].targetId");
+        List<String> actions = JsonPath.read(feed, "$.events[*].action");
 
-        assertThat(targets).isNotEmpty().allMatch(t -> t.equals("project:" + visible));
+        assertThat(targets).isNotEmpty().allMatch(t -> t.equals(visible.toString()));
         assertThat(targets).noneMatch(t -> t.contains(hidden.toString()));
         assertThat(actions).noneMatch(a -> a.startsWith("tenant."));
 
         // The owner's feed is the tenant's: the member lines are there.
-        String ownerSummary = mockMvc.perform(get("/api/dashboard/summary")
+        String ownerFeed = mockMvc.perform(get("/api/activity?limit=15")
                         .with(JwtTestHelper.alice(TENANT)))
                 .andExpect(status().isOk())
                 .andReturn().getResponse().getContentAsString();
-        List<String> ownerActions = JsonPath.read(ownerSummary, "$.recentAudit[*].action");
+        List<String> ownerActions = JsonPath.read(ownerFeed, "$.events[*].action");
         assertThat(ownerActions).contains("tenant.member.added");
     }
 }

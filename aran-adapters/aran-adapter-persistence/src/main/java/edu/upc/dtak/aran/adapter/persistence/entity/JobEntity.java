@@ -11,7 +11,6 @@ import lombok.AllArgsConstructor;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
-import org.hibernate.annotations.Filter;
 import org.hibernate.annotations.JdbcTypeCode;
 import org.hibernate.type.SqlTypes;
 import jakarta.persistence.EnumType;
@@ -24,19 +23,14 @@ import edu.upc.dtak.aran.core.domain.JobStatus;
  * <p>{@code parameters} and {@code result} are JSONB, held here as their JSON
  * text; {@code JpaJobRepository} owns the conversion, exactly as
  * {@code JpaAuditAdapter} does for audit metadata.
- *
- * <p>Tenant-filtered: the {@code tenantFilter} definition lives on
- * {@code ProjectEntity}; this entity carries the {@link Filter} referencing it,
- * so a job read under tenant A can never return tenant B's row.
  */
 @Entity
 @Table(name = "job")
-@Filter(name = "tenantFilter", condition = "tenant_id = :tenantId")
 @Getter
 @Setter
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
 @AllArgsConstructor
-public class JobEntity {
+public class JobEntity implements TenantOwned {
 
     @Id
     @Column(nullable = false, updatable = false)

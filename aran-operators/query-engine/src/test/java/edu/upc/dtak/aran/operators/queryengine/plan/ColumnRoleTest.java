@@ -63,13 +63,12 @@ class ColumnRoleTest {
     }
 
     @Test
-    @DisplayName("roles follow the PLAN's column order, not the SELECT list's")
+    @DisplayName("roles follow the result's column order, which is the SELECT list's")
     void aggregateBeforeKeyInSelect() {
-        // Written measure-first, but RelBuilder.aggregate still emits [key, aggregate]. Deriving
-        // the roles from the AST's SELECT order would label these backwards — which is exactly
-        // why they are recorded during lowering instead.
+        // Written measure-first, and answered measure-first: the plan ends with the SELECT list,
+        // not with the aggregate's own [keys, aggregates] layout.
         assertThat(rolesFor("SELECT COUNT(*) AS n, Paper.venue FROM Paper GROUP BY Paper.venue"))
-                .containsExactly(OqlPlanner.ColumnRole.KEY, OqlPlanner.ColumnRole.MEASURE);
+                .containsExactly(OqlPlanner.ColumnRole.MEASURE, OqlPlanner.ColumnRole.KEY);
     }
 
     @Test

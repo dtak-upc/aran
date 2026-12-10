@@ -11,7 +11,6 @@ import lombok.AllArgsConstructor;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
-import org.hibernate.annotations.Filter;
 import org.hibernate.annotations.JdbcTypeCode;
 import org.hibernate.type.SqlTypes;
 
@@ -28,12 +27,11 @@ import org.hibernate.type.SqlTypes;
  */
 @Entity
 @Table(name = "dataset_schema_fingerprint")
-@Filter(name = "tenantFilter", condition = "tenant_id = :tenantId")
 @Getter
 @Setter
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
 @AllArgsConstructor
-public class DatasetSchemaFingerprintEntity {
+public class DatasetSchemaFingerprintEntity implements TenantOwned {
 
     @Id
     @Column(nullable = false, updatable = false)

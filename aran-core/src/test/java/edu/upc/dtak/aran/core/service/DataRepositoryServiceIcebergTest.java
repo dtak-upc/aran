@@ -1,5 +1,6 @@
 package edu.upc.dtak.aran.core.service;
 
+import edu.upc.dtak.aran.core.domain.ConnectionCause;
 import edu.upc.dtak.aran.core.domain.DriverDownloader;
 import edu.upc.dtak.aran.core.domain.IcebergCatalogClient;
 import edu.upc.dtak.aran.core.domain.IcebergRestRepository;
@@ -35,6 +36,15 @@ import static org.mockito.Mockito.when;
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
 class DataRepositoryServiceIcebergTest {
+
+    private static final edu.upc.dtak.aran.core.domain.RelationalConnectionTester NO_RELATIONAL_TEST =
+            repository -> {
+                throw new AssertionError("no relational repository is tested here");
+            };
+    private static final edu.upc.dtak.aran.core.domain.EndpointProbe NO_ENDPOINT_PROBE =
+            endpoint -> {
+                throw new AssertionError("no object-storage endpoint is probed here");
+            };
 
     private static final UUID TENANT = UUID.fromString("11111111-0000-0000-0000-00000000000a");
     private static final UUID CALLER = UUID.fromString("22222222-0000-0000-0000-00000000000a");
@@ -91,8 +101,8 @@ class DataRepositoryServiceIcebergTest {
 
     private DataRepositoryService service(Optional<IcebergCatalogClient> client) {
         return new DataRepositoryService(repositoryStore, projectService, driverDownloader,
-                datasetRepository, integrationModels, false,
-                SingerTapCatalog.empty(), Optional.empty(), client);
+                NO_RELATIONAL_TEST, NO_ENDPOINT_PROBE, datasetRepository, integrationModels, new edu.upc.dtak.aran.core.net.OutboundAddressGuard(false),
+                SingerTapCatalog.empty(), Optional.empty(), client, Optional.empty());
     }
 
     private static AuthenticatedUser caller() {
@@ -108,7 +118,7 @@ class DataRepositoryServiceIcebergTest {
     @BeforeEach
     void setUp() {
         repositoryStore = new InMemoryDataRepositoryRepository();
-        when(projectService.getVisibleProject(org.mockito.ArgumentMatchers.any(),
+        when(projectService.requireReadable(org.mockito.ArgumentMatchers.any(),
                 org.mockito.ArgumentMatchers.any())).thenReturn(mock(Project.class));
     }
 
@@ -133,12 +143,34 @@ class DataRepositoryServiceIcebergTest {
     }
 
     @Test
+    @DisplayName("the catalog's status names the cause and the field: 401 the token, 403 the warehouse, 404 the URI")
+    void catalogStatusNamesCauseAndField() {
+        record Case(int status, ConnectionCause cause, List<String> fields) { }
+        for (Case c : List.of(
+                new Case(401, ConnectionCause.AUTHENTICATION, List.of("token")),
+                new Case(403, ConnectionCause.PERMISSION_DENIED, List.of("token", "warehouse")),
+                new Case(404, ConnectionCause.NOT_FOUND, List.of("catalogUri", "warehouse")))) {
+            catalog.failWith = new IcebergCatalogClient.CatalogCallException(
+                    "Iceberg catalog answered HTTP " + c.status() + " for /v1/config.", c.status(), List.of());
+
+            var result = service().testConnection(caller(), PROJECT, repo(TOKEN, S3_SECRET));
+
+            assertThat(result.cause()).as("HTTP %d", c.status()).isEqualTo(c.cause());
+            assertThat(result.fields()).as("HTTP %d", c.status()).isEqualTo(c.fields());
+            assertThat(result.details()).contains("HTTP " + c.status());
+            assertThat(result.message() + result.details()).doesNotContain(TOKEN);
+        }
+    }
+
+    @Test
     @DisplayName("probing a masked token says so instead of dialing eight asterisks")
     void maskedTokenIsDiagnosedNotDialed() {
         var result = service().testConnection(caller(), PROJECT, repo("********", S3_SECRET));
 
         assertThat(result.success()).isFalse();
         assertThat(result.message()).contains("token");
+        assertThat(result.cause()).isEqualTo(ConnectionCause.SETTINGS_REFUSED);
+        assertThat(result.fields()).containsExactly("token");
         assertThat(catalog.sawRepository).isNull();
     }
 
@@ -156,7 +188,7 @@ class DataRepositoryServiceIcebergTest {
     void scanListsTables() {
         repositoryStore.save(new TenantContext(TENANT.toString()), repo(TOKEN, S3_SECRET));
 
-        List<String> tables = service().listAvailableDatasets(caller(), PROJECT, REPO);
+        List<String> tables = service().listAvailableDatasets(caller(), PROJECT, REPO, edu.upc.dtak.aran.core.identity.ProjectAccess.Need.READ);
 
         assertThat(tables).containsExactly("db.users", "db.orders");
     }

@@ -5,6 +5,8 @@ import edu.upc.dtak.aran.core.domain.cube.CubeCalendar;
 import edu.upc.dtak.aran.core.domain.cube.CubeDefinition;
 import edu.upc.dtak.aran.core.domain.cube.CubeDimension;
 import edu.upc.dtak.aran.core.domain.cube.CubeMeasure;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotNull;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -32,11 +34,11 @@ public final class CubeDtos {
 
     /** Body of {@code POST /api/projects/{projectId}/cubes}. */
     public record CreateCubeRequest(String name, @Nullable String description,
-                                    CubeDefinitionDto definition) {}
+                                    @Valid CubeDefinitionDto definition) {}
 
     /** The shape of a cube as the wizard submits it and as the API renders it back. */
-    public record CubeDefinitionDto(String factClassIri, List<CubeMeasureDto> measures,
-                                    List<CubeDimensionDto> dimensions,
+    public record CubeDefinitionDto(String factClassIri, List<@NotNull CubeMeasureDto> measures,
+                                    List<@NotNull CubeDimensionDto> dimensions,
                                     @Nullable CubeCalendarDto calendar) {
 
         public static CubeDefinitionDto from(CubeDefinition cube) {

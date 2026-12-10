@@ -8,6 +8,8 @@ not the unit suite.
 """
 from __future__ import annotations
 
+import threading
+import time
 from uuid import uuid4
 
 import pytest
@@ -84,6 +86,62 @@ def test_screen_rejects_reads_outside_the_snapshot(bad_sql: str) -> None:
 ])
 def test_screen_still_passes_ordinary_literals(good_sql: str) -> None:
     _screen_sql(good_sql)  # should not raise
+
+
+@pytest.mark.parametrize("good_sql", [
+    # A column is a name, whatever word it spells. Freyja's profiling SQL
+    # double-quotes every column it reads, and these are ordinary headers.
+    'SELECT "Export Value" FROM snapshot',
+    'SELECT COUNT("load") AS c0__non_null FROM snapshot',
+    'SELECT "Copy", "Update Date", "Drop Rate", "import", "Insert" FROM snapshot',
+    'SELECT "Created", "create", "Pragma", "Attach" FROM snapshot',
+    # A doubled quote is part of the name, not its end.
+    'SELECT "a""b COPY" FROM snapshot',
+    # The lexer reports byte offsets; a name or a literal outside ASCII before
+    # a keyword-spelled column must not shift where the names are found.
+    'SELECT "Año", "Export Value" FROM snapshot',
+    'SELECT COUNT("日本 Update") FROM snapshot',
+    'SELECT "naïve Drop", "Load" FROM snapshot',
+    "SELECT 'España' AS c, \"Copy\" FROM snapshot",
+    'SELECT "😀", "Import" FROM snapshot',
+    # A name that looks like a reader, read as a column.
+    'SELECT "read_csv" FROM snapshot',
+    'SELECT * FROM snapshot AS "copy"',
+])
+def test_screen_passes_quoted_column_names_that_spell_keywords(good_sql: str) -> None:
+    _screen_sql(good_sql)  # should not raise
+
+
+@pytest.mark.parametrize("bad_sql", [
+    # DuckDB runs a quoted function name: this reads the file.
+    """SELECT * FROM "read_csv_auto"('/etc/passwd')""",
+    """SELECT * FROM "duckdb_secrets"()""",
+    # A replacement scan through a quoted identifier: no literal, no function.
+    'SELECT * FROM "/etc/passwd.csv"',
+    'SELECT * FROM "s3://other-bucket/tenant/x.parquet"',
+    'SELECT * FROM snapshot JOIN "x.csv" t ON true',
+    # The quotes do not hide a statement type that sits outside them.
+    'COPY (SELECT "a" FROM snapshot) TO \'s3://attacker/x\'',
+    # A quote inside a literal or a comment opens nothing, so what follows it
+    # is still screened.
+    """SELECT '"' AS q FROM read_text('/proc/self/environ') -- " """,
+    """SELECT 1 /* " */ FROM read_csv_auto('/etc/passwd') /* " */""",
+])
+def test_screen_rejects_what_a_quoted_name_could_hide(bad_sql: str) -> None:
+    with pytest.raises(QueryRejected):
+        _screen_sql(bad_sql)
+
+
+@pytest.mark.parametrize("bad_sql", [
+    # DuckDB's lexer stops at text it cannot split (an unterminated quote),
+    # and the engine cannot run such a statement either. Nothing past that
+    # point is treated as a name, so the patterns still see all of it.
+    """SELECT "x FROM read_csv_auto('/etc/passwd')""",
+    """SELECT $tag$ "x" FROM read_text('/proc/self/environ')""",
+])
+def test_screen_masks_nothing_past_text_the_lexer_cannot_split(bad_sql: str) -> None:
+    with pytest.raises(QueryRejected):
+        _screen_sql(bad_sql)
 
 
 # --- the statement boundary ---
@@ -180,3 +238,205 @@ async def test_query_endpoint_rejects_a_two_statement_body(
     )
     assert resp.status_code == 400, resp.text
     assert "single statement" in resp.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_query_answers_arrow_whatever_json_the_request_asks_for(
+    http_client, tenant_id, seed_session, monkeypatch,
+) -> None:
+    """
+    /api/query has one response format. A JSON request — by the ``accept``
+    query parameter the deleted JSON branch read, or by the header — still gets
+    the Arrow IPC stream. The runner is stubbed: what is pinned is the
+    endpoint's encoding, not DuckDB's read of an object store.
+    """
+    import pyarrow as pa
+
+    from aran_lake.api import query as query_api
+    from aran_lake.catalog import repositories as repo
+
+    async def _fixed_table(**_kwargs) -> pa.Table:
+        return pa.table({"n": pa.array([1, 2, 3], type=pa.int64())})
+
+    monkeypatch.setattr(query_api, "run_sql_against_snapshot", _fixed_table)
+
+    dataset_id = uuid4()
+    await repo.upsert_dataset(seed_session, tenant_id=tenant_id, dataset_id=dataset_id)
+    snap = await repo.create_snapshot(
+        seed_session,
+        tenant_id=tenant_id,
+        dataset_id=dataset_id,
+        object_key=f"{tenant_id}/snapshots/{dataset_id}/abc.parquet",
+        content_hash="h" * 64,
+        size_bytes=100,
+        row_count=3,
+        content_type="application/vnd.apache.parquet",
+    )
+    await seed_session.commit()
+
+    body = {"snapshot_id": str(snap.id), "sql": "SELECT n FROM snapshot"}
+    for resp in (
+        http_client.post(
+            "/api/query?accept=application/json", json=body,
+            headers=auth_headers(tenant_id),
+        ),
+        http_client.post(
+            "/api/query", json=body,
+            headers={**auth_headers(tenant_id), "Accept": "application/json"},
+        ),
+    ):
+        assert resp.status_code == 200, resp.text
+        assert resp.headers["content-type"] == "application/vnd.apache.arrow.stream"
+        assert resp.headers["X-Aran-Lake-Row-Count"] == "3"
+        table = pa.ipc.open_stream(resp.content).read_all()
+        assert table.column("n").to_pylist() == [1, 2, 3]
+
+
+@pytest.mark.asyncio
+async def test_query_serialises_its_answer_off_the_event_loop(
+    http_client, tenant_id, seed_session, monkeypatch,
+) -> None:
+    """
+    The IPC encoding runs in a worker thread, and the bytes are exactly what
+    ``arrow_table_to_ipc`` gives for the table.
+    """
+    import asyncio
+
+    import pyarrow as pa
+
+    from aran_lake.api import query as query_api
+    from aran_lake.catalog import repositories as repo
+    from aran_lake.query.duckdb_runner import arrow_table_to_ipc
+
+    table = pa.table({
+        "n": pa.array([1, None, 3], type=pa.int64()),
+        "s": pa.array(["a", "é", None], type=pa.string()),
+    })
+
+    async def _fixed_table(**_kwargs) -> pa.Table:
+        return table
+
+    on_loop: list[bool] = []
+
+    def _recording_ipc(t: pa.Table) -> bytes:
+        try:
+            asyncio.get_running_loop()
+            on_loop.append(True)
+        except RuntimeError:
+            on_loop.append(False)
+        return arrow_table_to_ipc(t)
+
+    monkeypatch.setattr(query_api, "run_sql_against_snapshot", _fixed_table)
+    monkeypatch.setattr(query_api, "arrow_table_to_ipc", _recording_ipc)
+
+    dataset_id = uuid4()
+    await repo.upsert_dataset(seed_session, tenant_id=tenant_id, dataset_id=dataset_id)
+    snap = await repo.create_snapshot(
+        seed_session,
+        tenant_id=tenant_id,
+        dataset_id=dataset_id,
+        object_key=f"{tenant_id}/snapshots/{dataset_id}/abc.parquet",
+        content_hash="h" * 64,
+        size_bytes=100,
+        row_count=3,
+        content_type="application/vnd.apache.parquet",
+    )
+    await seed_session.commit()
+
+    resp = http_client.post(
+        "/api/query",
+        json={"snapshot_id": str(snap.id), "sql": "SELECT * FROM snapshot"},
+        headers=auth_headers(tenant_id),
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.content == arrow_table_to_ipc(table)
+    assert on_loop == [False]
+
+
+class _CloseWatchedConnection:
+    """A real DuckDB connection that records when the runner's worker closes it."""
+
+    def __init__(self, con) -> None:
+        self.con = con
+        self.closed = threading.Event()
+
+    def close(self) -> None:
+        self.con.close()
+        self.closed.set()
+
+    def __getattr__(self, name):
+        return getattr(self.con, name)
+
+
+@pytest.mark.asyncio
+async def test_a_timed_out_query_is_interrupted_and_its_worker_finishes(
+    http_client, tenant_id, seed_session, test_settings, monkeypatch,
+) -> None:
+    """
+    A 408 must also stop the scan: the worker thread that runs it belongs to the
+    executor every object-store call uses. The snapshot view is bound to a
+    generated range instead of an object, so the slow query is real DuckDB work.
+    """
+    from aran_lake.catalog import repositories as repo
+    from aran_lake.query import duckdb_runner, duckdb_session
+
+    real_connect = duckdb_session.connect
+    opened: list[_CloseWatchedConnection] = []
+
+    def _connect():
+        watched = _CloseWatchedConnection(real_connect())
+        opened.append(watched)
+        return watched
+
+    def _bind_range(con, _snapshot, *, bucket) -> None:
+        con.execute("CREATE VIEW snapshot AS SELECT range AS n FROM range(10000000)")
+
+    monkeypatch.setattr(duckdb_runner.duckdb_session, "connect", _connect)
+    monkeypatch.setattr(duckdb_runner, "bind_snapshot_view", _bind_range)
+    # The S3 secret needs the httpfs extension, which a range never reads.
+    monkeypatch.setattr(duckdb_runner, "_configure_connection", lambda _con, _settings, **_kw: None)
+    test_settings.query_timeout_seconds = 1
+
+    dataset_id = uuid4()
+    await repo.upsert_dataset(seed_session, tenant_id=tenant_id, dataset_id=dataset_id)
+    snap = await repo.create_snapshot(
+        seed_session,
+        tenant_id=tenant_id,
+        dataset_id=dataset_id,
+        object_key=f"{tenant_id}/snapshots/{dataset_id}/abc.parquet",
+        content_hash="h" * 64,
+        size_bytes=100,
+        row_count=10,
+        content_type="application/vnd.apache.parquet",
+    )
+    await seed_session.commit()
+
+    try:
+        started = time.monotonic()
+        resp = http_client.post(
+            "/api/query",
+            json={
+                "snapshot_id": str(snap.id),
+                "sql": "SELECT count(*) FROM snapshot a, snapshot b WHERE a.n + b.n = -1",
+            },
+            headers=auth_headers(tenant_id),
+        )
+        assert resp.status_code == 408, resp.text
+        assert time.monotonic() - started < 10
+        assert len(opened) == 1
+        assert opened[0].closed.wait(timeout=10), "the timed-out query is still running"
+    finally:
+        # Never leave a scan behind: it would run for hours and hold the test process open.
+        for watched in opened:
+            if not watched.closed.is_set():
+                watched.con.interrupt()
+
+
+@pytest.mark.parametrize("bad_sql", [
+    "SELECT 'ññññññññññññ' AS c, \"x\" FROM read_csv('/etc/passwd')",
+    'SELECT "日本", "x" FROM "/etc/passwd.csv"',
+    "SELECT \"Año\" FROM snapshot; COPY snapshot TO '/tmp/x'",
+])
+def test_text_outside_ascii_does_not_hide_a_reader(bad_sql: str) -> None:
+    with pytest.raises(QueryRejected):
+        _screen_sql(bad_sql)

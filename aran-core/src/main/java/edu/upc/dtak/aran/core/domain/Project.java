@@ -19,7 +19,7 @@ import org.jspecify.annotations.NullMarked;
  * auto-added as the first member.
  *
  * @param tenantId  the owning tenant — the isolation boundary
- * @param name      human-readable project name (unique within the tenant)
+ * @param name      human-readable project name; a label, which two projects may share
  * @param description free-text description; may be empty but not null
  * @param createdBy  the user who created the project; immutable
  */

@@ -8,7 +8,6 @@ import edu.upc.dtak.aran.core.util.Names;
 import java.util.List;
 import java.util.Optional;
 import org.jspecify.annotations.NullMarked;
-import org.jspecify.annotations.Nullable;
 
 /** PostgreSQL: the only engine with both access modes today. */
 @NullMarked
@@ -39,6 +38,9 @@ public final class PostgresEngine implements RelationalEngine {
         return Optional.of("postgres");
     }
 
+    /** libpq's connect timeout, in seconds, as the ATTACH path that carries it. */
+    static final String CONNECT_TIMEOUT = "connect_timeout=10";
+
     /**
      * An attached catalog, the shape {@link MySqlEngine} already reads through — not
      * {@code postgres_scan('<dsn>', …)}. The expression becomes a {@code src_} view's body, and
@@ -58,29 +60,19 @@ public final class PostgresEngine implements RelationalEngine {
      *
      * <p>A blank schema reads {@code public}, the default a connection's search path starts with;
      * {@code postgres_scan} with an empty schema failed outright ("does not contain any columns").
+     *
+     * <p>The ATTACH path is libpq's {@link #CONNECT_TIMEOUT}, which the extension appends to the
+     * secret's fields. Without it a source that does not answer (a host that drops packets, a
+     * server that accepts and never replies) holds every query, wrapper save and rebuild that
+     * reads it until the operating system gives up on the connection, and DuckDB's interrupt does
+     * not reach a connect in progress. Watched on DuckDB 1.5.5 against a listener that never
+     * answers: the ATTACH failed with "timeout expired" when the timeout ran out.
      */
     @Override
     public Optional<FederatedScan> federatedScan(RelationalDatabaseRepository repo, String table) {
-        String alias = FederatedScan.attachAlias(repo.id());
-        String secret = "aran_pg_" + repo.id().toString().replace("-", "");
         String schema = repo.schema() == null || repo.schema().isBlank() ? "public" : repo.schema();
-        return Optional.of(FederatedScan.attachedCatalog("postgres", alias,
-                alias + "." + Names.sqlIdentifier(schema) + "." + Names.sqlIdentifier(table),
-                List.of(
-                        // TEMPORARY is the default today; spelled out because a PERSISTENT
-                        // secret would write the password under ~/.duckdb.
-                        "CREATE OR REPLACE TEMPORARY SECRET " + secret + " (TYPE postgres"
-                                + ", HOST '" + literal(repo.host()) + '\''
-                                + ", PORT " + repo.port()
-                                + ", DATABASE '" + literal(repo.database()) + '\''
-                                + ", USER '" + literal(repo.username()) + '\''
-                                + ", PASSWORD '" + literal(repo.password()) + "')",
-                        "ATTACH IF NOT EXISTS '' AS " + alias
-                                + " (TYPE postgres, SECRET " + secret + ", READ_ONLY)")));
-    }
-
-    private static String literal(@Nullable String value) {
-        return Names.sqlLiteral(value == null ? "" : value);
+        return Optional.of(AttachedCatalogScan.of("postgres", "aran_pg_", repo, schema, table,
+                List.of(), CONNECT_TIMEOUT));
     }
 
     /**

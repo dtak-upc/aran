@@ -4,6 +4,7 @@ import edu.upc.dtak.aran.core.domain.DriverDownloader;
 import edu.upc.dtak.aran.core.service.JdbcDriverRegistry;
 
 import java.io.File;
+import java.io.IOException;
 import java.io.InputStream;
 import java.net.ProxySelector;
 import java.net.URI;
@@ -19,10 +20,15 @@ import java.security.MessageDigest;
 import java.sql.Driver;
 import java.time.Duration;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.ConcurrentHashMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.DisposableBean;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
@@ -35,16 +41,37 @@ public final class HttpJdbcDriverDownloader implements DriverDownloader, Disposa
     private static final Logger log = LoggerFactory.getLogger(HttpJdbcDriverDownloader.class);
 
     private final HttpClient httpClient;
+    private final Duration downloadTimeout;
     private final Path baseDir;
     private final ConcurrentHashMap<String, Driver> loadedDrivers = new ConcurrentHashMap<>();
 
+    /**
+     * One lock per engine: a first load downloads tens of megabytes, and under one global lock a
+     * stalled download for one engine held every other engine's first load behind it.
+     */
+    private final ConcurrentHashMap<String, Object> loadLocks = new ConcurrentHashMap<>();
+
+    /**
+     * A driver jar is tens of megabytes; past this a stalled download fails instead of hanging.
+     * It bounds the whole exchange, body included: the request's own timeout stops counting once
+     * the headers arrive, so alone it let a download that stalled mid-body wait for ever.
+     */
+    static final Duration DOWNLOAD_TIMEOUT = Duration.ofMinutes(5);
+
+    @Autowired
     public HttpJdbcDriverDownloader(
             @Value("${aran.jdbc.driver-cache-dir:drivers}") String cacheDirPath) {
-        this.httpClient = HttpClient.newBuilder()
+        this(cacheDirPath, HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(10))
                 .followRedirects(HttpClient.Redirect.ALWAYS)
                 .proxy(ProxySelector.getDefault())
-                .build();
+                .build(), DOWNLOAD_TIMEOUT);
+    }
+
+    /** A test hands in the client and a short timeout, to stall or fail a download offline. */
+    HttpJdbcDriverDownloader(String cacheDirPath, HttpClient httpClient, Duration downloadTimeout) {
+        this.httpClient = httpClient;
+        this.downloadTimeout = downloadTimeout;
 
         this.baseDir = Paths.get(cacheDirPath).toAbsolutePath().normalize();
         try {
@@ -62,13 +89,8 @@ public final class HttpJdbcDriverDownloader implements DriverDownloader, Disposa
      *
      * @return the local cached file
      */
-    public File getOrDownloadDriver(String engine) throws Exception {
-        Optional<JdbcDriverRegistry.DriverMetadata> metaOpt = JdbcDriverRegistry.get(engine);
-        if (metaOpt.isEmpty()) {
-            throw new IllegalArgumentException("Unsupported database engine: " + engine);
-        }
-
-        JdbcDriverRegistry.DriverMetadata meta = metaOpt.get();
+    private File getOrDownloadDriver(String engine, JdbcDriverRegistry.DriverMetadata meta)
+            throws Exception {
         String filename = getFilenameFromUrl(meta.jarDownloadUrl());
         File cachedFile = baseDir.resolve(filename).toFile();
         Path targetPath = cachedFile.toPath();
@@ -90,10 +112,11 @@ public final class HttpJdbcDriverDownloader implements DriverDownloader, Disposa
         try {
             HttpRequest request = HttpRequest.newBuilder()
                     .uri(URI.create(meta.jarDownloadUrl()))
+                    .timeout(downloadTimeout)
                     .GET()
                     .build();
 
-            HttpResponse<Path> response = httpClient.send(request, HttpResponse.BodyHandlers.ofFile(tempFile));
+            HttpResponse<Path> response = download(request, tempFile);
 
             if (response.statusCode() != 200) {
                 throw new RuntimeException("Failed to download driver JAR from Maven Central. HTTP status: " + response.statusCode());
@@ -106,6 +129,23 @@ public final class HttpJdbcDriverDownloader implements DriverDownloader, Disposa
             return cachedFile;
         } finally {
             Files.deleteIfExists(tempFile);
+        }
+    }
+
+    private HttpResponse<Path> download(HttpRequest request, Path tempFile) throws Exception {
+        CompletableFuture<HttpResponse<Path>> exchange =
+                httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofFile(tempFile));
+        try {
+            return exchange.get(downloadTimeout.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            exchange.cancel(true);
+            throw new IOException("Driver download from " + request.uri() + " did not finish within "
+                    + downloadTimeout.toSeconds() + " s", e);
+        } catch (InterruptedException e) {
+            exchange.cancel(true);
+            throw e;
+        } catch (ExecutionException e) {
+            throw e.getCause() instanceof Exception cause ? cause : e;
         }
     }
 
@@ -134,12 +174,12 @@ public final class HttpJdbcDriverDownloader implements DriverDownloader, Disposa
             return loadedDrivers.get(meta.engine());
         }
 
-        synchronized (loadedDrivers) {
+        synchronized (loadLocks.computeIfAbsent(meta.engine(), k -> new Object())) {
             if (loadedDrivers.containsKey(meta.engine())) {
                 return loadedDrivers.get(meta.engine());
             }
 
-            File jarFile = getOrDownloadDriver(engine);
+            File jarFile = getOrDownloadDriver(engine, meta);
             URL jarUrl = jarFile.toURI().toURL();
 
             URLClassLoader ucl = new URLClassLoader(new URL[]{jarUrl}, this.getClass().getClassLoader());
@@ -155,7 +195,7 @@ public final class HttpJdbcDriverDownloader implements DriverDownloader, Disposa
      * Unloads the specified JDBC driver, deregistering all dynamic driver instances from
      * DriverManager and cleanly closing the isolated ClassLoader to release system resources.
      */
-    public void unloadDriver(String engine) {
+    private void unloadDriver(String engine) {
         synchronized (loadedDrivers) {
             Driver driver = loadedDrivers.remove(engine);
             if (driver != null) {
@@ -220,12 +260,7 @@ public final class HttpJdbcDriverDownloader implements DriverDownloader, Disposa
                 digest.update(buffer, 0, read);
             }
         }
-        byte[] hashBytes = digest.digest();
-        StringBuilder sb = new StringBuilder();
-        for (byte b : hashBytes) {
-            sb.append(String.format("%02x", b));
-        }
-        String actualSha256 = sb.toString();
+        String actualSha256 = java.util.HexFormat.of().formatHex(digest.digest());
         if (!actualSha256.equalsIgnoreCase(expectedSha256)) {
             throw new SecurityException("Downloaded driver JAR SHA-256 hash mismatch! " +
                     "Expected: " + expectedSha256 + ", Actual: " + actualSha256);

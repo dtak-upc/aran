@@ -3,6 +3,7 @@ package edu.upc.dtak.aran.app.persistence;
 import edu.upc.dtak.aran.app.BaseIntegrationTest;
 import edu.upc.dtak.aran.core.domain.Project;
 import edu.upc.dtak.aran.core.domain.ProjectMember;
+import edu.upc.dtak.aran.core.domain.ProjectRole;
 import edu.upc.dtak.aran.core.domain.ProjectRepository;
 import edu.upc.dtak.aran.core.domain.Tenant;
 import edu.upc.dtak.aran.core.domain.TenantRepository;
@@ -19,10 +20,10 @@ import org.springframework.transaction.annotation.Transactional;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Proves that the Hibernate tenantFilter on ProjectEntity prevents
- * cross-tenant project leakage — no explicit WHERE tenant_id in calling code.
+ * The project list is scoped by the adapter's own tenant predicate: the calling code passes
+ * a tenant and writes no {@code WHERE tenant_id} of its own.
  */
-@DisplayName("Tenant isolation via Hibernate filter")
+@DisplayName("Tenant isolation of the project list")
 class TenantIsolationIT extends BaseIntegrationTest {
 
     @Autowired ProjectRepository projectRepository;
@@ -32,7 +33,7 @@ class TenantIsolationIT extends BaseIntegrationTest {
     @Test
     @Transactional
     @DisplayName("findAllVisibleToUser under tenant A never returns tenant B projects")
-    void hibernate_filter_isolates_tenants() {
+    void project_list_isolates_tenants() {
         var suffix = UUID.randomUUID().toString().substring(0, 8);
 
         var userId    = UUID.randomUUID();
@@ -53,18 +54,18 @@ class TenantIsolationIT extends BaseIntegrationTest {
                 new Project(UUID.randomUUID(), tenantAId, "Project-A-" + suffix,
                         "", userId, Instant.now()));
         projectRepository.addMember(ctxA,
-                new ProjectMember(UUID.randomUUID(), projectA.id(), userId, Instant.now()));
+                new ProjectMember(UUID.randomUUID(), projectA.id(), userId, Instant.now(), ProjectRole.ADMIN));
 
         var projectB = projectRepository.save(ctxB,
                 new Project(UUID.randomUUID(), tenantBId, "Project-B-" + suffix,
                         "", userId, Instant.now()));
         projectRepository.addMember(ctxB,
-                new ProjectMember(UUID.randomUUID(), projectB.id(), userId, Instant.now()));
+                new ProjectMember(UUID.randomUUID(), projectB.id(), userId, Instant.now(), ProjectRole.ADMIN));
 
         // Queried under tenant A's context — no explicit tenant predicate here.
         var visible = projectRepository.findAllVisibleToUser(ctxA, userId);
 
-        // If the Hibernate filter were absent, projectB would also appear (user is member of both).
+        // Without the tenant predicate, projectB would also appear (user is member of both).
         assertThat(visible)
                 .as("findAllVisibleToUser under tenant A must not return tenant B projects")
                 .hasSize(1)

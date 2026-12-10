@@ -17,20 +17,13 @@ import org.jspecify.annotations.Nullable;
  * <p>Now a facade. The per-engine knowledge moved to {@link
  * edu.upc.dtak.aran.core.source.RelationalEngine} so that adding an engine is one class rather
  * than edits to the switches that used to live here, the bulk-extract gate in
- * {@code DatasetService}, and the quoting rule in {@code DataRepositoryService}. The signatures
- * stay because two operators call them statically and the indirection is worth nothing to them.
+ * {@code DatasetService}, and the quoting rule in {@code DataRepositoryService}. The signature
+ * stays because two operators call it statically and the indirection is worth nothing to them.
  */
 @NullMarked
 public final class FederatedScanExpression {
 
     private FederatedScanExpression() {}
-
-    /** The DuckDB extension a scan needs, or null when the engine is not federatable. */
-    public static @Nullable String extensionFor(String engine) {
-        return RelationalEngines.defaults().find(engine)
-                .flatMap(e -> e.duckDbExtension())
-                .orElse(null);
-    }
 
     /**
      * The live read for one table — an attached Postgres or MySQL catalog's table plus the setup

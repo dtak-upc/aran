@@ -12,9 +12,9 @@ import org.jspecify.annotations.NullMarked;
  * database level (revoking UPDATE/DELETE on the table is the cleanest move,
  * but a CHECK or trigger works too).
  *
- * <p>Tenant-scoped: every write carries its tenant, and reads cannot cross
- * tenants. The Hibernate tenant filter applies here exactly as it does for
- * {@link Project}.
+ * <p>Tenant-scoped: every write carries its tenant, and every read names
+ * {@code tenant_id} in its own predicate, in native SQL where it reads a JSONB
+ * metadata key.
  */
 @NullMarked
 public interface AuditPort {
@@ -40,15 +40,9 @@ public interface AuditPort {
     boolean exists(TenantContext tenant, String action, String metadataKey, String metadataValue);
 
     /**
-     * Recent events that belong to one of {@code projectIds}, newest first, capped to
-     * {@code limit}: those targeting the project itself, and those carrying it as their
-     * {@code projectId} metadata (a promote of that project's model run).
-     *
-     * <p>The dashboard feed for a member who does not own the tenant (UI-OD11). Filtering in the
-     * query rather than after a {@link #recent} page is what keeps the feed full: a tenant whose
-     * last hundred events are all in projects this member cannot see would otherwise hand them
-     * an empty list that reads as "nothing happened". An empty {@code projectIds} answers empty.
+     * One page of the tenant's log under {@code search}, newest first — the Activity page's read
+     * (UI audit J7-F9): filtered by project scope, action, actor and time, and paged backwards by
+     * keyset. Tenant-scoped like every read here.
      */
-    List<AuditEvent> recentForProjects(TenantContext tenant, java.util.Collection<java.util.UUID> projectIds,
-                                       int limit);
+    List<AuditEvent> search(TenantContext tenant, AuditSearch search);
 }

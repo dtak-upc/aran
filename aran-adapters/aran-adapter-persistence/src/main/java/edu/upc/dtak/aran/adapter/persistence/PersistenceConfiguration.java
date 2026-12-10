@@ -18,10 +18,9 @@ import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
  *
  * <p>It declares where the adapter's JPA entities and Spring Data repositories
  * live. The application does not (and should not) scan adapter internals
- * itself — the only contract between them is the set of core port beans this
- * module publishes ({@code JpaUserRepository}, {@code JpaTenantRepository},
- * {@code JpaProjectRepository}), which are picked up via the {@code @Component}
- * scan triggered from here.
+ * itself — the only contract between them is the core ports this module
+ * implements, whose beans the {@code @Component} scan triggered from here picks
+ * up.
  */
 @AutoConfiguration
 @EntityScan(basePackages = "edu.upc.dtak.aran.adapter.persistence.entity")

@@ -6,6 +6,16 @@ import edu.upc.dtak.aran.app.config.OrphanedJobSweep;
 import edu.upc.dtak.aran.core.domain.DataProduct;
 import edu.upc.dtak.aran.core.domain.DataProductRepository;
 import edu.upc.dtak.aran.core.domain.DataProductStatus;
+import edu.upc.dtak.aran.core.domain.DataRepositoryRepository;
+import edu.upc.dtak.aran.core.domain.Dataset;
+import edu.upc.dtak.aran.core.domain.DatasetRepository;
+import edu.upc.dtak.aran.core.domain.DatasetStatus;
+import edu.upc.dtak.aran.core.domain.FileSystemRepository;
+import edu.upc.dtak.aran.core.domain.IntegrationModel;
+import edu.upc.dtak.aran.core.domain.IntegrationModelRepository;
+import edu.upc.dtak.aran.core.domain.IntegrationRun;
+import edu.upc.dtak.aran.core.domain.IntegrationRunMode;
+import edu.upc.dtak.aran.core.domain.IntegrationRunStatus;
 import edu.upc.dtak.aran.core.domain.Job;
 import edu.upc.dtak.aran.core.domain.JobRepository;
 import edu.upc.dtak.aran.core.domain.JobStatus;
@@ -16,6 +26,7 @@ import edu.upc.dtak.aran.core.domain.User;
 import edu.upc.dtak.aran.core.domain.UserRepository;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import org.junit.jupiter.api.DisplayName;
@@ -32,8 +43,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * against stale managed entities rather than against what the database now holds.
  *
  * <p>Two tenants, because the sweep runs at startup with no tenant bound and must not be narrowed
- * by the {@code tenantFilter} on {@code JobEntity} — an orphan the sweep skips is an orphan that
- * spins in the UI forever.
+ * to one — an orphan the sweep skips is an orphan that spins in the UI forever.
  */
 @DisplayName("Job persistence — orphaned-on-restart sweep")
 class OrphanedJobSweepIT extends BaseIntegrationTest {
@@ -43,6 +53,9 @@ class OrphanedJobSweepIT extends BaseIntegrationTest {
     @Autowired DataProductRepository products;
     @Autowired ProjectRepository projects;
     @Autowired UserRepository users;
+    @Autowired DataRepositoryRepository repositories;
+    @Autowired DatasetRepository datasets;
+    @Autowired IntegrationModelRepository models;
 
     @Test
     @DisplayName("PENDING and RUNNING rows in every tenant become FAILED; a terminal row is untouched")
@@ -123,6 +136,62 @@ class OrphanedJobSweepIT extends BaseIntegrationTest {
         assertThat(after.lastError()).isEqualTo(OrphanedJobSweep.PRODUCT_ERROR);
         assertThat(products.findById(ctx, ready).orElseThrow().status())
                 .isEqualTo(DataProductStatus.READY);
+    }
+
+    @Test
+    @DisplayName("a dataset left PENDING becomes FAILED; a READY one is untouched")
+    void sweeps_datasets_stuck_pending() {
+        UUID tenantId = UUID.fromString("00000000-0000-0000-0000-000000000001");
+        var ctx = new TenantContext(tenantId.toString());
+        UUID projectId = seedProject(ctx, tenantId);
+        UUID repositoryId = repositories.save(ctx, new FileSystemRepository(
+                UUID.randomUUID(), projectId, tenantId, "sweep-repo", "")).id();
+        UUID pending = UUID.randomUUID();
+        datasets.save(ctx, new Dataset(pending, repositoryId, "stranded", "", null,
+                List.of(), null, DatasetStatus.PENDING));
+        UUID ready = UUID.randomUUID();
+        datasets.save(ctx, new Dataset(ready, repositoryId, "served", "", "snap-1",
+                List.of(), null, DatasetStatus.READY));
+
+        sweep.sweep();
+
+        assertThat(datasets.findById(ctx, pending).orElseThrow().bootstrapStatus())
+                .as("no job can move it on after a restart, so PENDING would refuse new versions forever")
+                .isEqualTo(DatasetStatus.FAILED);
+        assertThat(datasets.findById(ctx, ready).orElseThrow().bootstrapStatus())
+                .isEqualTo(DatasetStatus.READY);
+    }
+
+    @Test
+    @DisplayName("an integration run left RUNNING becomes FAILED with the orphan code; a DRAFT one is untouched")
+    void sweeps_integration_runs_stuck_running() {
+        UUID tenantId = UUID.fromString("00000000-0000-0000-0000-000000000001");
+        var ctx = new TenantContext(tenantId.toString());
+        IntegrationModel model = models.getOrCreate(ctx, seedProject(ctx, tenantId));
+        IntegrationRun running = models.startRun(ctx, model.id(), IntegrationRunMode.REBUILD, null, null, null);
+        IntegrationRun drafted = models.startRun(ctx, model.id(), IntegrationRunMode.REBUILD, null, null, null);
+        models.recordDraft(ctx, drafted.id(), UUID.randomUUID());
+
+        sweep.sweep();
+
+        IntegrationRun after = models.findRun(ctx, running.id()).orElseThrow();
+        assertThat(after.status()).isEqualTo(IntegrationRunStatus.FAILED);
+        assertThat(after.errorCode()).isEqualTo(OrphanedJobSweep.ERROR_CODE);
+        assertThat(after.errorMessage()).isEqualTo(OrphanedJobSweep.RUN_ERROR);
+        assertThat(models.findRun(ctx, drafted.id()).orElseThrow().status())
+                .isEqualTo(IntegrationRunStatus.DRAFT);
+    }
+
+    private UUID seedProject(TenantContext ctx, UUID tenantId) {
+        User alice = users.findBySubject(JwtTestHelper.ALICE_SUBJECT)
+                .orElseGet(() -> users.save(new User(UUID.randomUUID(),
+                        JwtTestHelper.ALICE_SUBJECT,
+                        JwtTestHelper.ALICE_EMAIL,
+                        JwtTestHelper.ALICE_NAME, Instant.now())));
+        UUID projectId = UUID.randomUUID();
+        projects.save(ctx, new Project(projectId, tenantId,
+                "sweep-" + projectId, "", alice.id(), Instant.now()));
+        return projectId;
     }
 
     private UUID seedProduct(TenantContext ctx, UUID tenantId, UUID projectId, String name,

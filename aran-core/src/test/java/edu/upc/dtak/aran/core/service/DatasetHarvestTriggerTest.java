@@ -7,19 +7,18 @@ import edu.upc.dtak.aran.core.domain.DatasetRefreshRepository;
 import edu.upc.dtak.aran.core.domain.DatasetRepository;
 import edu.upc.dtak.aran.core.domain.FileSystemRepository;
 import edu.upc.dtak.aran.core.domain.Job;
+import edu.upc.dtak.aran.core.domain.ParquetExtract;
 import edu.upc.dtak.aran.core.domain.RelationalCatalogHarvestTrigger;
 import edu.upc.dtak.aran.core.domain.RelationalDatabaseRepository;
 import edu.upc.dtak.aran.core.domain.TableExtractor;
 import edu.upc.dtak.aran.core.domain.TenantRole;
 import edu.upc.dtak.aran.core.fake.CapturingLakeClient;
-import edu.upc.dtak.aran.core.fake.RecordingUsageEventRepository;
-import edu.upc.dtak.aran.core.fake.UncappedLicenses;
+import edu.upc.dtak.aran.core.fake.InMemoryDatasetRefreshRepository;
+import edu.upc.dtak.aran.core.fake.NoopBootstrapOperator;
 import edu.upc.dtak.aran.core.identity.AuthenticatedUser;
-import edu.upc.dtak.aran.core.operator.OperatorOrchestrator;
 import edu.upc.dtak.aran.core.source.RefreshPolicy;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
 import java.time.Instant;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -70,68 +69,23 @@ class DatasetHarvestTriggerTest {
 
     private final CapturingLakeClient lake = new CapturingLakeClient();
     private final RecordingExtractor extractor = new RecordingExtractor();
-    private final InMemoryRefreshes refreshStore = new InMemoryRefreshes();
+    private final InMemoryDatasetRefreshRepository refreshStore = new InMemoryDatasetRefreshRepository();
     private final Map<UUID, Dataset> stored = new java.util.HashMap<>();
-
-    /** Enough of the port to see what an import records — mirrors DatasetJdbcExtractImportTest. */
-    private static final class InMemoryRefreshes implements DatasetRefreshRepository {
-        final Map<UUID, DatasetRefresh> byDataset = new LinkedHashMap<>();
-
-        @Override public Optional<DatasetRefresh> findByDataset(TenantContext t, UUID datasetId) {
-            return Optional.ofNullable(byDataset.get(datasetId));
-        }
-
-        @Override public List<DatasetRefresh> findAllByRepository(TenantContext t, UUID repositoryId) {
-            return List.copyOf(byDataset.values());
-        }
-
-        @Override public DatasetRefresh save(TenantContext t, DatasetRefresh refresh) {
-            byDataset.put(refresh.datasetId(), refresh);
-            return refresh;
-        }
-
-        @Override public void delete(TenantContext t, UUID datasetId) {
-            byDataset.remove(datasetId);
-        }
-
-        @Override public List<DatasetRefresh> claimDue(Instant now, int limit) {
-            return List.of();
-        }
-    }
 
     /** Records what it was asked for and hands back parquet-shaped bytes without a database. */
     private static final class RecordingExtractor implements TableExtractor {
         @Override
-        public Extracted extract(RelationalDatabaseRepository repository, String table, long maxBytes) {
-            return new Extracted("PAR1-not-really".getBytes(java.nio.charset.StandardCharsets.UTF_8), 7);
+        public ParquetExtract extract(RelationalDatabaseRepository repository, String table, long maxBytes) {
+            return new ParquetExtract("PAR1-not-really".getBytes(java.nio.charset.StandardCharsets.UTF_8), 7);
         }
     }
 
-    /** A bootstrapping operator that succeeds and does nothing — every path here ends in a bootstrap. */
-    private static final edu.upc.dtak.aran.core.operator.Operator NOOP_BOOTSTRAP =
-            new edu.upc.dtak.aran.core.operator.Operator() {
-                @Override public String getOperatorId() {
-                    return "bootstrapping";
-                }
-
-                @Override public String getDisplayName() {
-                    return "no-op bootstrap";
-                }
-
-                @Override public edu.upc.dtak.aran.core.operator.OperatorResult execute(
-                        edu.upc.dtak.aran.core.operator.OperatorRequest request) {
-                    return edu.upc.dtak.aran.core.operator.OperatorResult.success(Map.of());
-                }
-            };
-
     private DatasetService service() {
-        return new DatasetService(
-                datasetRepository, repositoryService, lake,
-                new OperatorOrchestrator(List.of(NOOP_BOOTSTRAP)), jobService,
-                new UsageService(new RecordingUsageEventRepository()),
-                UncappedLicenses.create(), Optional.of(extractor), Optional.empty(),
-                Optional.of(refreshStore), Optional.of(harvestTrigger),
-                org.mockito.Mockito.mock(IntegrationModelService.class), Optional.empty());
+        return DatasetServiceFixture.over(datasetRepository, repositoryService, lake)
+                .operators(new NoopBootstrapOperator()).jobService(jobService)
+                .tableExtractor(Optional.of(extractor)).refreshes(Optional.of(refreshStore))
+                .harvestTrigger(Optional.of(harvestTrigger))
+                .build();
     }
 
     private static AuthenticatedUser caller() {
@@ -145,8 +99,8 @@ class DatasetHarvestTriggerTest {
     }
 
     private void repositoryIs(DataRepository repository, String... tables) {
-        when(repositoryService.getRepository(any(), any(), any())).thenReturn(repository);
-        when(repositoryService.listAvailableDatasets(any(), any(), any())).thenReturn(List.of(tables));
+        when(repositoryService.getRepository(any(), any(), any(), any())).thenReturn(repository);
+        when(repositoryService.listAvailableDatasets(any(), any(), any(), any())).thenReturn(List.of(tables));
     }
 
     @BeforeEach
@@ -163,7 +117,7 @@ class DatasetHarvestTriggerTest {
         // comment on why: everything expensive moved inside the job body, so a mock that only
         // recorded the submission would leave the harvest assertions (which live inside that body
         // for the import/refresh paths) testing nothing.
-        when(jobService.submit(any(), any(), any(), any(), any(), any())).thenAnswer(inv -> {
+        when(jobService.submit(any(), any(), any(), any(), any(), any(), any())).thenAnswer(inv -> {
             JobService.JobTask task = inv.getArgument(5);
             task.run(edu.upc.dtak.aran.core.operator.ProgressReporter.NOOP);
             return new Job(
@@ -179,7 +133,7 @@ class DatasetHarvestTriggerTest {
     @DisplayName("enrolling a federated relational dataset (registerDataset) triggers a catalog harvest")
     void enrollingAFederatedRelationalDatasetTriggersHarvest() {
         RelationalDatabaseRepository repo = relationalRepo(true);
-        when(repositoryService.getRepository(any(), any(), any())).thenReturn(repo);
+        when(repositoryService.getRepository(any(), any(), any(), any())).thenReturn(repo);
 
         Dataset dataset = new Dataset(UUID.randomUUID(), REPOSITORY, "orders", "");
         service().registerDataset(caller(), PROJECT, REPOSITORY, dataset);
@@ -193,7 +147,7 @@ class DatasetHarvestTriggerTest {
     @DisplayName("registerDataset under a non-relational repository never calls the harvest trigger")
     void registerDatasetUnderNonRelationalRepositoryDoesNotHarvest() {
         DataRepository fsRepo = new FileSystemRepository(REPOSITORY, PROJECT, TENANT, "Uploads", "");
-        when(repositoryService.getRepository(any(), any(), any())).thenReturn(fsRepo);
+        when(repositoryService.getRepository(any(), any(), any(), any())).thenReturn(fsRepo);
 
         Dataset dataset = new Dataset(UUID.randomUUID(), REPOSITORY, "venues", "");
         service().registerDataset(caller(), PROJECT, REPOSITORY, dataset);
@@ -205,7 +159,7 @@ class DatasetHarvestTriggerTest {
     @DisplayName("registerDataset succeeds even when the harvest trigger throws — enrolment is never blocked")
     void registerDatasetSurvivesAHarvestFailure() {
         RelationalDatabaseRepository repo = relationalRepo(true);
-        when(repositoryService.getRepository(any(), any(), any())).thenReturn(repo);
+        when(repositoryService.getRepository(any(), any(), any(), any())).thenReturn(repo);
         org.mockito.Mockito.doThrow(new RuntimeException("permission denied"))
                 .when(harvestTrigger).harvest(any(), any());
 

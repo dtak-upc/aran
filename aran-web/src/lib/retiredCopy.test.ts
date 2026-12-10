@@ -32,6 +32,41 @@ const RETIRED: Array<[phrase: string, finding: string]> = [
   ['pinned to a schema version', 'J6-F1'],
   // J6-F2 — "live" only when every leaf is federated; a virtual product may read an old upload.
   ['live — recomputed now', 'J6-F2'],
+  // One word for one concept: organization (not tenant), alignment (not correspondence or
+  // mapping), Enroll (American, as the rest of the UI), Members, and a project that is neither a
+  // workspace nor isolated. Strings no render test reaches are pinned here.
+  ['(tenant-wide)', 'organization, not tenant'],
+  ['tenant’s active schema', 'organization, not tenant'],
+  ["tenant's active schema", 'organization, not tenant'],
+  ['The tenant’s schema versions', 'organization, not tenant'],
+  ['API token in this tenant', 'organization, not tenant'],
+  ['Add Correspondence', 'alignment, not correspondence'],
+  ['No accepted correspondences', 'alignment, not correspondence'],
+  ['breaks existing mappings', 'alignment, not mapping'],
+  ['break an existing mapping', 'alignment, not mapping'],
+  ['would break mappings', 'alignment, not mapping'],
+  ['repoint mappings at the new column', 'alignment, not mapping'],
+  ['Repointing a mapping', 'alignment, not mapping'],
+  ['Repointed ${result.rewritten} mapping', 'alignment, not mapping'],
+  ['Enrol in model', 'Enroll, as the rest of the UI'],
+  ['Enrolment unknown', 'Enroll, as the rest of the UI'],
+  ['Could not enrol ', 'Enroll, as the rest of the UI'],
+  ['Administration › Users', 'Members'],
+  ['isolated workspaces', 'a project is not a workspace'],
+  ['a workspace where you integrate', 'a project is not a workspace'],
+  ['Loading Workspaces', 'a project is not a workspace'],
+  // Discovery stores no rule in this release, so the button promises none.
+  ['candidates land below', 'discovery stores no rule'],
+  ['the link belongs to another workspace', 'organization, not workspace'],
+  ['Cannot manage users', 'Members'],
+  ['managing users', 'Members'],
+  ['already in the active graph', 'the active schema'],
+  // UI copy is American English, as the rest of the UI.
+  ['so you can recognise it', 'American spelling in UI copy'],
+  ['wrapper SQL that normalises', 'American spelling in UI copy'],
+  ['The planner optimises', 'American spelling in UI copy'],
+  ['Licence limit reached', 'American spelling in UI copy'],
+  ['Highlight colour', 'American spelling in UI copy'],
 ]
 
 function sources(dir: string): string[] {

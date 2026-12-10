@@ -2,6 +2,7 @@ package edu.upc.dtak.aran.core.source;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import edu.upc.dtak.aran.core.domain.IcebergRestRepository;
 import edu.upc.dtak.aran.core.domain.ObjectStorageRepository;
 import java.util.UUID;
 import org.junit.jupiter.api.DisplayName;
@@ -134,5 +135,18 @@ class DuckDbS3ConfigTest {
         String sql = DuckDbS3Config.from(repo).createSecretSql();
         assertThat(sql).contains("KEY_ID 'AKID'").contains("SECRET 'SEKRET'")
                 .contains("ENDPOINT 'localhost:9000'");
+    }
+
+    @Test
+    @DisplayName("from(repo) copies an Iceberg repository's data-plane fields, never its catalog token")
+    void fromIcebergRepository() {
+        IcebergRestRepository repo = new IcebergRestRepository(
+                UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), "lakehouse", "",
+                "http://localhost:8181/api/catalog", "prod", "catalog-token",
+                "MINIO", "http://localhost:9000", "AKID", "SEKRET", "us-east-1");
+        assertThat(DuckDbS3Config.from(repo).createSecretSql("s", "s3://lake")).isEqualTo(
+                new DuckDbS3Config("MINIO", "http://localhost:9000", "AKID", "SEKRET", "us-east-1")
+                        .createSecretSql("s", "s3://lake"))
+                .doesNotContain("catalog-token");
     }
 }

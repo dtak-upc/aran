@@ -25,7 +25,7 @@ class ApiTokenScopeTest {
     }
 
     private static boolean allowed(ApiTokenScope scope, String method, String uri) {
-        return ApiTokenAuthenticationFilter.isAllowedByScope(scope, request(method, uri));
+        return TokenScopePolicy.isAllowedByScope(scope, request(method, uri));
     }
 
     // ── READ ─────────────────────────────────────────────────────────────────

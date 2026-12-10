@@ -10,7 +10,6 @@ import lombok.AccessLevel;
 import lombok.AllArgsConstructor;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
-import org.hibernate.annotations.Filter;
 import org.hibernate.annotations.JdbcTypeCode;
 import org.hibernate.type.SqlTypes;
 
@@ -25,18 +24,13 @@ import org.hibernate.type.SqlTypes;
  *
  * <p>{@code metadata} is stored as JSONB ({@code SqlTypes.JSON}), which keeps
  * it queryable in Postgres without inventing a side table.
- *
- * <p>Tenant-filtered: the {@code tenantFilter} filter definition lives on
- * {@code ProjectEntity}; this entity carries the {@link Filter} annotation
- * referencing it. Audit reads cannot cross tenants.
  */
 @Entity
 @Table(name = "audit_event")
-@Filter(name = "tenantFilter", condition = "tenant_id = :tenantId")
 @Getter
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
 @AllArgsConstructor
-public class AuditEventEntity {
+public class AuditEventEntity implements TenantOwned {
 
     @Id
     @Column(nullable = false, updatable = false)

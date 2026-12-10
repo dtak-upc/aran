@@ -1,5 +1,6 @@
 package edu.upc.dtak.aran.operators.bootstrapping;
 
+import edu.upc.dtak.aran.core.util.Names;
 import org.apache.jena.query.QueryExecution;
 import org.apache.jena.query.QueryExecutionFactory;
 import org.apache.jena.query.QuerySolution;
@@ -21,7 +22,8 @@ import java.util.List;
  * <ul>
  *   <li>produces exactly the tuples of that class (one row per instance),</li>
  *   <li>aliases each property as its full property IRI (stable across sources,
- *       unlike labels which collide), and</li>
+ *       unlike labels which collide) — an IRI carries colons and slashes, so every alias and
+ *       column goes through {@code Names.sqlIdentifier} and is never emitted bare, and</li>
  *   <li>uses the literal placeholder {@link WrapperVocab#SNAPSHOT_PLACEHOLDER}
  *       in its FROM clause — substituted by callers (preview / executor).</li>
  * </ul>
@@ -78,8 +80,8 @@ final class WrapperSqlBuilder {
         for (int i = 0; i < props.size(); i++) {
             if (i > 0) sql.append(", ");
             LeafProperty p = props.get(i);
-            sql.append(quoteId(p.sourceRef))
-               .append(" AS ").append(quoteId(p.propertyIri));
+            sql.append(Names.sqlIdentifier(p.sourceRef))
+               .append(" AS ").append(Names.sqlIdentifier(p.propertyIri));
         }
         sql.append(" FROM ").append(WrapperVocab.SNAPSHOT_PLACEHOLDER);
         return sql.toString();
@@ -125,7 +127,7 @@ final class WrapperSqlBuilder {
                 aliasCounter++;
                 String rowAlias = "_r" + aliasCounter;
                 String field = p.sourceRef.substring(0, p.sourceRef.length() - 3);
-                allLaterals.add("UNNEST(" + parsed.rowExpr + "." + quoteId(field)
+                allLaterals.add("UNNEST(" + parsed.rowExpr + "." + Names.sqlIdentifier(field)
                         + ") AS u" + aliasCounter + "(" + rowAlias + ")");
                 arrayAliases.put(p.sourceRef, rowAlias);
             }
@@ -138,7 +140,7 @@ final class WrapperSqlBuilder {
             String projection = p.sourceRef.endsWith("[*]")
                     ? arrayAliases.get(p.sourceRef)
                     : jsonProjection(parsed.rowExpr, p.sourceRef);
-            sql.append(projection).append(" AS ").append(quoteId(p.propertyIri));
+            sql.append(projection).append(" AS ").append(Names.sqlIdentifier(p.propertyIri));
         }
         sql.append(" FROM ").append(WrapperVocab.SNAPSHOT_PLACEHOLDER).append(" s");
         for (String clause : allLaterals) {
@@ -148,7 +150,7 @@ final class WrapperSqlBuilder {
     }
 
     private static String jsonProjection(String rowExpr, String sourceRef) {
-        return rowExpr + "." + quoteId(sourceRef);
+        return rowExpr + "." + Names.sqlIdentifier(sourceRef);
     }
 
     /**
@@ -179,11 +181,11 @@ final class WrapperSqlBuilder {
                 String field = segment.substring(0, segment.length() - 3);
                 aliasCounter++;
                 String alias = "_r" + aliasCounter;
-                String unnestArg = currentRowExpr + "." + quoteId(field);
+                String unnestArg = currentRowExpr + "." + Names.sqlIdentifier(field);
                 lateral.add("UNNEST(" + unnestArg + ") AS u" + aliasCounter + "(" + alias + ")");
                 currentRowExpr = alias;
             } else {
-                currentRowExpr = currentRowExpr + "." + quoteId(segment);
+                currentRowExpr = currentRowExpr + "." + Names.sqlIdentifier(segment);
             }
         }
         return new IteratorParse(currentRowExpr, lateral);
@@ -224,12 +226,4 @@ final class WrapperSqlBuilder {
     }
 
     record LeafProperty(String propertyIri, String sourceRef) {}
-
-    /**
-     * Double-quote an SQL identifier (column / alias) and escape embedded quotes.
-     * Property IRIs contain colons and slashes, so they MUST be quoted in DuckDB.
-     */
-    private static String quoteId(String id) {
-        return "\"" + id.replace("\"", "\"\"") + "\"";
-    }
 }

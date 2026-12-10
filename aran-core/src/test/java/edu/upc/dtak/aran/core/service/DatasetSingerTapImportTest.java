@@ -7,15 +7,14 @@ import edu.upc.dtak.aran.core.domain.DatasetRefreshRepository;
 import edu.upc.dtak.aran.core.domain.DatasetRepository;
 import edu.upc.dtak.aran.core.domain.DatasetStatus;
 import edu.upc.dtak.aran.core.domain.Job;
+import edu.upc.dtak.aran.core.domain.ParquetExtract;
 import edu.upc.dtak.aran.core.domain.RelationalDatabaseRepository;
 import edu.upc.dtak.aran.core.domain.SingerTapExtractor;
 import edu.upc.dtak.aran.core.domain.SingerTapRepository;
 import edu.upc.dtak.aran.core.domain.TenantRole;
 import edu.upc.dtak.aran.core.fake.CapturingLakeClient;
-import edu.upc.dtak.aran.core.fake.RecordingUsageEventRepository;
-import edu.upc.dtak.aran.core.fake.UncappedLicenses;
+import edu.upc.dtak.aran.core.fake.NoopBootstrapOperator;
 import edu.upc.dtak.aran.core.identity.AuthenticatedUser;
-import edu.upc.dtak.aran.core.operator.OperatorOrchestrator;
 import edu.upc.dtak.aran.core.source.TapConfig;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
@@ -86,40 +85,21 @@ class DatasetSingerTapImportTest {
         }
 
         @Override
-        public Extracted extract(SingerTapRepository repository, String stream, long maxBytes) {
+        public ParquetExtract extract(SingerTapRepository repository, String stream, long maxBytes) {
             this.stream = stream;
             this.maxBytes = maxBytes;
             if (failWith != null) {
                 throw failWith;
             }
-            return new Extracted("PAR1-tap-records".getBytes(StandardCharsets.UTF_8), 21);
+            return new ParquetExtract("PAR1-tap-records".getBytes(StandardCharsets.UTF_8), 21);
         }
     }
 
-    private static final edu.upc.dtak.aran.core.operator.Operator NOOP_BOOTSTRAP =
-            new edu.upc.dtak.aran.core.operator.Operator() {
-                @Override public String getOperatorId() {
-                    return "bootstrapping";
-                }
-
-                @Override public String getDisplayName() {
-                    return "no-op bootstrap";
-                }
-
-                @Override public edu.upc.dtak.aran.core.operator.OperatorResult execute(
-                        edu.upc.dtak.aran.core.operator.OperatorRequest request) {
-                    return edu.upc.dtak.aran.core.operator.OperatorResult.success(Map.of());
-                }
-            };
-
     private DatasetService service(Optional<SingerTapExtractor> tapExtractor) {
-        return new DatasetService(
-                datasetRepository, repositoryService, lake,
-                new OperatorOrchestrator(List.of(NOOP_BOOTSTRAP)), jobService,
-                new UsageService(new RecordingUsageEventRepository()),
-                UncappedLicenses.create(), Optional.empty(), Optional.empty(),
-                Optional.of(refreshRepository), Optional.empty(),
-                org.mockito.Mockito.mock(IntegrationModelService.class), tapExtractor);
+        return DatasetServiceFixture.over(datasetRepository, repositoryService, lake)
+                .operators(new NoopBootstrapOperator()).jobService(jobService)
+                .refreshes(Optional.of(refreshRepository)).singerTapExtractor(tapExtractor)
+                .build();
     }
 
     private static AuthenticatedUser caller() {
@@ -150,7 +130,7 @@ class DatasetSingerTapImportTest {
 
         // Inline, on the calling thread: the extract, the upload and the bootstrap all live inside
         // the job body, so a mock that only recorded the submission would assert nothing.
-        when(jobService.submit(any(), any(), any(), any(), any(), any())).thenAnswer(inv -> {
+        when(jobService.submit(any(), any(), any(), any(), any(), any(), any())).thenAnswer(inv -> {
             JobService.JobTask task = inv.getArgument(5);
             task.run(edu.upc.dtak.aran.core.operator.ProgressReporter.NOOP);
             return new Job(
@@ -161,11 +141,11 @@ class DatasetSingerTapImportTest {
     }
 
     private void repositoryIs(DataRepository repository) {
-        when(repositoryService.getRepository(any(), any(), any())).thenReturn(repository);
+        when(repositoryService.getRepository(any(), any(), any(), any())).thenReturn(repository);
     }
 
     private void streamsAre(String... streams) {
-        when(repositoryService.listAvailableDatasets(any(), any(), any()))
+        when(repositoryService.listAvailableDatasets(any(), any(), any(), any()))
                 .thenReturn(List.of(streams));
     }
 
@@ -284,9 +264,33 @@ class DatasetSingerTapImportTest {
 
         assertThatThrownBy(() -> service(Optional.of(extractor))
                 .registerDatasetFromSingerStream(caller(), PROJECT, REPOSITORY, "users"))
-                .isInstanceOf(IllegalStateException.class);
+                .isInstanceOf(JobFailureException.class);
 
         assertThat(stored.values()).allMatch(d -> d.bootstrapStatus() == DatasetStatus.FAILED);
+    }
+
+    @Test
+    @DisplayName("a tap that fails says why on the job row, in the tap's own words, since a dataset has no error of its own")
+    void failedTapIsExplainedOnTheJob() {
+        repositoryIs(tapRepository());
+        streamsAre("users");
+        extractor.failWith = new IllegalStateException(
+                "Singer tap 'exchangeratesapi' failed: the tap exited with status 1");
+        edu.upc.dtak.aran.core.fake.InMemoryJobRepository jobs = new edu.upc.dtak.aran.core.fake.InMemoryJobRepository();
+        DatasetService service = DatasetServiceFixture.over(datasetRepository, repositoryService, lake)
+                .operators(new NoopBootstrapOperator())
+                .jobService(new JobService(jobs, Runnable::run, (jobId, snapshot) -> { }))
+                .refreshes(Optional.of(refreshRepository)).singerTapExtractor(Optional.of(extractor))
+                .build();
+
+        UUID jobId = java.util.Objects.requireNonNull(
+                service.registerDatasetFromSingerStream(caller(), PROJECT, REPOSITORY, "users").bootstrapJobId());
+
+        Job job = jobs.findById(new edu.upc.dtak.aran.core.tenant.TenantContext(TENANT.toString()), jobId)
+                .orElseThrow();
+        assertThat(job.errorCode()).isEqualTo(DatasetService.IMPORT_FAILED);
+        assertThat(job.errorMessage())
+                .isEqualTo("Singer tap 'exchangeratesapi' failed: the tap exited with status 1");
     }
 
     @Test
@@ -306,7 +310,7 @@ class DatasetSingerTapImportTest {
     private List<String> submittedJobTypes() {
         ArgumentCaptor<String> jobType = ArgumentCaptor.forClass(String.class);
         org.mockito.Mockito.verify(jobService, org.mockito.Mockito.atLeastOnce())
-                .submit(any(), any(), jobType.capture(), any(), any(), any());
+                .submit(any(), any(), jobType.capture(), any(), any(), any(), any());
         return jobType.getAllValues();
     }
 }

@@ -1,9 +1,11 @@
 import type {
   Dataset,
   DatasetProfiles,
+  ProfileRunSummary,
   StoredColumnProfile,
   DataProduct,
   DataRepository,
+  RepositoryKindSpec,
   IntegrationModelBundle,
   ModelConstraint,
   ModelMapping,
@@ -31,12 +33,14 @@ export const DEMO_REPO = {
   acm: 'repo-acm',
   semantic: 'repo-semantic',
   researchers: 'repo-researchers',
+  trials: 'repo-trials',
 } as const
 
 export const DEMO_DATASET = {
   acm: 'ds-acm',
   semantic: 'ds-semantic',
   researchers: 'ds-researchers',
+  trials: 'ds-trials',
 } as const
 
 /** The real backend's own source-IRI scheme (`JoinDiscoveryOperator.columnIri`) — reused here so a
@@ -65,9 +69,36 @@ export const DEMO_PROJECT: Project = {
   privacy: 'PUBLIC',
   status: 'ACTIVE',
   progress: 85,
+  myRole: 'ADMIN',
+  handle: 'research_publications',
   createdBy: 'demo',
   createdAt: '2026-07-02T09:14:00Z',
 } as unknown as Project
+
+/**
+ * A second project, run by Marta, that the demo user only reads: it is where the demo shows what
+ * a project the person cannot change looks like — every page open, every change disabled with
+ * its reason, queries and previews still running. One source, enrolled and not yet aligned, and
+ * a draft waiting for its promote; nothing in it is joined to the first project.
+ */
+export const DEMO_VIEWER_PROJECT_ID = 'proj-demo-2'
+
+export const DEMO_VIEWER_PROJECT: Project = {
+  id: DEMO_VIEWER_PROJECT_ID,
+  tenantId: DEMO_TENANT_ID,
+  name: 'Clinical Trials Registry',
+  description: 'The faculty’s registered clinical trials, kept by the medicine department.',
+  color: '#7C9CF5',
+  privacy: 'PRIVATE',
+  status: 'ACTIVE',
+  progress: 30,
+  myRole: 'VIEWER',
+  handle: 'clinical_trials_registry',
+  createdBy: 'u-marta',
+  createdAt: '2026-07-03T10:00:00Z',
+} as unknown as Project
+
+export const DEMO_PROJECTS: Project[] = [DEMO_PROJECT, DEMO_VIEWER_PROJECT]
 
 export const DEMO_REPOSITORIES: DataRepository[] = [
   {
@@ -85,10 +116,52 @@ export const DEMO_REPOSITORIES: DataRepository[] = [
     name: 'Researcher Profiles', description: "The university registry's internal researcher directory.",
     type: 'FILE_SYSTEM', status: 'OK',
   },
+  {
+    id: DEMO_REPO.trials, projectId: DEMO_VIEWER_PROJECT_ID, tenantId: DEMO_TENANT_ID,
+    name: 'Trial Registry', description: 'Registered trials, exported monthly as CSV.',
+    type: 'FILE_SYSTEM', status: 'OK',
+  },
 ] as unknown as DataRepository[]
+
+/** One project's repositories, as `GET /projects/{id}/repositories` answers. */
+export function demoRepositoriesOf(projectId: string): DataRepository[] {
+  return DEMO_REPOSITORIES.filter((r) => r.projectId === projectId)
+}
+
+/**
+ * The published kind schema (`GET /api/repository-types`, J2-F18) as a default build answers it,
+ * with no Singer taps configured — so the demo's connector gallery shows what each kind can do
+ * instead of a load error. Mirrors `RepositoryKinds`; the demo registers nothing either way.
+ */
+export const DEMO_REPOSITORY_TYPES: RepositoryKindSpec[] = [
+  { type: 'RELATIONAL_DB', maturity: 'SUPPORTED', available: true, unavailableReason: null, fields: [],
+    capabilities: [
+      { capability: 'TEST_CONNECTION', condition: 'ALWAYS' }, { capability: 'BROWSE', condition: 'ALWAYS' },
+      { capability: 'IMPORT', condition: 'ENGINE' }, { capability: 'READ_LIVE', condition: 'FEDERATION_ENABLED' },
+      { capability: 'UPLOAD_FILES', condition: 'FEDERATION_DISABLED' }, { capability: 'REFRESH', condition: 'ENGINE' },
+    ] },
+  { type: 'FILE_SYSTEM', maturity: 'SUPPORTED', available: true, unavailableReason: null, fields: [],
+    capabilities: [{ capability: 'UPLOAD_FILES', condition: 'ALWAYS' }] },
+  { type: 'OBJECT_STORAGE', maturity: 'CONNECT_ONLY', available: true, unavailableReason: null, fields: [],
+    capabilities: [{ capability: 'TEST_CONNECTION', condition: 'ALWAYS' }, { capability: 'UPLOAD_FILES', condition: 'ALWAYS' }] },
+  { type: 'SINGER_TAP', maturity: 'PREVIEW', available: false, unavailableReason: 'NO_TAPS_CONFIGURED', fields: [],
+    capabilities: [
+      { capability: 'TEST_CONNECTION', condition: 'ALWAYS' }, { capability: 'BROWSE', condition: 'ALWAYS' },
+      { capability: 'IMPORT', condition: 'ALWAYS' }, { capability: 'UPLOAD_FILES', condition: 'ALWAYS' },
+      { capability: 'REFRESH', condition: 'ALWAYS' },
+    ] },
+  { type: 'ICEBERG_REST', maturity: 'PREVIEW', available: true, unavailableReason: null, fields: [],
+    capabilities: [
+      { capability: 'TEST_CONNECTION', condition: 'ALWAYS' }, { capability: 'BROWSE', condition: 'ALWAYS' },
+      { capability: 'IMPORT', condition: 'ALWAYS' }, { capability: 'READ_LIVE', condition: 'ALWAYS' },
+      { capability: 'UPLOAD_FILES', condition: 'ALWAYS' }, { capability: 'REFRESH', condition: 'ALWAYS' },
+    ] },
+]
 
 // `wrapperSql` is demo-local: it supplies DEMO_MODEL_SOURCES below. It used to ride on
 // Dataset.wrapper, which was deleted in V27 because nothing in the product read it.
+// `reach` follows the schema versions below: the research datasets are read in v2, and the trials
+// are compiled into the viewer project's draft v2 and not yet promoted.
 export const DEMO_DATASETS: Record<string, Dataset & { repositoryId: string; wrapperSql?: string }> = {
   [DEMO_DATASET.acm]: {
     id: DEMO_DATASET.acm,
@@ -98,7 +171,8 @@ export const DEMO_DATASETS: Record<string, Dataset & { repositoryId: string; wra
     snapshotId: 'snap-acm-1',
     bootstrapStatus: 'READY',
     accessMode: 'SNAPSHOT',
-    wrapperSql: 'SELECT paper_id, title, year, venue, author_id FROM read_csv_auto(\'${SNAPSHOT}\')',
+    reach: { state: 'LIVE', versionNumber: 2, draftVersionNumber: null, classes: ['IPaper'] },
+    wrapperSql: 'SELECT "paper_id", "title", "year", "venue", "author_id" FROM ${SNAPSHOT}',
   } as Dataset & { repositoryId: string },
   [DEMO_DATASET.semantic]: {
     id: DEMO_DATASET.semantic,
@@ -108,7 +182,8 @@ export const DEMO_DATASETS: Record<string, Dataset & { repositoryId: string; wra
     snapshotId: 'snap-semantic-1',
     bootstrapStatus: 'READY',
     accessMode: 'SNAPSHOT',
-    wrapperSql: "SELECT doi, title, year, unnest(authors) AS author, citation_count FROM read_json_auto('${SNAPSHOT}')",
+    reach: { state: 'LIVE', versionNumber: 2, draftVersionNumber: null, classes: ['IPaper'] },
+    wrapperSql: 'SELECT s."doi", s."title", s."year", u1._r1 AS "author", s."citation_count" FROM ${SNAPSHOT} s, UNNEST(s."authors") AS u1(_r1)',
   } as Dataset & { repositoryId: string },
   [DEMO_DATASET.researchers]: {
     id: DEMO_DATASET.researchers,
@@ -118,8 +193,25 @@ export const DEMO_DATASETS: Record<string, Dataset & { repositoryId: string; wra
     snapshotId: 'snap-researchers-1',
     bootstrapStatus: 'READY',
     accessMode: 'SNAPSHOT',
-    wrapperSql: "SELECT researcher_id, full_name, affiliation, country, h_index FROM read_json_auto('${SNAPSHOT}')",
+    reach: { state: 'LIVE', versionNumber: 2, draftVersionNumber: null, classes: ['Int_researchers'] },
+    wrapperSql: 'SELECT "researcher_id", "full_name", "affiliation", "country", "h_index" FROM ${SNAPSHOT}',
   } as Dataset & { repositoryId: string },
+  [DEMO_DATASET.trials]: {
+    id: DEMO_DATASET.trials,
+    repositoryId: DEMO_REPO.trials,
+    name: 'trials.csv',
+    description: '12 registered trials with their phase and status.',
+    snapshotId: 'snap-trials-1',
+    bootstrapStatus: 'READY',
+    accessMode: 'SNAPSHOT',
+    reach: { state: 'IN_DRAFT', versionNumber: null, draftVersionNumber: 2, classes: [] },
+    wrapperSql: 'SELECT "trial_id", "title", "phase", "status" FROM ${SNAPSHOT}',
+  } as Dataset & { repositoryId: string },
+}
+
+/** The run summary a stored demo profile carries (J3-F10): the seminar files hold no empty column. */
+function demoRun(rowCount: number, elapsedMs: number): ProfileRunSummary {
+  return { rowCount, elapsedMs, profiledAt: '2026-09-01T09:30:00Z', excluded: [], errors: [] }
 }
 
 /**
@@ -132,7 +224,7 @@ export const DEMO_DATASETS: Record<string, Dataset & { repositoryId: string; wra
 export const DEMO_PROFILES: Record<string, DatasetProfiles> = {
   [DEMO_DATASET.acm]: {
     datasetId: DEMO_DATASET.acm,
-    groups: [{ subject: 'SNAPSHOT', classIri: null, keyEvidence: true, columns: [
+    groups: [{ subject: 'SNAPSHOT', classIri: null, keyEvidence: true, run: demoRun(40, 1380), columns: [
     {"columnName": "paper_id", "columnIndex": 0, "sourceType": "VARCHAR", "cardinality": 20, "entropy": 4.3219, "uniqueness": 0.5, "incompleteness": 0.0, "frequencyAvg": 2.0, "frequencyMin": 2, "frequencyMax": 2, "frequencySd": 0.0, "frequencyIqr": 0.0, "valPctMin": 0.05, "valPctMax": 0.05, "valPctStd": 0.0, "constancy": 0.05, "lenMaxWord": 6, "lenMinWord": 6, "lenAvgWord": 6.0, "numberWords": 40, "wordsCntMax": 1, "wordsCntMin": 1, "wordsCntAvg": 1.0, "wordsCntSd": 0.0, "firstWord": "acm001", "lastWord": "acm020", "emptyColumn": false, "binaryColumn": false, "commonValues": ["acm001", "acm002", "acm003", "acm004", "acm005", "acm006", "acm007", "acm008", "acm009", "acm010"], "commonValuesSoundex": []},
     {"columnName": "title", "columnIndex": 1, "sourceType": "VARCHAR", "cardinality": 20, "entropy": 4.3219, "uniqueness": 0.5, "incompleteness": 0.0, "frequencyAvg": 2.0, "frequencyMin": 2, "frequencyMax": 2, "frequencySd": 0.0, "frequencyIqr": 0.0, "valPctMin": 0.05, "valPctMax": 0.05, "valPctStd": 0.0, "constancy": 0.05, "lenMaxWord": 17, "lenMinWord": 1, "lenAvgWord": 7.0524, "numberWords": 248, "wordsCntMax": 7, "wordsCntMin": 5, "wordsCntAvg": 6.2, "wordsCntSd": 0.6, "firstWord": "approximate entity matching with probabilistic models", "lastWord": "towards explainable knowledge graph embeddings", "emptyColumn": false, "binaryColumn": false, "commonValues": ["approximate entity matching with probabilistic models", "automatic wrapper generation for semi-structured sources", "constraint-driven data quality assessment in data lakes", "declarative data integration with denial constraints", "deep learning for multi-source entity resolution", "efficient sparql query optimisation via cost models", "federated query processing over heterogeneous rdf graphs", "global-as-view mediation for semantic data sources", "knowledge base construction from web tables", "knowledge graph completion with path-based reasoning"], "commonValuesSoundex": []},
     {"columnName": "year", "columnIndex": 2, "sourceType": "BIGINT", "cardinality": 5, "entropy": 2.261, "uniqueness": 0.125, "incompleteness": 0.0, "frequencyAvg": 8.0, "frequencyMin": 4, "frequencyMax": 10, "frequencySd": 2.1909, "frequencyIqr": 0.05, "valPctMin": 0.1, "valPctMax": 0.25, "valPctStd": 0.0548, "constancy": 0.25, "lenMaxWord": 4, "lenMinWord": 4, "lenAvgWord": 4.0, "numberWords": 40, "wordsCntMax": 1, "wordsCntMin": 1, "wordsCntAvg": 1.0, "wordsCntSd": 0.0, "firstWord": "2020", "lastWord": "2024", "emptyColumn": false, "binaryColumn": false, "commonValues": ["2022", "2023", "2021", "2024", "2020"], "commonValuesSoundex": []},
@@ -142,7 +234,7 @@ export const DEMO_PROFILES: Record<string, DatasetProfiles> = {
   },
   [DEMO_DATASET.semantic]: {
     datasetId: DEMO_DATASET.semantic,
-    groups: [{ subject: 'SNAPSHOT', classIri: null, keyEvidence: true, columns: [
+    groups: [{ subject: 'SNAPSHOT', classIri: null, keyEvidence: true, run: demoRun(15, 910), columns: [
     {"columnName": "doi", "columnIndex": 0, "sourceType": "VARCHAR", "cardinality": 15, "entropy": 3.9069, "uniqueness": 1.0, "incompleteness": 0.0, "frequencyAvg": 1.0, "frequencyMin": 1, "frequencyMax": 1, "frequencySd": 0.0, "frequencyIqr": 0.0, "valPctMin": 0.0667, "valPctMax": 0.0667, "valPctStd": 0.0, "constancy": 0.0667, "lenMaxWord": 13, "lenMinWord": 13, "lenAvgWord": 13.0, "numberWords": 15, "wordsCntMax": 1, "wordsCntMin": 1, "wordsCntAvg": 1.0, "wordsCntSd": 0.0, "firstWord": "10.1145/ss001", "lastWord": "10.1145/ss015", "emptyColumn": false, "binaryColumn": false, "commonValues": ["10.1145/ss001", "10.1145/ss002", "10.1145/ss003", "10.1145/ss004", "10.1145/ss005", "10.1145/ss006", "10.1145/ss007", "10.1145/ss008", "10.1145/ss009", "10.1145/ss010"], "commonValuesSoundex": []},
     {"columnName": "title", "columnIndex": 1, "sourceType": "VARCHAR", "cardinality": 15, "entropy": 3.9069, "uniqueness": 1.0, "incompleteness": 0.0, "frequencyAvg": 1.0, "frequencyMin": 1, "frequencyMax": 1, "frequencySd": 0.0, "frequencyIqr": 0.0, "valPctMin": 0.0667, "valPctMax": 0.0667, "valPctStd": 0.0, "constancy": 0.0667, "lenMaxWord": 15, "lenMinWord": 1, "lenAvgWord": 7.3818, "numberWords": 92, "wordsCntMax": 8, "wordsCntMin": 5, "wordsCntAvg": 6.1333, "wordsCntSd": 0.8055, "firstWord": "approximate query answering over integrated sources", "lastWord": "scalable sparql querying with adaptive join ordering", "emptyColumn": false, "binaryColumn": false, "commonValues": ["approximate query answering over integrated sources", "benchmark for heterogeneous graph integration systems", "conflict resolution in heterogeneous knowledge bases", "cross-lingual ontology alignment using multilingual embeddings", "data profiling for automated integration", "denial constraint discovery in relational data", "efficient provenance tracking for etl pipelines", "entity alignment across knowledge graphs via structural embeddings", "gav rewriting for incomplete databases", "incremental view maintenance for rdf graphs"], "commonValuesSoundex": []},
     {"columnName": "year", "columnIndex": 2, "sourceType": "BIGINT", "cardinality": 5, "entropy": 2.2566, "uniqueness": 0.3333, "incompleteness": 0.0, "frequencyAvg": 3.0, "frequencyMin": 2, "frequencyMax": 4, "frequencySd": 0.8944, "frequencyIqr": 0.1333, "valPctMin": 0.1333, "valPctMax": 0.2667, "valPctStd": 0.0596, "constancy": 0.2667, "lenMaxWord": 4, "lenMinWord": 4, "lenAvgWord": 4.0, "numberWords": 15, "wordsCntMax": 1, "wordsCntMin": 1, "wordsCntAvg": 1.0, "wordsCntSd": 0.0, "firstWord": "2020", "lastWord": "2024", "emptyColumn": false, "binaryColumn": false, "commonValues": ["2022", "2023", "2021", "2020", "2024"], "commonValuesSoundex": []},
@@ -152,7 +244,7 @@ export const DEMO_PROFILES: Record<string, DatasetProfiles> = {
   },
   [DEMO_DATASET.researchers]: {
     datasetId: DEMO_DATASET.researchers,
-    groups: [{ subject: 'SNAPSHOT', classIri: null, keyEvidence: true, columns: [
+    groups: [{ subject: 'SNAPSHOT', classIri: null, keyEvidence: true, run: demoRun(20, 1120), columns: [
     {"columnName": "researcher_id", "columnIndex": 0, "sourceType": "VARCHAR", "cardinality": 20, "entropy": 4.3219, "uniqueness": 1.0, "incompleteness": 0.0, "frequencyAvg": 1.0, "frequencyMin": 1, "frequencyMax": 1, "frequencySd": 0.0, "frequencyIqr": 0.0, "valPctMin": 0.05, "valPctMax": 0.05, "valPctStd": 0.0, "constancy": 0.05, "lenMaxWord": 4, "lenMinWord": 4, "lenAvgWord": 4.0, "numberWords": 20, "wordsCntMax": 1, "wordsCntMin": 1, "wordsCntAvg": 1.0, "wordsCntSd": 0.0, "firstWord": "r001", "lastWord": "r020", "emptyColumn": false, "binaryColumn": false, "commonValues": ["r001", "r002", "r003", "r004", "r005", "r006", "r007", "r008", "r009", "r010"], "commonValuesSoundex": []},
     {"columnName": "full_name", "columnIndex": 1, "sourceType": "VARCHAR", "cardinality": 20, "entropy": 4.3219, "uniqueness": 1.0, "incompleteness": 0.0, "frequencyAvg": 1.0, "frequencyMin": 1, "frequencyMax": 1, "frequencySd": 0.0, "frequencyIqr": 0.0, "valPctMin": 0.05, "valPctMax": 0.05, "valPctStd": 0.0, "constancy": 0.05, "lenMaxWord": 9, "lenMinWord": 3, "lenAvgWord": 5.325, "numberWords": 40, "wordsCntMax": 2, "wordsCntMin": 2, "wordsCntAvg": 2.0, "wordsCntSd": 0.0, "firstWord": "alex turner", "lastWord": "yuki nakamura", "emptyColumn": false, "binaryColumn": false, "commonValues": ["alex turner", "ana silva", "carlos ruiz", "claire dupont", "david kim", "emma wilson", "fatima al-hassan", "hiroshi tanaka", "isabela fonseca", "james chen"], "commonValuesSoundex": []},
     {"columnName": "affiliation", "columnIndex": 2, "sourceType": "VARCHAR", "cardinality": 14, "entropy": 3.6842, "uniqueness": 0.7, "incompleteness": 0.0, "frequencyAvg": 1.4286, "frequencyMin": 1, "frequencyMax": 3, "frequencySd": 0.6227, "frequencyIqr": 0.05, "valPctMin": 0.05, "valPctMax": 0.15, "valPctStd": 0.0311, "constancy": 0.15, "lenMaxWord": 11, "lenMinWord": 2, "lenAvgWord": 4.7, "numberWords": 29, "wordsCntMax": 3, "wordsCntMin": 1, "wordsCntAvg": 1.45, "wordsCntSd": 0.669, "firstWord": "cmu", "lastWord": "upc", "emptyColumn": false, "binaryColumn": false, "commonValues": ["inesc", "eth zurich", "iit bombay", "oxford", "upc", "cmu", "inria", "kaust", "kth", "mit"], "commonValuesSoundex": []},
@@ -188,6 +280,14 @@ export const DEMO_PREVIEWS: Record<string, { headers: string[]; rows: unknown[][
       ['R002', 'James Chen', 'MIT', 'USA', 24],
       ['R003', 'Ana Silva', 'INESC', 'Portugal', 12],
       ['R004', 'Luca Rossi', 'Politecnico di Milano', 'Italy', 9],
+    ],
+  },
+  [DEMO_DATASET.trials]: {
+    headers: ['trial_id', 'title', 'phase', 'status'],
+    rows: [
+      ['CT-001', 'Early mobilisation after hip surgery', 'III', 'Recruiting'],
+      ['CT-002', 'Low-dose aspirin in pre-eclampsia', 'II', 'Completed'],
+      ['CT-003', 'Telemonitoring for heart failure', 'III', 'Active'],
     ],
   },
 }
@@ -296,14 +396,51 @@ export const DEMO_MODEL_BUNDLE: IntegrationModelBundle = {
 
 export const DEMO_SCHEMA_VERSIONS: SchemaVersion[] = [
   {
-    id: 'v1', versionNumber: 1, status: 'HISTORICAL',
-    createdAt: '2026-07-02T09:35:00Z', createdBy: 'demo',
+    id: 'v1', projectId: DEMO_PROJECT_ID, versionNumber: 1, status: 'HISTORICAL',
+    createdAt: '2026-07-02T09:35:00Z', createdBy: 'demo', createdByName: 'Demo User',
     promotedAt: '2026-07-02T09:36:00Z', notes: 'Initial integration: ACM + Semantic Scholar → IPaper.',
+    canRollBack: true,
   },
   {
-    id: 'v2', versionNumber: 2, status: 'ACTIVE',
-    createdAt: '2026-07-10T15:58:00Z', createdBy: 'demo',
+    id: 'v2', projectId: DEMO_PROJECT_ID, versionNumber: 2, status: 'ACTIVE',
+    createdAt: '2026-07-10T15:58:00Z', createdBy: 'demo', createdByName: 'Demo User',
     promotedAt: '2026-07-10T16:02:00Z', notes: 'Added Researcher Profiles — Int_researchers joined via hasAuthor.',
+    canRollBack: false,
+  },
+]
+
+/**
+ * The viewer project's model and versions: its one source enrolled and integrated on its own, its
+ * first schema promoted and a second draft waiting, so the Versions page has a Promote to
+ * disable and the alignment stage has sources to show.
+ */
+export const DEMO_VIEWER_MODEL_BUNDLE: IntegrationModelBundle = {
+  model: {
+    id: 'model-demo-2',
+    projectId: DEMO_VIEWER_PROJECT_ID,
+    createdAt: '2026-07-03T10:05:00Z',
+    updatedAt: '2026-07-04T11:00:00Z',
+    activeIntegrationRunId: null,
+    rebuildRequired: false,
+  },
+  sources: [
+    { id: 'msrc-trials', datasetId: DEMO_DATASET.trials, classIri: sourceClassIri(DEMO_DATASET.trials, 'trials'), wrapperSql: DEMO_DATASETS[DEMO_DATASET.trials].wrapperSql ?? null },
+  ],
+  mappings: [],
+  constraints: [],
+  integratedDatasetIds: [],
+}
+
+export const DEMO_VIEWER_SCHEMA_VERSIONS: SchemaVersion[] = [
+  {
+    id: 'vt1', projectId: DEMO_VIEWER_PROJECT_ID, versionNumber: 1, status: 'ACTIVE',
+    createdAt: '2026-07-03T11:00:00Z', createdBy: 'u-marta', createdByName: 'Marta Ruiz',
+    promotedAt: '2026-07-03T11:02:00Z', notes: 'Trial Registry on its own.', canRollBack: false,
+  },
+  {
+    id: 'vt2', projectId: DEMO_VIEWER_PROJECT_ID, versionNumber: 2, status: 'DRAFT',
+    createdAt: '2026-07-04T11:00:00Z', createdBy: 'u-marta', createdByName: 'Marta Ruiz',
+    promotedAt: null, notes: 'Trial status values normalised.', canRollBack: false,
   },
 ]
 
@@ -322,6 +459,20 @@ export const DEMO_SCHEMA_DIFF: SchemaDiff = {
 
 // ── Data products ──────────────────────────────────────────────────────────────
 
+/**
+ * What a demo product's build read (UI Tier D6): every demo source is an uploaded file, so each is a
+ * lake copy taken a day before the build — and the planner never runs out of budget on these joins.
+ */
+function demoBuild(builtAt: string, datasets: ReadonlyArray<readonly [id: string, name: string]>): DataProduct['build'] {
+  const taken = new Date(Date.parse(builtAt) - 86_400_000).toISOString().replace('.000Z', 'Z')
+  return {
+    planning: { degraded: false, degradation: 'NONE', tripped: null, productions: 42, budget: 100_000 },
+    leaves: datasets.map(([datasetId, datasetName]) => ({
+      datasetId, datasetName, repositoryName: 'seminar-files', read: 'COPY', snapshotId: `snap-${datasetId}`, copyAt: taken, reason: null,
+    })),
+  }
+}
+
 export const DEMO_PRODUCTS: DataProduct[] = [
   {
     id: 'prod-demo-1',
@@ -336,6 +487,7 @@ export const DEMO_PRODUCTS: DataProduct[] = [
     materializedAt: '2026-07-11T08:00:00Z',
     lastError: null,
     createdBy: 'demo',
+    build: demoBuild('2026-07-11T08:00:00Z', [[DEMO_DATASET.acm, 'acm_papers.csv'], [DEMO_DATASET.semantic, 'semantic_papers.json'], [DEMO_DATASET.researchers, 'researchers.json']]),
   } as DataProduct,
   {
     id: 'prod-demo-2',
@@ -350,6 +502,7 @@ export const DEMO_PRODUCTS: DataProduct[] = [
     materializedAt: '2026-07-11T08:05:00Z',
     lastError: null,
     createdBy: 'demo',
+    build: demoBuild('2026-07-11T08:05:00Z', [[DEMO_DATASET.acm, 'acm_papers.csv'], [DEMO_DATASET.researchers, 'researchers.json']]),
   } as DataProduct,
 ]
 

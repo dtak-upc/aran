@@ -2,6 +2,8 @@ package edu.upc.dtak.aran.app.e2e;
 
 import edu.upc.dtak.aran.app.BaseIntegrationTest;
 import edu.upc.dtak.aran.app.JwtTestHelper;
+import edu.upc.dtak.aran.app.testsupport.OperatorResults;
+import edu.upc.dtak.aran.app.testsupport.SourceGraphs;
 import edu.upc.dtak.aran.core.domain.AuditedActor;
 import edu.upc.dtak.aran.core.domain.DataRepositoryRepository;
 import edu.upc.dtak.aran.core.domain.Dataset;
@@ -17,6 +19,7 @@ import edu.upc.dtak.aran.core.domain.Membership;
 import edu.upc.dtak.aran.core.domain.ModelSource;
 import edu.upc.dtak.aran.core.domain.Project;
 import edu.upc.dtak.aran.core.domain.ProjectMember;
+import edu.upc.dtak.aran.core.domain.ProjectRole;
 import edu.upc.dtak.aran.core.domain.ProjectRepository;
 import edu.upc.dtak.aran.core.domain.RelationalDatabaseRepository;
 import edu.upc.dtak.aran.core.domain.Tenant;
@@ -36,7 +39,6 @@ import edu.upc.dtak.aran.operators.queryengine.MappingCatalog;
 import edu.upc.dtak.aran.operators.queryengine.MappingCatalogOperator;
 import edu.upc.dtak.aran.operators.queryengine.QueryEngineOperator;
 import edu.upc.dtak.aran.operators.schemaintegration.SchemaIntegrationOperator;
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -50,9 +52,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import org.apache.jena.rdf.model.Model;
-import org.apache.jena.rdf.model.Resource;
-import org.apache.jena.vocabulary.RDF;
-import org.apache.jena.vocabulary.RDFS;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -65,6 +64,11 @@ import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.testcontainers.containers.PostgreSQLContainer;
 
+import static edu.upc.dtak.aran.app.testsupport.OperatorResults.planShapeOf;
+import static edu.upc.dtak.aran.app.testsupport.OperatorResults.rowsOf;
+import static edu.upc.dtak.aran.app.testsupport.SourceGraphs.propertyIriOf;
+import static edu.upc.dtak.aran.app.testsupport.SourceGraphs.propertyNamed;
+import static edu.upc.dtak.aran.app.testsupport.SourceGraphs.wrapperSqlOf;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assumptions.assumeFalse;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -139,11 +143,6 @@ class FederatedRelationalBootstrapIT extends BaseIntegrationTest {
                 public Driver loadDriver(String engine) throws Exception {
                     return DriverManager.getDriver(SOURCE.getJdbcUrl());
                 }
-
-                @Override
-                public void unloadDriver(String engine) {
-                    // Nothing sandboxed to release.
-                }
             };
         }
     }
@@ -213,7 +212,7 @@ class FederatedRelationalBootstrapIT extends BaseIntegrationTest {
         project = projects.save(ctx, new Project(
                 UUID.randomUUID(), tenantId, "Federated-" + suffix, "", userId, Instant.now()));
         projects.addMember(ctx, new ProjectMember(
-                UUID.randomUUID(), project.id(), userId, Instant.now()));
+                UUID.randomUUID(), project.id(), userId, Instant.now(), ProjectRole.ADMIN));
         repository = (RelationalDatabaseRepository) repositories.save(ctx,
                 new RelationalDatabaseRepository(
                         UUID.randomUUID(), project.id(), tenantId, "customer-" + suffix, "",
@@ -253,7 +252,7 @@ class FederatedRelationalBootstrapIT extends BaseIntegrationTest {
 
         // ── 3. compile + promote. The join alignment is what mints integrated classes at all —
         //       source-kind-agnostic, and the same shape SourcesToOqlEndToEndTest uses on files.
-        OperatorResult compiled = integration.execute(new OperatorRequest(
+        OperatorResult compiled = integration.execute(projectRequest(
                 ctx.value(), userId, "compile", Map.of(
                         "sourceDatasetIds",
                         om.writeValueAsString(List.of(venue.id().toString(), concert.id().toString())),
@@ -266,10 +265,10 @@ class FederatedRelationalBootstrapIT extends BaseIntegrationTest {
         assertThat(compiled.success())
                 .as("compile: %s / %s", compiled.errorCode(), compiled.errorMessage())
                 .isTrue();
-        graphStore.promote(ctx, UUID.fromString(compiled.data().get("draftVersionId")),
+        graphStore.promote(ctx, project.id(), UUID.fromString(compiled.data().get("draftVersionId")),
                 new AuditedActor(userId));
 
-        MappingCatalog catalog = catalogOperator.getCatalog(ctx);
+        MappingCatalog catalog = catalogOperator.getCatalog(ctx, project.id());
         MappingCatalog.JoinProperty edge = catalog.joinProperties().stream()
                 .filter(j -> Names.localName(j.iri()).equals("atVenue")).findFirst()
                 .orElseThrow(() -> new AssertionError("no atVenue edge; catalog has "
@@ -413,7 +412,7 @@ class FederatedRelationalBootstrapIT extends BaseIntegrationTest {
         assertThat(bootstrap(venue).success()).isTrue();
 
         // A join alignment is what mints integrated classes (see the first test).
-        OperatorResult compiled = integration.execute(new OperatorRequest(
+        OperatorResult compiled = integration.execute(projectRequest(
                 ctx.value(), userId, "compile", Map.of(
                         "sourceDatasetIds",
                         om.writeValueAsString(List.of(gig.id().toString(), venue.id().toString())),
@@ -426,10 +425,10 @@ class FederatedRelationalBootstrapIT extends BaseIntegrationTest {
         assertThat(compiled.success())
                 .as("compile: %s / %s", compiled.errorCode(), compiled.errorMessage())
                 .isTrue();
-        graphStore.promote(ctx, UUID.fromString(compiled.data().get("draftVersionId")),
+        graphStore.promote(ctx, project.id(), UUID.fromString(compiled.data().get("draftVersionId")),
                 new AuditedActor(userId));
 
-        MappingCatalog catalog = catalogOperator.getCatalog(ctx);
+        MappingCatalog catalog = catalogOperator.getCatalog(ctx, project.id());
         MappingCatalog.JoinProperty edge = catalog.joinProperties().stream()
                 .filter(j -> Names.localName(j.iri()).equals("playsAt")).findFirst()
                 .orElseThrow(() -> new AssertionError("no playsAt edge"));
@@ -541,8 +540,7 @@ class FederatedRelationalBootstrapIT extends BaseIntegrationTest {
     }
 
     private Model sourceGraphOf(Dataset dataset) {
-        return graphStore.query(ctx, "CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <urn:aran:source:"
-                + dataset.id() + "> { ?s ?p ?o } }");
+        return SourceGraphs.sourceGraphOf(graphStore, ctx, dataset.id());
     }
 
     private static void execOnSource(String sql) throws Exception {
@@ -554,65 +552,14 @@ class FederatedRelationalBootstrapIT extends BaseIntegrationTest {
     }
 
     private OperatorResult runOql(String oql) {
-        OperatorResult result = queryEngine.execute(
-                new OperatorRequest(ctx.value(), userId, "run-oql", Map.of("oql", oql)));
-        assertThat(result.success())
-                .as("run-oql (%s): %s / %s", oql, result.errorCode(), result.errorMessage())
-                .isTrue();
-        return result;
+        return OperatorResults.runOql(queryEngine, ctx, userId, project.id(), oql);
     }
 
-    private String planShapeOf(OperatorResult result) throws Exception {
-        return om.readTree(result.data().get("result")).get("planShapeText").asText();
-    }
-
-    private List<List<String>> rowsOf(OperatorResult result) throws Exception {
-        JsonNode payload = om.readTree(result.data().get("result"));
-        List<List<String>> rows = new java.util.ArrayList<>();
-        for (JsonNode row : payload.get("rows")) {
-            List<String> cells = new java.util.ArrayList<>();
-            for (JsonNode cell : row) {
-                cells.add(cell.asText());
-            }
-            rows.add(cells);
-        }
-        return rows;
-    }
-
-    private static String wrapperSqlOf(Model source) {
-        return source.listObjectsOfProperty(source.createProperty(
-                        "http://www.essi.upc.edu/DTIM/NextiaDI/wrapperSql"))
-                .toList().stream()
-                .map(node -> node.asLiteral().getString())
-                .findFirst()
-                .orElseThrow(() -> new AssertionError("no nx:wrapperSql on the source graph"));
-    }
-
-    /**
-     * The source-property IRI for a column, read off the bootstrapped graph rather than rebuilt
-     * from {@code BootstrapEngine}'s minting rule — which is package-private, and which a test
-     * re-spelling would silently stop tracking.
-     */
-    private static String propertyIriOf(Model source, String column) {
-        return source.listResourcesWithProperty(RDFS.label, column)
-                .filterKeep(r -> source.contains(r, RDF.type, RDF.Property))
-                .toList().stream()
-                .map(Resource::getURI)
-                .findFirst()
-                .orElseThrow(() -> new AssertionError("no source property for column " + column));
-    }
-
-    /**
-     * The integrated property backing a source column, as OQL must spell it. {@code columnMap}
-     * maps integrated-property IRI → <em>source-property</em> IRI (not the physical name), so the
-     * match is on the value's local name.
-     */
-    private static String propertyNamed(MappingCatalog.IntegratedClass cls, String column) {
-        return cls.sources().stream()
-                .flatMap(sv -> sv.columnMap().entrySet().stream())
-                .filter(e -> Names.localName(e.getValue()).equalsIgnoreCase(column))
-                .map(e -> Names.localName(e.getKey()))
-                .findFirst()
-                .orElseThrow(() -> new AssertionError("no integrated property for column " + column));
+    /** A request in this test's project: every engine and compile call names the project it reads. */
+    private OperatorRequest projectRequest(String tenantId, @org.jspecify.annotations.Nullable UUID userId,
+                                           String operation, Map<String, String> parameters) {
+        Map<String, String> withProject = new java.util.HashMap<>(parameters);
+        withProject.put("projectId", project.id().toString());
+        return new OperatorRequest(tenantId, userId, operation, withProject);
     }
 }

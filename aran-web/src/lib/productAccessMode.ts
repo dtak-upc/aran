@@ -17,17 +17,17 @@ export function accessModeOf(p: DataProduct): ProductAccessMode {
  * What each mode gives and gives up, in the words every screen uses (J6-F2). "Always fresh"
  * was false: a virtual read recomputes from whatever the active schema points at, which for an
  * upload is the file as of its last upload or refresh. What a virtual product gives up is named
- * too — the Iceberg catalog serves MATERIALIZED products only, and a query a schema change breaks
- * leaves the product READY with failing reads. An agent read takes its row limit like any other
- * product's (the MCP tool clamps it to 500), so the row cap is not a virtual-mode cost.
+ * too — the Iceberg catalog serves MATERIALIZED products only, and a promote that breaks its query
+ * turns it FAILED (C1, J6-F12). An agent read takes its row limit like any other product's (the MCP
+ * tool clamps it to 500), so the row cap is not a virtual-mode cost.
  */
 export const ACCESS_MODE_COPY: Record<
   ProductAccessMode,
   { label: string; title: string; choice: string; previewHeader: string; rowFreshness?: string }
 > = {
   MATERIALIZED: {
-    label: 'Snapshot',
-    title: 'Snapshot — computed once, served until refreshed',
+    label: 'Materialized',
+    title: 'Materialized — computed once, served until refreshed',
     choice: 'computed once to a snapshot; as fresh as its last refresh',
     previewHeader: 'materialized snapshot',
   },
@@ -59,8 +59,8 @@ export function productDefinitionNote(
       `Virtual — defined against schema ${definedLabel}; every read re-plans this OQL under ` +
       `${active} and recomputes it from the sources that schema points at: live sources as ` +
       'they are now, uploaded ones as of their last upload or refresh. It has no snapshot and ' +
-      'is not served over Iceberg, and it stays READY if a schema change breaks its query — ' +
-      'reads then fail with an error.'
+      'is not served over Iceberg. A promote that breaks its query turns it FAILED with the ' +
+      'reason, until a later schema resolves it again.'
     );
   }
   return (
@@ -69,4 +69,36 @@ export function productDefinitionNote(
     'new product. Over a federated dataset a refresh reads the source live, or its lake copy ' +
     'when that copy has an interval refresh and is fresh enough for the planner to serve it.'
   );
+}
+
+/**
+ * How a FAILED product's failure is worded, by mode (review of C1). A MATERIALIZED product fails a
+ * build: it keeps serving the snapshot it had, and a successful refresh clears the failure. A
+ * VIRTUAL product is never built — the only thing that fails it is a promote whose schema its query
+ * no longer resolves against (`DataProductService.recheckVirtualProducts`, J6-F12), after which
+ * every read of it fails and the agent sidecar hides it. "Materialization" and "refresh" are words
+ * that mode has no use for: it has no Refresh button and the backend refuses to materialize it.
+ */
+export interface ProductFailureCopy {
+  /** What leads the stored reason, under the products list's row and on the product's page. */
+  lead: string;
+  /** What a reader can do about it. */
+  waysOut: string;
+}
+
+export function productFailureCopy(p: DataProduct): ProductFailureCopy {
+  if (accessModeOf(p) === 'VIRTUAL') {
+    return {
+      lead: 'Not readable: ',
+      waysOut:
+        'Open its definition in the workbench, fix the query and save it as a new product, or ' +
+        'promote a schema it resolves against — it becomes readable again by itself.',
+    };
+  }
+  return {
+    lead: 'Last materialization failed: ',
+    waysOut: p.snapshotId
+      ? 'JDBC and Iceberg keep serving its last snapshot; a successful refresh replaces it.'
+      : 'It has no snapshot yet; build it to make its first.',
+  };
 }

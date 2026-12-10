@@ -6,15 +6,16 @@
 # was neither selected nor applied to it.
 #
 # Ruff resolves configuration by walking up from each file, so a single file here covers
-# all three trees and there is no second copy to drift. aran-lake's pyproject keeps its
-# mypy and pytest sections; its [tool.ruff] block was removed in favour of this.
+# every Python tree — aran-lake, freyja, aran-client, aran-mcp and tests/ — and there is no
+# second copy to drift. aran-lake's pyproject keeps its mypy and pytest sections; its
+# [tool.ruff] block was removed in favour of this.
 line-length = 100
 target-version = "py312"
 
 # First-party roots, so isort groups imports the same way it did when this config lived
 # in aran-lake/pyproject.toml. Paths resolve relative to this file, not the working
 # directory, so `ruff check .` gives identical results from the repo root or from any
-# service directory — which matters because CI runs it from aran-lake.
+# service directory. validate.sh, and so CI, runs it from the repo root.
 src = ["aran-lake/src", "aran-lake/tests", "freyja", "aran-client"]
 
 [lint]

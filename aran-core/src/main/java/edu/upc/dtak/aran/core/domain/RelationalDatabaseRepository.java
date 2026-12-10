@@ -60,4 +60,14 @@ public record RelationalDatabaseRepository(
     public RepositoryType type() {
         return RepositoryType.RELATIONAL_DB;
     }
+
+    /** Redacts the password; the default record {@code toString} would print it in clear text. */
+    @Override
+    public String toString() {
+        return "RelationalDatabaseRepository[id=" + id + ", projectId=" + projectId
+                + ", tenantId=" + tenantId + ", name=" + name + ", description=" + description
+                + ", engine=" + engine + ", host=" + host + ", port=" + port + ", database=" + database
+                + ", username=" + username + ", password=***, schema=" + schema
+                + ", federated=" + federated + ']';
+    }
 }

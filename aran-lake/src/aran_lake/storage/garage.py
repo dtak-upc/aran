@@ -24,7 +24,7 @@ v0.2 changes vs v0.1
 
 * ``profile_blob_key`` is removed (Profile is no longer a lake concern).
 * New ``upload_file`` helper for streaming a local file → S3 (used by the
-  materialize handler which writes COPY output to /tmp first).
+  import handler, which writes its parquet to a local scratch file first).
 """
 from __future__ import annotations
 
@@ -71,12 +71,9 @@ def snapshot_object_key(tenant_id: UUID, dataset_id: UUID, content_hash: str) ->
     Deterministic key for a snapshot. Content-hashed so identical uploads
     deduplicate naturally at the storage layer.
 
-    Note: extension is always ``.parquet`` for materialized snapshots, but
-    direct uploads of CSV/JSON/Excel keep their original bytes under the
-    same .parquet suffix — the suffix is convention only; the authoritative
-    format is ``snapshot.content_type``. We don't vary the extension by
-    format because the content_type is the source of truth and the key
-    only needs to be unique + content-addressed.
+    The suffix is ``.bin`` whatever the format: the authoritative format is
+    ``snapshot.content_type``, and the key only needs to be unique and
+    content-addressed, so it does not vary by format.
     """
     return f"{tenant_id}/{_SNAPSHOTS_PREFIX}/{dataset_id}/{content_hash}.bin"
 
@@ -103,8 +100,8 @@ def is_tenant_owned_key(key: str, tenant_id: UUID) -> bool:
 class ObjectStore:
     """
     Wraps the boto3 S3 client with the lake's tenancy and naming
-    conventions. One instance is created per process and shared across
-    requests — boto3 clients are thread-safe.
+    conventions. An instance is built per request (and per import job),
+    not shared across them.
     """
 
     def __init__(self, settings: Settings) -> None:
@@ -176,26 +173,22 @@ class ObjectStore:
             headers={"Content-Type": content_type},
         )
 
-    async def presign_get(
-        self, *, object_key: str, ttl_seconds: int | None = None,
-    ) -> PresignedDownload:
+    async def presign_get(self, *, object_key: str) -> PresignedDownload:
         """
-        Mint a presigned GET URL for the given object. TTL defaults to the
+        Mint a presigned GET URL for the given object. TTL is the
         configured ``download_presign_ttl_seconds`` (shorter than the
-        upload default — a download URL is more sensitive because it
+        upload one — a download URL is more sensitive because it
         directly exposes data).
         """
-        effective_ttl = ttl_seconds if ttl_seconds is not None else self._download_presign_ttl
-
         def _sign() -> str:
             return self._client.generate_presigned_url(
                 "get_object",
                 Params={"Bucket": self._bucket, "Key": object_key},
-                ExpiresIn=effective_ttl,
+                ExpiresIn=self._download_presign_ttl,
             )
 
         url = await asyncio.to_thread(_sign)
-        expires = datetime.now(UTC) + timedelta(seconds=effective_ttl)
+        expires = datetime.now(UTC) + timedelta(seconds=self._download_presign_ttl)
         return PresignedDownload(url=url, object_key=object_key, expires_at=expires)
 
     # --- mutation ---
@@ -220,12 +213,11 @@ class ObjectStore:
     ) -> None:
         """
         Stream a local file to S3 with multipart for large files. Used by
-        the materialize handler which writes DuckDB COPY output to /tmp
-        first, then ships it to S3.
+        the import handler, which writes its pyarrow parquet output to a
+        local scratch file first, then ships it to S3.
 
         Bytes briefly traverse the worker container, which is acceptable
-        for internal materialize operations (the worker is the originator
-        of the materialization request, not a user-facing path).
+        here: the worker produced them itself, on no user-facing path.
         """
         from boto3.s3.transfer import TransferConfig
         cfg = TransferConfig(
@@ -273,7 +265,7 @@ class ObjectStore:
 def sha256_of_file(path: str, *, chunk_size: int = 1024 * 1024) -> tuple[str, int]:
     """
     Stream a local file through SHA-256 and return ``(hexdigest, size_bytes)``.
-    Used by the materialize handler to hash the COPY output before upload.
+    Used by the import handler to hash its parquet output before upload.
     """
     h = hashlib.sha256()
     size = 0

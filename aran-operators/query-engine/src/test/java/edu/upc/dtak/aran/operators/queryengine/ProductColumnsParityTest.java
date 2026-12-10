@@ -68,7 +68,20 @@ class ProductColumnsParityTest {
                 + "GROUP BY Paper.title");
     }
 
-    private static void assertParity(String oql) throws Exception {
+    /**
+     * The product of the most natural first query. Its columns used to be the full property IRIs,
+     * so a JDBC client had to write {@code SELECT "http://…/title" FROM products.…} and a CSV
+     * export or an Iceberg reader got IRI headers.
+     */
+    @Test
+    @DisplayName("a product defined from SELECT * FROM one class records the properties' local names, "
+            + "VIRTUAL and MATERIALIZED alike")
+    void loneStarProductRecordsLocalNames() throws Exception {
+        assertThat(assertParity("SELECT * FROM Paper")).containsExactly("rating", "title", "year");
+    }
+
+    /** Asserts the two paths agree and returns the column names they agree on. */
+    private static List<String> assertParity(String oql) throws Exception {
         RelNode logical = new OqlPlanner(catalog()).lower(OqlParser.parse(oql));
         RelNode optimized = PlanExecutor.optimize(logical);
 
@@ -103,6 +116,7 @@ class ProductColumnsParityTest {
                     .as("jdbcType must match per column: %s", materializedColumns)
                     .containsExactlyElementsOf(
                             materializedColumns.stream().map(ProductColumn::jdbcType).toList());
+            return materializedColumns.stream().map(ProductColumn::name).toList();
         } finally {
             Files.deleteIfExists(fixture);
             Files.deleteIfExists(target);

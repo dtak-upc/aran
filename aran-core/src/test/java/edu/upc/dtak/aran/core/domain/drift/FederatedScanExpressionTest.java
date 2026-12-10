@@ -46,7 +46,7 @@ class FederatedScanExpressionTest {
                 "CREATE OR REPLACE TEMPORARY SECRET aran_pg_0f1e2d3c4b5a69788796a5b4c3d2e1f0"
                         + " (TYPE postgres, HOST 'db.example.org', PORT 5432, DATABASE 'research',"
                         + " USER 'aran', PASSWORD 's3cret')",
-                "ATTACH IF NOT EXISTS '' AS aran_attach_0f1e2d3c4b5a69788796a5b4c3d2e1f0"
+                "ATTACH IF NOT EXISTS 'connect_timeout=10' AS aran_attach_0f1e2d3c4b5a69788796a5b4c3d2e1f0"
                         + " (TYPE postgres, SECRET aran_pg_0f1e2d3c4b5a69788796a5b4c3d2e1f0, READ_ONLY)");
     }
 
@@ -85,7 +85,6 @@ class FederatedScanExpressionTest {
     @DisplayName("an engine with no federated scanner yields null rather than a broken expression")
     void unsupportedEngine() {
         assertThat(FederatedScanExpression.forRepository(repo("ORACLE", "p"), "t")).isNull();
-        assertThat(FederatedScanExpression.extensionFor("ORACLE")).isNull();
     }
 
     @Test
@@ -105,10 +104,11 @@ class FederatedScanExpressionTest {
     @Test
     @DisplayName("the extension names match what the scans install")
     void extensionNames() {
-        assertThat(FederatedScanExpression.extensionFor("POSTGRESQL")).isEqualTo("postgres");
-        assertThat(FederatedScanExpression.extensionFor("MYSQL")).isEqualTo("mysql");
-        assertThat(FederatedScanExpression.extensionFor("MARIADB")).isEqualTo("mysql");
+        assertThat(FederatedScanExpression.forRepository(repo("POSTGRESQL", "p"), "t").extension())
+                .isEqualTo("postgres");
         assertThat(FederatedScanExpression.forRepository(repo("MYSQL", "p"), "t").extension())
+                .isEqualTo("mysql");
+        assertThat(FederatedScanExpression.forRepository(repo("MARIADB", "p"), "t").extension())
                 .isEqualTo("mysql");
     }
 }

@@ -2,14 +2,22 @@ import { test, expect } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { SPEC_IDS, tenantIdFor, userIdFor, usernameFor, REALM } from '../stack/specUsers';
+import {
+  SECOND_PEOPLE, SPEC_IDS, secondPersonIdFor, secondUsernameFor, tenantIdFor, userIdFor, usernameFor, REALM,
+} from '../stack/specUsers';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 
-test('there are exactly 23 spec identities and they are unique', () => {
-  expect(SPEC_IDS).toHaveLength(23);
-  expect(new Set(SPEC_IDS.map(tenantIdFor)).size).toBe(23);
-  expect(new Set(SPEC_IDS.map(userIdFor)).size).toBe(23);
+test('there are exactly 29 spec identities and they are unique', () => {
+  expect(SPEC_IDS).toHaveLength(29);
+  expect(new Set(SPEC_IDS.map(tenantIdFor)).size).toBe(29);
+  expect(new Set(SPEC_IDS.map(userIdFor)).size).toBe(29);
+});
+
+test('each second person is a distinct user in its spec\'s tenant', () => {
+  const ids = [...SPEC_IDS.map(userIdFor), ...SECOND_PEOPLE.map(secondPersonIdFor)];
+  expect(new Set(ids).size).toBe(ids.length);
+  for (const id of SECOND_PEOPLE) expect(SPEC_IDS).toContain(id);
 });
 
 test('ids are well-formed UUIDs', () => {
@@ -33,8 +41,9 @@ test('the generated realm carries every user, with the e2e redirect URI', () => 
   // JIT provisioning creates a second app_user row with no membership.
   const specUsers = realm.users.filter((u: { serviceAccountClientId?: string }) => !u.serviceAccountClientId);
   for (const u of specUsers) {
-    const specId = u.username.replace(/^e2e-/, '');
-    expect(u.id).toBe(userIdFor(specId));
+    const member = /^e2e-(.+)-member$/.exec(u.username);
+    const specId = member ? member[1] : u.username.replace(/^e2e-/, '');
+    expect(u.id).toBe(member ? secondPersonIdFor(specId as (typeof SECOND_PEOPLE)[number]) : userIdFor(specId));
     expect(u.attributes.tenant_id).toEqual([tenantIdFor(specId)]);
   }
 
@@ -73,7 +82,12 @@ test('the realm has exactly one user per spec id, no more and no fewer', () => {
   );
   const specUsers = realm.users.filter((u: { serviceAccountClientId?: string }) => !u.serviceAccountClientId);
   const usernames = specUsers.map((u: { username: string }) => u.username);
-  expect(usernames.sort()).toEqual([...SPEC_IDS.map(usernameFor)].sort());
+  expect(usernames.sort()).toEqual([...SPEC_IDS.map(usernameFor), ...SECOND_PEOPLE.map(secondUsernameFor)].sort());
+  // A second person exists to be refused: an owner or a platform admin would read every project.
+  for (const id of SECOND_PEOPLE) {
+    const u = specUsers.find((x: { username: string }) => x.username === secondUsernameFor(id));
+    expect(u.realmRoles).toEqual([]);
+  }
 });
 
 test('the generated seed has exactly one row per spec id in every INSERT block', () => {
@@ -90,9 +104,14 @@ test('the generated seed has exactly one row per spec id in every INSERT block',
     )?.[0];
     expect(statement, `no INSERT INTO ${block} statement found`).toBeDefined();
     // Each row is one parenthesised tuple; the statement has exactly one row
-    // per spec id — never fewer (a missing id) nor more (a stray one).
+    // per spec id — never fewer (a missing id) nor more (a stray one) — and a
+    // user and a membership for each second person besides.
     const rowCount = statement!.match(/^\s*\(/gm)?.length ?? 0;
-    expect(rowCount).toBe(SPEC_IDS.length);
+    const people = block === 'app_user' || block === 'membership' ? SECOND_PEOPLE.length : 0;
+    expect(rowCount).toBe(SPEC_IDS.length + people);
+  }
+  for (const id of SECOND_PEOPLE) {
+    expect(sql).toContain(`('${secondPersonIdFor(id)}', '${tenantIdFor(id)}', 'MEMBER')`);
   }
 });
 

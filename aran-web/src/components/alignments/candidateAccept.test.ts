@@ -6,8 +6,8 @@ const httpError = (status: number, message: string) => Object.assign(new Error(m
 
 describe('refusalOutcome (review UA5) — which refusals a plain retry can fix', () => {
   it('a 4xx is the server\'s answer to this request: not retryable as it is', () => {
-    expect(refusalOutcome(httpError(400, "a join mapping labelled 'join_id_id' already exists"), 'join_id_id'))
-      .toEqual({ state: 'failed', message: "a join mapping labelled 'join_id_id' already exists", retryable: false, sentLabel: 'join_id_id' });
+    expect(refusalOutcome(httpError(400, "a join alignment labeled 'join_id_id' already exists"), 'join_id_id'))
+      .toEqual({ state: 'failed', message: "a join alignment labeled 'join_id_id' already exists", retryable: false, sentLabel: 'join_id_id' });
     expect(refusalOutcome(httpError(409, 'conflict'), 'k').retryable).toBe(false);
   });
 

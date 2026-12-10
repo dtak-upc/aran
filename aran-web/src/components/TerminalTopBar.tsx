@@ -1,6 +1,6 @@
-import React, { useState, useEffect, useMemo } from 'react';
-import { useLocation } from 'react-router-dom';
-import { RefreshCw, Search, ListChecks } from 'lucide-react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { Link, useLocation } from 'react-router-dom';
+import { RefreshCw, Search, ListChecks, Menu as MenuIcon } from 'lucide-react';
 import { StatusDot } from './StatusDot';
 import { CommandPalette } from './CommandPalette';
 import { JobsDrawer } from './JobsDrawer';
@@ -8,21 +8,25 @@ import { useProjectsStore } from '../stores/projectsStore';
 import { useJobsStore } from '../stores/jobsStore';
 import { useJobsPolling } from '../hooks/useJobEvents';
 import { isLive, unseenFailures } from '../lib/jobs';
-import { probeBackendHealth } from '../lib/backendHealth';
-import { INITIAL_SYSTEMS, systemsFromProbes, type SystemRow } from '../lib/diagnostics';
+import { probeBackendHealth, probeIdentity } from '../lib/backendHealth';
+import { INITIAL_SYSTEMS, overallHealth, systemsFromProbes, type SystemRow } from '../lib/diagnostics';
 import { DiagnosticsList } from './DiagnosticsList';
 import { shortcutLabel } from '../lib/commandPalette';
 import { SimulationBadge } from './SimulationBadge';
+import { Popover } from './ui/Popover';
+import { LAYER } from './ui/layers';
+import { crumbsFor } from '../lib/routes';
+import { projectShownName } from '@/lib/projectAccess';
+import { useNavigationStore } from '../stores/navigationStore';
+import { useShellMode } from '../lib/layout';
+import { formatAsOf } from '@/lib/format';
+import { readStored, writeStored } from '@/lib/browserStorage';
 
 /** When the jobs drawer was last opened, so the button flags only failures that are news. */
 const JOBS_SEEN_KEY = 'aran.ui.jobsSeenAt';
 
 function storedJobsSeenAt(): number {
-  try {
-    return Number(localStorage.getItem(JOBS_SEEN_KEY)) || 0;
-  } catch {
-    return 0;
-  }
+  return Number(readStored(JOBS_SEEN_KEY)) || 0;
 }
 
 /**
@@ -39,11 +43,8 @@ const JobsButton: React.FC = () => {
 
   const openDrawer = () => {
     const at = Date.now();
-    try {
-      localStorage.setItem(JOBS_SEEN_KEY, String(at));
-    } catch {
-      // Storage can be unavailable (private mode); the in-memory value still works.
-    }
+    // Storage can be unavailable (private mode); the in-memory value still works.
+    writeStored(JOBS_SEEN_KEY, String(at));
     setSeenAt(at);
     setOpen(true);
   };
@@ -78,8 +79,9 @@ export const JobsButtonView: React.FC<JobsButtonViewProps> = ({ running, newFail
       title={summary ? `Jobs — ${summary}` : 'Jobs: running, failed and recent'}
       className="relative inline-flex items-center gap-1.5 text-[12px] px-2.5 py-1.5 rounded border border-border text-muted-foreground hover:text-foreground hover:border-primary/40 transition-colors"
     >
-      <ListChecks className="w-3.5 h-3.5" />
-      <span>Jobs</span>
+      <ListChecks className="w-3.5 h-3.5" aria-hidden="true" />
+      {/* Below 640 px the word makes way for the other controls; the button keeps its name. */}
+      <span className="max-sm:sr-only">Jobs</span>
       {running > 0 && (
         // Solid primary, not a tint: the count must read at AA contrast in both skins.
         <span data-testid="topbar-jobs-running"
@@ -96,12 +98,11 @@ export const JobsButtonView: React.FC<JobsButtonViewProps> = ({ running, newFail
 };
 
 
-interface TerminalTopBarProps {
-  crumbs?: string[];
-}
-
-export const TerminalTopBar: React.FC<TerminalTopBarProps> = ({ crumbs: customCrumbs }) => {
+export const TerminalTopBar: React.FC = () => {
   const location = useLocation();
+  const mode = useShellMode();
+  const navDrawerOpen = useNavigationStore((s) => s.navDrawerOpen);
+  const setNavDrawerOpen = useNavigationStore((s) => s.setNavDrawerOpen);
   const [showStatusMenu, setShowStatusMenu] = useState(false);
   const [isChecking, setIsChecking] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -125,33 +126,34 @@ export const TerminalTopBar: React.FC<TerminalTopBarProps> = ({ crumbs: customCr
     // a legitimately empty tenant, and loadProjects is a stable zustand action.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeProjectId]);
+  // From the route table (J8-F16): page names, never slugs or ids; the object a page has open by
+  // name; the project only on the pages it scopes; every crumb but the last a link.
+  const objectName = useNavigationStore((s) => s.objectName);
   const crumbs = useMemo(() => {
-    if (customCrumbs && customCrumbs.length > 0) return customCrumbs;
-    const pathParts = location.pathname.split('/').filter(Boolean);
-    const projectName = projects.find((p) => p.id === activeProjectId)?.name;
-    return [
-      ...(projectName ? [projectName] : []),
-      ...(pathParts.length > 0 ? pathParts.map((p) => decodeURIComponent(p).toLowerCase()) : ['home']),
-    ];
-  }, [customCrumbs, location.pathname, projects, activeProjectId]);
+    const active = projects.find((p) => p.id === activeProjectId) ?? null;
+    // With the handle when another project has the name: on the schema pages the crumb is what
+    // says which project a promote or a rollback reaches.
+    const project = active && { id: active.id, name: projectShownName(active, projects) };
+    return crumbsFor(location.pathname, { project, objectName });
+  }, [location.pathname, projects, activeProjectId, objectName]);
+
+  // Aborted when the bar unmounts. A check still in flight would otherwise go on to ask Keycloak
+  // and set state on a bar that is gone — and in a DOM test, send a request the next test is
+  // charged with.
+  const healthAbort = useRef<AbortController | null>(null);
 
   const checkHealth = async () => {
     if (isChecking) return;
+    const signal = healthAbort.current?.signal;
     setIsChecking(true);
 
-    const { api: apiStatus, db: dbStatus } = await probeBackendHealth();
+    const { api: apiStatus, db: dbStatus } = await probeBackendHealth(signal);
+    if (signal?.aborted) return;
 
-    let keycloakStatus: 'operational' | 'outage' = 'outage';
-    try {
-      const response = await fetch('/auth/realms/aran/.well-known/openid-configuration');
-      if (response.ok) {
-        keycloakStatus = 'operational';
-      }
-    } catch (err) {
-      console.warn('Failed to fetch identity provider configuration:', err);
-    }
+    const keycloakStatus = await probeIdentity(signal);
+    if (signal?.aborted) return;
 
-    // The gateway is derived inside systemsFromProbes: both probes travel through the proxy.
+    // The gateway is derived inside systemsFromProbes, from the probes that travel through it.
     setSystems(systemsFromProbes({ api: apiStatus, iam: keycloakStatus, db: dbStatus }));
     setLastChecked(new Date());
 
@@ -164,12 +166,17 @@ export const TerminalTopBar: React.FC<TerminalTopBarProps> = ({ crumbs: customCr
     // unmemoized checkHealth identity "changes") would tear the interval down constantly.
     // Its own re-entrancy guard (`if (isChecking) return`) is what setIsChecking(true)
     // synchronously flips, which is the setState this effect body reaches into.
+    const controller = new AbortController();
+    healthAbort.current = controller;
     // eslint-disable-next-line react-hooks/set-state-in-effect
     void checkHealth();
     const intervalId = setInterval(() => {
       void checkHealth();
     }, 30000);
-    return () => clearInterval(intervalId);
+    return () => {
+      clearInterval(intervalId);
+      controller.abort();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -185,54 +192,62 @@ export const TerminalTopBar: React.FC<TerminalTopBarProps> = ({ crumbs: customCr
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
-  const overallStatus = useMemo(() => {
-    const statuses = systems.map((s) => s.status);
-    if (statuses.every((s) => s === 'unknown')) return 'checking';
-    if (statuses.includes('outage')) {
-      const coreDown = systems.some(
-        (s) => (s.key === 'api' || s.key === 'iam') && s.status === 'outage'
-      );
-      return coreDown ? 'major_outage' : 'partial_outage';
-    }
-    return 'operational';
-  }, [systems]);
-
-  const overallStatusLabel = {
-    checking: 'checking…',
-    major_outage: 'offline',
-    partial_outage: 'degraded',
-    operational: 'online',
-  }[overallStatus];
+  const overall = useMemo(() => overallHealth(systems), [systems]);
+  const overallStatusLabel = overall.label;
 
   const overallStatusDotVariant = {
     checking: 'idle' as const,
-    major_outage: 'err' as const,
-    partial_outage: 'warn' as const,
-    operational: 'ok' as const,
-  }[overallStatus];
+    offline: 'err' as const,
+    degraded: 'warn' as const,
+    online: 'ok' as const,
+  }[overall.state];
 
   const lastCheckedLabel = useMemo(() => {
     if (!lastChecked) return null;
-    return `${String(lastChecked.getHours()).padStart(2, '0')}:${String(lastChecked.getMinutes()).padStart(2, '0')}:${String(lastChecked.getSeconds()).padStart(2, '0')}`;
+    return formatAsOf(lastChecked, { seconds: true });
   }, [lastChecked]);
 
   return (
-    <header className="h-12 px-4 border-b border-border bg-card flex items-center gap-3 shrink-0 select-none z-30">
-      <nav className="flex items-center gap-2" data-testid="topbar-crumbs">
-        {crumbs.map((c, i) => (
-          <React.Fragment key={i}>
-            <span
-              className={`text-[13px] ${
-                i === crumbs.length - 1
-                  ? 'text-foreground font-semibold'
-                  : 'text-muted-foreground'
-              }`}
-            >
-              {c}
-            </span>
-            {i < crumbs.length - 1 && <span className="text-muted-foreground/40 text-[13px]">/</span>}
-          </React.Fragment>
-        ))}
+    <header className={`h-12 px-2 sm:px-4 border-b border-border bg-card flex items-center gap-2 sm:gap-3 shrink-0 select-none ${LAYER.chrome}`}>
+      {/* Below 768 px there is no rail (D1): this opens the navigation as a sheet, where the
+          sheet's own close, Escape and a followed link put focus back or on the new page. */}
+      {mode === 'drawer' && (
+        <button
+          type="button"
+          data-testid="topbar-nav-toggle"
+          onClick={() => setNavDrawerOpen(true)}
+          aria-label="Open navigation"
+          aria-haspopup="dialog"
+          aria-expanded={navDrawerOpen}
+          className="shrink-0 w-9 h-9 inline-flex items-center justify-center rounded-md border border-border text-muted-foreground hover:text-foreground hover:border-primary/40 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <MenuIcon className="w-4 h-4" aria-hidden="true" />
+        </button>
+      )}
+      <nav aria-label="Breadcrumb" data-testid="topbar-crumbs" className="min-w-0">
+        <ol className="flex items-center gap-2 min-w-0">
+          {crumbs.map((c, i) => {
+            const last = i === crumbs.length - 1;
+            return (
+              <li key={`${i}-${c.label}`} className="flex items-center gap-2 min-w-0">
+                {c.to && !last ? (
+                  <Link
+                    to={c.to}
+                    className="text-[13px] text-muted-foreground hover:text-foreground hover:underline underline-offset-2 truncate rounded-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    {c.label}
+                  </Link>
+                ) : (
+                  <span aria-current={last ? 'page' : undefined}
+                    className={`text-[13px] truncate ${last ? 'text-foreground font-semibold' : 'text-muted-foreground'}`}>
+                    {c.label}
+                  </span>
+                )}
+                {!last && <span aria-hidden="true" className="text-muted-foreground opacity-40 text-[13px]">/</span>}
+              </li>
+            );
+          })}
+        </ol>
       </nav>
 
       <div className="flex-grow" />
@@ -244,62 +259,66 @@ export const TerminalTopBar: React.FC<TerminalTopBarProps> = ({ crumbs: customCr
         type="button"
         data-testid="topbar-command-button"
         onClick={() => setPaletteOpen(true)}
-        className="flex items-center gap-2 text-[12.5px] px-3 py-1.5 bg-muted/40 border border-border rounded-full text-muted-foreground hover:text-foreground hover:border-primary/40 transition-colors cursor-pointer"
+        className="flex items-center gap-2 text-[12.5px] px-3 py-1.5 bg-muted/40 border border-border rounded-full text-muted-foreground hover:text-foreground hover:border-primary/40 transition-colors cursor-pointer max-sm:px-2.5"
       >
-        <Search size={12} className="shrink-0" />
-        {/* J8-F17: the palette goes to pages; it does not search objects (Tier C). */}
-        <span>Go to…</span>
-        <span className="w-[1px] h-2.5 bg-border" />
-        <kbd className="text-muted-foreground/80 font-semibold font-sans">{shortcut}</kbd>
+        <Search size={12} className="shrink-0" aria-hidden="true" />
+        {/* J8-F17: the palette searches objects by name as well as going to pages (C4), so the pill
+            may say "Search" again — A1 had relabelled it "Go to…" while it could not. */}
+        <span className="max-sm:sr-only">Search or go to…</span>
+        <span className="w-[1px] h-2.5 bg-border max-sm:hidden" />
+        <kbd className="text-muted-foreground font-semibold font-sans max-sm:hidden">{shortcut}</kbd>
       </button>
 
       <JobsButton />
 
-      {/* Real-time Diagnostics Trigger */}
-      <div className="relative">
-        <button
-          type="button"
-          onClick={() => setShowStatusMenu(!showStatusMenu)}
-          className="inline-flex items-center outline-none cursor-pointer"
-        >
-          <StatusDot variant={overallStatusDotVariant} label={overallStatusLabel} />
-        </button>
-
-        {showStatusMenu && (
-          <>
-            <div className="fixed inset-0 z-40" onClick={() => setShowStatusMenu(false)} role="presentation" onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') setShowStatusMenu(false); }} />
-            <div className="absolute right-0 mt-2 z-50 min-w-[270px] glass rounded-lg border border-border p-4 shadow-2xl animate-in fade-in slide-in-from-top-2 duration-150">
-              <div className="flex justify-between items-center mb-1">
-                <div className="flex items-center gap-1.5">
-                  <StatusDot variant={overallStatusDotVariant} />
-                  <span className="text-[11px] font-bold uppercase tracking-wider text-foreground">System Diagnostics</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={checkHealth}
-                  disabled={isChecking}
-                  className="p-1 text-muted-foreground hover:text-primary hover:border-primary/30 border border-border rounded transition-all cursor-pointer disabled:opacity-50"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${isChecking ? 'animate-spin' : ''}`} />
-                </button>
-              </div>
-              <div className="text-[11px] text-muted-foreground font-sans leading-normal">
-                {lastCheckedLabel
-                  ? `Probed live — last checked ${lastCheckedLabel}, every 30 s.`
-                  : 'First probe in flight — nothing reported yet.'}
-              </div>
-
-              <span className="block h-[1px] bg-border my-2.5" />
-
-              <DiagnosticsList systems={systems} compact />
-            </div>
-          </>
+      {/* System diagnostics: the shared Popover (J8-F10) — Escape closes it and focus returns to
+          the dot, where the old hand-rolled panel ignored both. */}
+      <Popover
+        open={showStatusMenu}
+        onOpenChange={setShowStatusMenu}
+        label="System diagnostics"
+        testId="topbar-status-panel"
+        align="end"
+        className="min-w-[270px] glass rounded-lg border border-border p-4 shadow-2xl"
+        trigger={(p) => (
+          <button
+            type="button"
+            {...p}
+            data-testid="topbar-status"
+            aria-label={`System status: ${overallStatusLabel}`}
+            className="inline-flex items-center outline-none cursor-pointer rounded focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <StatusDot variant={overallStatusDotVariant} label={overallStatusLabel} labelClassName="max-sm:hidden" />
+          </button>
         )}
-      </div>
+      >
+        <div className="flex justify-between items-center mb-1">
+          <div className="flex items-center gap-1.5">
+            <StatusDot variant={overallStatusDotVariant} />
+            <span className="text-[11px] font-bold uppercase tracking-wider text-foreground">System Diagnostics</span>
+          </div>
+          <button
+            type="button"
+            onClick={checkHealth}
+            disabled={isChecking}
+            aria-label="Probe the services again"
+            className="p-1 text-muted-foreground hover:text-primary hover:border-primary/30 border border-border rounded transition-all cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isChecking ? 'animate-spin' : ''}`} aria-hidden="true" />
+          </button>
+        </div>
+        <div className="text-[11px] text-muted-foreground font-sans leading-normal">
+          {lastCheckedLabel
+            ? `Probed live — last checked ${lastCheckedLabel}, every 30 s.`
+            : 'First probe in flight — nothing reported yet.'}
+        </div>
+
+        <span className="block h-[1px] bg-border my-2.5" />
+
+        <DiagnosticsList systems={systems} compact />
+      </Popover>
 
       <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
     </header>
   );
 };
-
-export default TerminalTopBar;

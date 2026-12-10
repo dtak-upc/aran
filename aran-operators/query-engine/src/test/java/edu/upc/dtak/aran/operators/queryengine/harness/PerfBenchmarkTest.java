@@ -293,7 +293,8 @@ class PerfBenchmarkTest {
 
         // CBO decision: trust-tier-gated join elimination (Phase 4B). Identical catalogs but for
         // the DECLARED edge; the SCAN nodeCount (2 vs 1) is the decision, the optimize p50 its
-        // price. Single-source classes because keyColumnOrder declares no key over a union.
+        // price. Single-source classes because a key holds per member (WrapperStatistic), never
+        // over a UNION ALL, and AranJoinRemoveRule matches one join over two table scans.
         List<Cell> elimCells = new ArrayList<>();
         elimCells.add(new Cell("cbo-join-elimination", "hypothesis-edge", "plan", Q_ELIM,
                 knobs("edgeTier", "HYPOTHESIS", "sourcesPerClass", 1), Mode.PLAN, 1,

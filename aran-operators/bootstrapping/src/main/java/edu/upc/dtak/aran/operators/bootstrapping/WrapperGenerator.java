@@ -1,5 +1,6 @@
 package edu.upc.dtak.aran.operators.bootstrapping;
 
+import edu.upc.dtak.aran.core.util.Names;
 import org.apache.jena.query.QueryExecution;
 import org.apache.jena.query.QueryExecutionFactory;
 import org.apache.jena.query.QuerySolution;
@@ -7,8 +8,6 @@ import org.apache.jena.query.ResultSet;
 import org.apache.jena.rdf.model.Model;
 import org.apache.jena.rdf.model.Resource;
 import org.jspecify.annotations.NullMarked;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -30,8 +29,6 @@ import java.util.List;
 @NullMarked
 public final class WrapperGenerator {
 
-    private static final Logger log = LoggerFactory.getLogger(WrapperGenerator.class);
-
     private WrapperGenerator() {}
 
     /**
@@ -39,7 +36,14 @@ public final class WrapperGenerator {
      * it back as a {@link WrapperVocab#WRAPPER_SQL} triple on that class. Idempotent:
      * existing wrapperSql triples are cleared first.
      *
+     * <p>A class with no leaf property gets no wrapper: it has no column to project. A class
+     * with properties whose wrapper cannot be built fails the whole call. Skipping it left a
+     * class a user could enrol and align like any other, which then gave no rows after the
+     * compile and no error anywhere, because the catalogue only reads classes that carry a
+     * wrapper.
+     *
      * @return number of wrappers attached
+     * @throws IllegalStateException naming the class whose wrapper could not be built
      */
     public static int attachPerClassWrappers(Model model) {
         // Clear any prior wrapperSql triples (idempotent re-bootstrap).
@@ -48,15 +52,17 @@ public final class WrapperGenerator {
         List<ClassInfo> classes = classesOf(model);
         int n = 0;
         for (ClassInfo c : classes) {
+            String sql;
             try {
-                String sql = WrapperSqlBuilder.buildForClass(model, c.iri, c.shape(), c.iterator);
-                if (sql != null) {
-                    Resource cls = model.createResource(c.iri);
-                    model.add(cls, WrapperVocab.WRAPPER_SQL, sql);
-                    n++;
-                }
-            } catch (Exception e) {
-                log.warn("Failed to build wrapper for class {} (iterator {})", c.iri, c.iterator, e);
+                sql = WrapperSqlBuilder.buildForClass(model, c.iri, c.shape(), c.iterator);
+            } catch (RuntimeException e) {
+                throw new IllegalStateException("No wrapper could be built for class '"
+                        + Names.sqlName(c.iri) + "': " + e.getMessage(), e);
+            }
+            if (sql != null) {
+                Resource cls = model.createResource(c.iri);
+                model.add(cls, WrapperVocab.WRAPPER_SQL, sql);
+                n++;
             }
         }
         return n;

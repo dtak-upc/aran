@@ -23,12 +23,13 @@ STEP_DESC=(
   "Starting FREYJA sidecar"
   "Starting Vite dev server"
   "Bootstrapping infra deps"
+  "Compiling the backend"
   "Starting Spring Boot backend"
 )
 
 # Individual global arrays for script-specific steps
-STEP_STATUS=( "" "pending" "pending" "pending" "pending" "pending" "pending" "pending" "pending" )
-STEP_ELAPSED=( "" "" "" "" "" "" "" "" "" )
+STEP_STATUS=( "" "pending" "pending" "pending" "pending" "pending" "pending" "pending" "pending" "pending" )
+STEP_ELAPSED=( "" "" "" "" "" "" "" "" "" "" )
 
 render_final_dashboard() {
     if [ "$TUI_MODE" -eq 0 ]; then
@@ -39,7 +40,9 @@ render_final_dashboard() {
         return 0
     fi
     
-    echo -ne "\033[12A"
+    # Back to the box's top line; the dashboard is twelve lines, and \033[J clears what a taller
+    # box leaves below it.
+    echo -ne "\033[$(( $(box_rows) + 4 ))A"
     echo -e "${BORDER}┌──────────────────────┬──────────────────────────────────────────────────────────────────┐${RESET}"
     echo -e "${BORDER}│${RESET}  ${BG_PRIMARY}${BOLD} A ${RESET}  ${BOLD}Aran${RESET}           ${BORDER}│${RESET}  ${BOLD}[WORKBENCH]${RESET}                                                     ${BORDER}│${RESET}"
     echo -e "${BORDER}├──────────────────────┼──────────────────────────────────────────────────────────────────┤${RESET}"
@@ -52,6 +55,7 @@ render_final_dashboard() {
     echo -e "${BORDER}│${RESET}  ${PRIMARY}${BOLD}Query Workbench     ${BORDER}│${RESET}  💡 ${ACCENT}Logs folder: Check *.log in the project root${RESET}                  ${BORDER}│${RESET}"
     echo -e "${BORDER}│${RESET}  ${MUTED}Organizations       ${BORDER}│${RESET}  🛑 ${BOLD}To stop the stack: Run ./aran stop${RESET}                            ${BORDER}│${RESET}"
     echo -e "${BORDER}└──────────────────────┴──────────────────────────────────────────────────────────────────┘${RESET}"
+    echo -ne "\033[J"
     echo ""
 }
 
@@ -119,11 +123,11 @@ fi
 # 4. Check Node.js
 if command -v node >/dev/null 2>&1; then
     NODE_VERSION=$(node -v)
-    NODE_MAJOR=$(echo "$NODE_VERSION" | sed 's/v//' | cut -d. -f1)
-    if [ "$NODE_MAJOR" -ge 20 ]; then
-        log_success "Node.js $NODE_VERSION is already installed (>= 20)"
+    NODE_MAJOR=$(node_major)
+    if [ "$NODE_MAJOR" -ge 22 ]; then
+        log_success "Node.js $NODE_VERSION is already installed (>= 22)"
     else
-        log_info "Node.js $NODE_VERSION is installed, but version >= 20 is recommended."
+        log_info "Node.js $NODE_VERSION is installed, but version >= 22 is recommended."
     fi
 else
     log_info "Node.js is not installed. Frontend might not start correctly."
@@ -141,58 +145,46 @@ fi
 # 6. Bootstrap data lake environment (Docker containers)
 run_with_spinner "docker compose -f aran-lake/docker-compose.yml up -d garage garage-init postgres > docker-lake.log 2>&1 && docker compose -f aran-lake/docker-compose.yml stop lake >> docker-lake.log 2>&1" "Bootstrapping data lake Docker containers" 1
 
-# 7. Check/Bootstrap Python virtual environment
-venv_cmd="cd aran-lake && if [ ! -f .venv/bin/alembic ]; then rm -rf .venv && if command -v python3.12 >/dev/null 2>&1; then PY_EXE=python3.12; else PY_EXE=python3; fi; if command -v uv >/dev/null 2>&1; then uv venv .venv --python \$PY_EXE && uv pip install --python .venv/bin/python -e \".[dev]\"; else \$PY_EXE -m venv .venv && .venv/bin/pip install -e \".[dev]\"; fi; fi > ../venv-bootstrap.log 2>&1"
-run_with_spinner "$venv_cmd" "Checking Python virtual environment" 2
+# 7. Check/Bootstrap Python virtual environment (the Makefile's aran-lake-venv: one definition)
+run_with_spinner "make -s aran-lake-venv > venv-bootstrap.log 2>&1" "Checking Python virtual environment" 2
+
+# The dev lake's settings: the ARAN_LAKE_* lines of aran-lake/.env.example, which the Makefile's
+# aran-lake target reads as well. A read loop, not mapfile, which macOS's bash 3.2 lacks.
+LAKE_ENV=()
+while IFS= read -r setting; do
+    LAKE_ENV+=("$setting")
+done < <(grep -E '^ARAN_LAKE_[A-Z0-9_]+=' aran-lake/.env.example)
 
 # 8. Run alembic migrations
-migration_cmd="cd aran-lake && ARAN_LAKE_DATABASE_URL=\"postgresql+asyncpg://aran_lake:aran_lake_dev@localhost:5433/aran_lake\" ARAN_LAKE_S3_ENDPOINT_URL=\"http://localhost:3900\" ARAN_LAKE_S3_REGION=\"garage\" ARAN_LAKE_S3_BUCKET=\"aran-lake\" ARAN_LAKE_S3_ACCESS_KEY=\"GK000000000000000000000000\" ARAN_LAKE_S3_SECRET_KEY=\"0000000000000000000000000000000000000000000000000000000000000000\" ARAN_LAKE_SHARED_SECRET=\"dev-shared-secret-change-in-prod\" ARAN_LAKE_PROFILE=\"dev\" ARAN_LAKE_LOG_LEVEL=\"INFO\" .venv/bin/alembic upgrade head > ../migrations.log 2>&1"
+migration_cmd="cd aran-lake && env $(printf '%q ' "${LAKE_ENV[@]}").venv/bin/alembic upgrade head > ../migrations.log 2>&1"
 run_with_spinner "$migration_cmd" "Running data lake database migrations" 3
 
 # 9. Start aran-lake FastAPI
-launch_service aran-lake aran-lake ../aran-lake.log env \
-  ARAN_LAKE_DATABASE_URL="postgresql+asyncpg://aran_lake:aran_lake_dev@localhost:5433/aran_lake" \
-  ARAN_LAKE_S3_ENDPOINT_URL="http://localhost:3900" \
-  ARAN_LAKE_S3_REGION="garage" \
-  ARAN_LAKE_S3_BUCKET="aran-lake" \
-  ARAN_LAKE_S3_ACCESS_KEY="GK000000000000000000000000" \
-  ARAN_LAKE_S3_SECRET_KEY="0000000000000000000000000000000000000000000000000000000000000000" \
-  ARAN_LAKE_SHARED_SECRET="dev-shared-secret-change-in-prod" \
-  ARAN_LAKE_PROFILE="dev" \
-  ARAN_LAKE_LOG_LEVEL="INFO" \
+launch_service aran-lake aran-lake ../aran-lake.log env "${LAKE_ENV[@]}" \
   .venv/bin/uvicorn aran_lake.main:app --port 8085
 if ! poll_endpoint "http://127.0.0.1:8085/health" "aran-lake FastAPI service" 4 30; then
     log_error "aran-lake failed to start. Check aran-lake.log for details."
     exit 1
 fi
 
-# 10. Start FREYJA sidecar service
-(
-  if [ -d aran-lake/.venv ]; then
-    aran-lake/.venv/bin/python -c "import jellyfish, numpy, pandas, sklearn, joblib, Levenshtein" >/dev/null 2>&1 || { \
-      if command -v uv >/dev/null 2>&1; then \
-        uv pip install --python aran-lake/.venv/bin/python -r freyja/requirements.txt > /dev/null 2>&1; \
-      else \
-        aran-lake/.venv/bin/python -m pip install -r freyja/requirements.txt > /dev/null 2>&1; \
-      fi \
-    }
-    # FREYJA_SHARED_SECRET must match aran.freyja.secret in application.yml, or
-    # Aran's calls get a 401. It is also mandatory: the sidecar refuses to start
-    # without it (freyja/api/security.py).
-    #
-    # Keep every comment ABOVE this block. A comment between two backslash-continued
-    # lines silently swallows the assignments before it — the shell joins the lines,
-    # then treats everything from `#` onward as a comment, so the child process never
-    # receives them. That is what used to happen here: uvicorn started with
-    # FREYJA_SHARED_SECRET but WITHOUT ARAN_LAKE_URL or ARAN_LAKE_FREYJA_SECRET, so
-    # LakeConfig.from_env() raised KeyError and the sidecar died during startup.
-    launch_service freyja . freyja-sidecar.log env \
-      ARAN_LAKE_URL="http://localhost:8085" \
-      ARAN_LAKE_FREYJA_SECRET="dev-shared-secret-change-in-prod" \
-      FREYJA_SHARED_SECRET="${ARAN_FREYJA_SECRET:-dev-freyja-secret-change-in-prod}" \
-      aran-lake/.venv/bin/uvicorn freyja.api.profile_api:app --port 8086
-  fi
-)
+# 10. Start FREYJA sidecar service, its dependencies installed into the lake venv by the
+# Makefile's freyja-deps (one definition; a no-op when they import already).
+make -s freyja-deps >/dev/null 2>&1
+# FREYJA_SHARED_SECRET must match aran.freyja.secret in application.yml, or
+# Aran's calls get a 401. It is also mandatory: the sidecar refuses to start
+# without it (freyja/api/security.py).
+#
+# Keep every comment ABOVE this block. A comment between two backslash-continued
+# lines silently swallows the assignments before it — the shell joins the lines,
+# then treats everything from `#` onward as a comment, so the child process never
+# receives them. That is what used to happen here: uvicorn started with
+# FREYJA_SHARED_SECRET but WITHOUT ARAN_LAKE_URL or ARAN_LAKE_FREYJA_SECRET, so
+# LakeConfig.from_env() raised KeyError and the sidecar died during startup.
+launch_service freyja . freyja-sidecar.log env \
+  ARAN_LAKE_URL="http://localhost:8085" \
+  ARAN_LAKE_FREYJA_SECRET="dev-shared-secret-change-in-prod" \
+  FREYJA_SHARED_SECRET="${ARAN_FREYJA_SECRET:-dev-freyja-secret-change-in-prod}" \
+  aran-lake/.venv/bin/uvicorn freyja.api.profile_api:app --port 8086
 if ! poll_endpoint "http://127.0.0.1:8086/healthz" "FREYJA sidecar service" 5 30; then
     log_error "FREYJA sidecar failed to start. Check freyja-sidecar.log for details."
     exit 1
@@ -202,7 +194,8 @@ fi
 (
   cd aran-web
   if [ ! -d node_modules ]; then
-    npm install > npm-install.log 2>&1
+    # ci, not install: install may rewrite the lockfile and leave a fresh clone modified.
+    npm ci > npm-install.log 2>&1
   fi
 )
 launch_service frontend aran-web ../frontend.log npm run dev
@@ -211,20 +204,32 @@ if ! poll_endpoint "http://localhost:5173" "Vite dev server" 6 20; then
     exit 1
 fi
 
-# 12. Bootstrapping dev infrastructure (Docker compose)
-run_with_spinner "docker compose up -d > docker-infra.log 2>&1" "Bootstrapping infrastructure dependencies (Postgres + Keycloak + Fuseki)" 7
+# 12. Bootstrapping dev infrastructure (Docker compose). --wait returns once every container is
+# healthy, so the backend never starts against a Keycloak that is still booting.
+run_with_spinner "docker compose up -d --wait > docker-infra.log 2>&1" "Bootstrapping infrastructure dependencies (Postgres + Keycloak + Fuseki)" 7
 
-# 13. Start Spring Boot dev backend
-launch_service backend . backend.log env SPRING_PROFILES_ACTIVE=dev ./gradlew :aran-application:bootRun
-if ! poll_endpoint "http://127.0.0.1:8082/actuator/health" "Spring Boot backend" 8 120; then
+# 13. Build everything bootRun runs, as its own step without a deadline: on a clean machine Gradle
+# downloads the dependencies (and a JDK when none is found) and compiles every module, which no
+# health timeout can bound. `classes` alone is not enough: the persistence adapter and the
+# operators are runtime-only dependencies of aran-application, so it leaves them to bootRun.
+# bootJar builds the whole runtime classpath and seedClasspath stages the dev seeds bootRun adds.
+run_with_spinner "./gradlew :aran-application:bootJar :aran-adapters:aran-adapter-persistence:seedClasspath > backend-build.log 2>&1" "Compiling the backend (the first run downloads its dependencies)" 8
+
+# 14. Start Spring Boot dev backend
+# Unlimited licensing unless the caller chose a mode: the code's default, `database`, applies the
+# plan limits of a hosted deployment (5 users, 3 projects on the seeded plan), which nobody trying
+# the open-source stack should meet. The standalone Compose file makes the same choice.
+launch_service backend . backend.log env SPRING_PROFILES_ACTIVE=dev \
+    ARAN_LICENSING_MODE="${ARAN_LICENSING_MODE:-unlimited}" ./gradlew :aran-application:bootRun
+if ! poll_endpoint "http://127.0.0.1:8082/actuator/health" "Spring Boot backend" 9 120; then
     log_error "Spring Boot backend failed to start. Check backend.log for details."
     exit 1
 fi
 
-# 14. Final UI Screen transition
+# 15. Final UI Screen transition
 render_final_dashboard
 
-# 15. Open frontend in browser
+# 16. Open frontend in browser
 if command -v open >/dev/null 2>&1; then
     open http://localhost:5173
 elif command -v xdg-open >/dev/null 2>&1; then

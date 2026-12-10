@@ -4,6 +4,8 @@ import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -65,6 +67,39 @@ class ColumnProfileTest {
         assertThat(canonical(ColumnProfile.SUBJECT_HARVESTED, null).admissibleAsKeyEvidence()).isFalse();
         assertThat(canonical(ColumnProfile.SUBJECT_FEDERATED_LIVE, "http://ex/Paper").admissibleAsKeyEvidence())
                 .isFalse();
+    }
+
+    @ParameterizedTest(name = "{displayName} [isEmpty={0}, isBinary={1}]", quoteTextArguments = false)
+    @CsvSource({"true, false", "false, true"})
+    @DisplayName("a rename changes the column name and copies every other component, subject, classIri and value sample included")
+    void withColumnNameCopiesEveryOtherComponent(boolean isEmpty, boolean isBinary) throws Exception {
+        // Every component distinct from its default and from the others of its type, so a wither
+        // that dropped one to a default or swapped two of the same type would show. Two booleans
+        // cannot be both, so they run in both orders: each is true once, and they always differ.
+        ColumnProfile profile = new ColumnProfile(
+                ID, DATASET_ID, "raw_col", 7, "BIGINT",
+                42L, 1.5, 0.25, 0.125,
+                2.5, 3L, 4L, 5.5, 6.5,
+                7.5, 8.5, 9.5, 10.5,
+                11, 12, 13.5,
+                14L, 15, 16, 17.5, 18.5,
+                "alpha", "omega",
+                isEmpty, isBinary,
+                List.of("a", "b"), List.of("A000", "B000"),
+                ColumnProfile.SUBJECT_FEDERATED_LIVE, "http://ex/Paper",
+                List.of("h1", "h2"));
+
+        ColumnProfile renamed = profile.withColumnName("http://ex/prop");
+
+        assertThat(renamed.columnName()).isEqualTo("http://ex/prop");
+        for (java.lang.reflect.RecordComponent component : ColumnProfile.class.getRecordComponents()) {
+            if (component.getName().equals("columnName")) {
+                continue;
+            }
+            assertThat(component.getAccessor().invoke(renamed))
+                    .as(component.getName())
+                    .isEqualTo(component.getAccessor().invoke(profile));
+        }
     }
 
     private static ColumnProfile canonical(String subject, String classIri) {

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { IRI_FRAGMENT_UNSAFE, iriFragment, localName } from './iri'
+import { IRI_FRAGMENT_UNSAFE, iriFragment, localName, localNameOrCurie } from './iri'
 
 describe('iriFragment — the display twin of Names.iriFragment', () => {
   it('uses exactly the character class aran-core mints with', () => {
@@ -25,5 +25,12 @@ describe('localName', () => {
   it('takes what follows the last / or #', () => {
     expect(localName('http://x/y#z')).toBe('z')
     expect(localName('http://x/y/z')).toBe('z')
+  })
+
+  it('keeps a CURIE whole; localNameOrCurie cuts it at the colon too', () => {
+    expect(localName('xsd:date')).toBe('xsd:date')
+    expect(localNameOrCurie('xsd:date')).toBe('date')
+    expect(localNameOrCurie('http://www.w3.org/2001/XMLSchema#dateTime')).toBe('dateTime')
+    expect(localNameOrCurie('plain')).toBe('plain')
   })
 })

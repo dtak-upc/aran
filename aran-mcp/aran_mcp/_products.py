@@ -14,10 +14,19 @@ from typing import Any
 
 from aran_client import Connection
 
-#: Statuses whose snapshot can actually be read. DRAFT and MATERIALIZING have no
-#: snapshot behind them, so exposing them would offer an agent something that
-#: cannot be fetched.
-READABLE_STATUSES = frozenset({"READY", "STALE"})
+
+def is_readable(raw: Mapping[str, Any]) -> bool:
+    """Whether a read of this product returns rows.
+
+    A materialised product is served from its snapshot whatever its last refresh did. A
+    filter on status hid it from agents for the length of every refresh and after a failed
+    one, while JDBC went on serving the previous build. A virtual product has no snapshot
+    and is computed at read time; it is offered only while READY, because a read of one
+    whose query no longer plans can only fail.
+    """
+    if raw.get("snapshotId"):
+        return True
+    return str(raw.get("accessMode")) == "VIRTUAL" and str(raw.get("status")) == "READY"
 
 
 class ProductNotFound(Exception):
@@ -97,24 +106,29 @@ class ProductCatalog:
         if self._project_filter is None:
             return list(projects)
         wanted = self._project_filter
-        return [
-            p for p in projects
-            if str(p.get("id")) == wanted or str(p.get("name")) == wanted
-        ]
+        # Read as an id, then as a handle, then as a name; the first reading that matches
+        # wins. A handle too: ARAN_PROJECT is shared with the SDK, which takes one. An id and
+        # a handle are each one project's. A name is a label two projects may share, and the
+        # earlier of two such projects has the bare name as its handle: read in any other
+        # order, that handle would select both projects where the SDK reads one.
+        by_id = [p for p in projects if str(p.get("id")) == wanted]
+        by_handle = [p for p in projects if str(p.get("handle") or "").lower() == wanted.lower()]
+        by_name = [p for p in projects if str(p.get("name")) == wanted]
+        return by_id or by_handle or by_name
 
     def list_products(self) -> list[Product]:
         """Every readable product across the visible projects.
 
-        STALE products are included and flagged, not filtered out. An agent reading a
-        month-old snapshot should be told that, and hiding it makes the omission
-        invisible rather than safe.
+        STALE products, and ones whose refresh is running or failed, are included with
+        their status, not filtered out. An agent reading a month-old snapshot should be
+        told that, and hiding it makes the omission invisible rather than safe.
         """
         found: list[Product] = []
         for project in self.projects():
             project_id = str(project.get("id"))
             body = self._connection.get_json(f"/api/projects/{project_id}/products") or []
             for raw in body:
-                if str(raw.get("status")) in READABLE_STATUSES:
+                if is_readable(raw):
                     found.append(Product.from_wire(project_id, raw))
         return found
 

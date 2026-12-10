@@ -5,8 +5,6 @@ import edu.upc.dtak.aran.core.util.Names;
 import org.apache.jena.rdf.model.Model;
 import org.apache.jena.rdf.model.ModelFactory;
 import org.apache.jena.rdf.model.Resource;
-import org.apache.jena.vocabulary.RDF;
-import org.apache.jena.vocabulary.RDFS;
 import org.apache.jena.vocabulary.XSD;
 import org.jspecify.annotations.NullMarked;
 
@@ -40,34 +38,36 @@ import java.util.Locale;
 final class ParquetBootstrap {
 
     Model bootstrap(String datasetId, String datasetName, String snapshotId, byte[] bytes) throws IOException {
-        Model model = ModelFactory.createDefaultModel();
-
         Path tmp = Files.createTempFile("aran-bootstrap-parquet-", ".parquet");
         try {
             Files.write(tmp, bytes);
-
-            String classIri = BootstrapEngine.sourceClassIri(datasetId, datasetName);
-            Resource cls = model.createResource(classIri);
-            model.add(cls, RDF.type, RDFS.Class);
-            model.add(cls, RDFS.label, datasetName);
-            WrapperVocab.attachClassWrapper(model, cls, datasetId, snapshotId, "PARQUET", "row",
-                    WrapperVocab.Shape.FLAT);
-
-            String describeSql = "DESCRIBE SELECT * FROM read_parquet('"
-                    + Names.sqlLiteral(tmp.toAbsolutePath().toString()) + "')";
-
-            try (Connection conn = DuckDbSession.open();
-                 Statement stmt = conn.createStatement()) {
-                addColumnsFromDescribe(model, cls, datasetId, datasetName, stmt, describeSql);
-            } catch (java.sql.SQLException e) {
-                throw new IOException("Failed to read parquet schema via DuckDB: " + e.getMessage(), e);
-            }
+            return bootstrap(datasetId, datasetName, snapshotId, tmp);
         } finally {
             try {
                 Files.deleteIfExists(tmp);
             } catch (IOException ignored) {
                 // temp file cleanup is best-effort
             }
+        }
+    }
+
+    /**
+     * As above, over a parquet file already on disk. {@code DESCRIBE} reads only its footer, so a
+     * snapshot of any size bootstraps in bounded memory; the caller owns the file.
+     */
+    Model bootstrap(String datasetId, String datasetName, String snapshotId, Path file) throws IOException {
+        Model model = ModelFactory.createDefaultModel();
+        Resource cls = SourceGraphs.flatSourceClass(model, datasetId, datasetName, snapshotId,
+                "PARQUET", "row");
+
+        String describeSql = "DESCRIBE SELECT * FROM read_parquet('"
+                + Names.sqlLiteral(file.toAbsolutePath().toString()) + "')";
+
+        try (Connection conn = DuckDbSession.open();
+             Statement stmt = conn.createStatement()) {
+            addColumnsFromDescribe(model, cls, datasetId, datasetName, stmt, describeSql);
+        } catch (java.sql.SQLException e) {
+            throw new IOException("Failed to read parquet schema via DuckDB: " + e.getMessage(), e);
         }
         return model;
     }
@@ -91,15 +91,10 @@ final class ParquetBootstrap {
                 String column = rs.getString("column_name");
                 String duckType = rs.getString("column_type");
                 if (column == null || column.isBlank()) continue;
-                String h = column.trim();
-                String propIri = BootstrapEngine.sourcePropertyIri(datasetId, datasetName, h);
-                Resource range = xsdRangeFor(duckType);
-                Resource prop = model.createResource(propIri);
-                model.add(prop, RDF.type, RDF.Property);
-                model.add(prop, RDFS.label, h);
-                model.add(prop, RDFS.domain, cls);
-                model.add(prop, RDFS.range, range);
-                model.add(prop, WrapperVocab.SOURCE_REF, h);
+                // The name exactly as the reader gives it: the wrapper projects the column by
+                // this name, so a trimmed one is a column no query can bind.
+                SourceGraphs.sourceProperty(model, cls, datasetId, datasetName, column,
+                        xsdRangeFor(duckType));
             }
         }
     }

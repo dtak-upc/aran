@@ -35,6 +35,15 @@ public enum SchemaChangeKind {
     COLUMN_RENAMED,
 
     /**
+     * The same source column (same {@code sourceRef}) under an identifier minted differently.
+     * Two column names that sanitise to one IRI fragment are told apart by a suffix given in
+     * column order ({@code _2}, {@code _3}, …), so when their order or their set changes, an
+     * identifier passes to another column. Anything that names the column by identifier then
+     * reads a different column, with no error, which is why it is always breaking.
+     */
+    COLUMN_IRI_CHANGED,
+
+    /**
      * The column survived but its declared {@code rdfs:range} changed. Queries keep running; what
      * they mean may not — {@code MAX(year)} over a string is lexicographic.
      */

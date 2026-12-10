@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import edu.upc.dtak.aran.core.domain.RelationalDatabaseRepository;
 import edu.upc.dtak.aran.core.source.FederatedProfilingBinding;
+import edu.upc.dtak.aran.core.testing.RepoRoot;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -47,12 +48,7 @@ class FederatedProfilingDocsTest {
 
     @BeforeAll
     static void locateDocs() {
-        Path dir = Path.of(System.getProperty("user.dir")).toAbsolutePath();
-        while (dir != null && !Files.exists(dir.resolve("settings.gradle"))) {
-            dir = dir.getParent();
-        }
-        assertThat(dir).as("repository root above " + System.getProperty("user.dir")).isNotNull();
-        docs = dir.resolve("docs-site/docs");
+        docs = RepoRoot.find().resolve("docs-site/docs");
     }
 
     @Test
@@ -61,8 +57,9 @@ class FederatedProfilingDocsTest {
         for (String engine : List.of("POSTGRESQL", "MYSQL")) {
             RelationalDatabaseRepository repository = new RelationalDatabaseRepository(
                     UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), "repo", "",
-                    engine, "db-host", 5432, "db", "user", "pw", "public", true);
-            assertThat(FederatedProfilingBinding.forDataset(repository, "venue", null))
+                    engine, "127.0.0.1", 5432, "db", "user", "pw", "public", true);
+            assertThat(FederatedProfilingBinding.forDataset(repository, "venue", null,
+                    new edu.upc.dtak.aran.core.net.OutboundAddressGuard(false)))
                     .as("%s's live profiling binding", engine)
                     .isNotNull();
         }
@@ -91,11 +88,11 @@ class FederatedProfilingDocsTest {
     @Test
     @DisplayName("'Query a database live' lists FREYJA profiles as working, and the snapshot-only features as not")
     void liveQueryFeatureTable() throws IOException {
-        Map<String, String> rows = tableRows(docs.resolve("how-to/query-a-database-live.md"));
+        Map<String, String> rows = tableRows(docs.resolve("use/query-a-database-live.md"));
 
         assertThat(rows.get("Column profiles from FREYJA")).startsWith("Yes");
-        assertThat(rows.get("The dataset tab's **Profile** action")).startsWith("**No.**");
-        assertThat(rows.get("The Wrapper tab's **Validate & Preview**")).startsWith("**No.**");
+        assertThat(rows.get("**Run profiling** on the dataset's **Profile** tab")).startsWith("**No.**");
+        assertThat(rows.get("The **Wrapper** tab's **Validate & Preview**")).startsWith("**No.**");
         assertThat(rows.get("Constraint discovery")).startsWith("**No.**");
     }
 

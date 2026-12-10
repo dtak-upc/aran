@@ -13,16 +13,46 @@ that away while looking like a convenience.
 
 from __future__ import annotations
 
+import functools
 import json
+import logging
+from importlib.resources import files
 
+import httpx
 from mcp.server import MCPServer
+from mcp.types import CallToolResult, TextContent
+
+from aran_client.errors import AranAuthError, AranError, AranHttpError
 
 from ._products import AmbiguousProduct, ProductCatalog, ProductNotFound
+from ._version import __version__
 
 #: Bound on rows returned in one call. An agent's context is the scarce resource
 #: here, not Aran's ability to serve rows.
 MAX_LIMIT = 500
 DEFAULT_LIMIT = 20
+
+log = logging.getLogger(__name__)
+
+# The codes this server gives a failure Aran did not name, beside the remedy of each. Aran's own
+# codes take their remedy from its register (error-codes.json, a copy of the server's).
+PRODUCT_NOT_FOUND = "PRODUCT_NOT_FOUND"
+PRODUCT_NAME_AMBIGUOUS = "PRODUCT_NAME_AMBIGUOUS"
+TOKEN_REFUSED = "TOKEN_REFUSED"  # noqa: S105 - an error code, not a credential
+ARAN_UNREACHABLE = "ARAN_UNREACHABLE"
+ARAN_TIMED_OUT = "ARAN_TIMED_OUT"
+REQUEST_FAILED = "REQUEST_FAILED"
+TOOL_FAILED = "TOOL_FAILED"
+REMEDIES = {
+    PRODUCT_NOT_FOUND: "Call list_products and ask for one of the names or ids it lists.",
+    PRODUCT_NAME_AMBIGUOUS: "Ask for the product by one of the ids in the message.",
+    TOKEN_REFUSED: "Check ARAN_TOKEN: it must be an API token that has not expired or been "
+                   "revoked, of an account that can read the product's project.",
+    ARAN_UNREACHABLE: "Check that Aran is running and that ARAN_URL points at it, then try again.",
+    ARAN_TIMED_OUT: "Try again later, or ask for fewer rows; Aran is up but this answer took too long.",
+    REQUEST_FAILED: "Try again; if it keeps failing, ask whoever runs Aran to check its log.",
+    TOOL_FAILED: "Try again; if it keeps failing, give the MCP server's log to whoever runs it.",
+}
 
 INSTRUCTIONS = """\
 Aran serves *data products*: named, curated query results over an integrated model \
@@ -32,8 +62,52 @@ Each product records the schema version it was defined against; a refresh re-run
 under the schema active then, so its rows can change between refreshes. Call \
 list_products first to see what exists, then read_product to get rows. A product marked \
 stale is readable, but a newer schema version has been promoted since its snapshot was \
-built.\
+built. A product whose status is MATERIALIZING or FAILED is readable too: its rows are \
+those of its previous build, dated by materializedAt.\
 """
+
+
+@functools.lru_cache(maxsize=1)
+def _register_remedies() -> dict[str, str]:
+    text = files("aran_mcp").joinpath("error-codes.json").read_text(encoding="utf-8")
+    return {entry["code"]: entry["remedy"] for entry in json.loads(text)["codes"]}
+
+
+def _timed_out(cause: BaseException | None) -> bool:
+    """A timeout after the connection opened: a connect timeout is an unreachable Aran."""
+    return isinstance(cause, httpx.TimeoutException) and not isinstance(cause, httpx.ConnectTimeout)
+
+
+def tool_failure(exc: Exception) -> CallToolResult:
+    """One failed tool call: marked as an error, its text one object an agent can parse.
+
+    Raising instead would reach the agent as ``Error executing tool …`` followed by free text,
+    which it can neither branch on nor parse, and for anything but a ToolError not even the
+    reason.
+    """
+    if isinstance(exc, (ProductNotFound, AmbiguousProduct)):
+        code = PRODUCT_NOT_FOUND if isinstance(exc, ProductNotFound) else PRODUCT_NAME_AMBIGUOUS
+        message = str(exc)
+    elif isinstance(exc, AranHttpError):
+        default = TOKEN_REFUSED if isinstance(exc, AranAuthError) else REQUEST_FAILED
+        code, message = exc.error_code or default, exc.detail
+    elif isinstance(exc, AranError) and _timed_out(exc.__cause__):
+        # The SDK words every transport failure as "could not reach Aran"; past a connection that
+        # opened, that would send the agent to check ARAN_URL when Aran is only slow.
+        code, message = ARAN_TIMED_OUT, "Aran accepted the request but did not answer in time."
+    elif isinstance(exc, AranError):
+        code = ARAN_UNREACHABLE if isinstance(exc.__cause__, httpx.HTTPError) else REQUEST_FAILED
+        message = str(exc)
+    else:
+        # A fault of this server: its text is not written for the agent, so the log keeps it.
+        log.exception("an MCP tool failed")
+        code, message = TOOL_FAILED, "The tool failed inside the MCP server."
+    failure = {"code": code, "message": message}
+    remedy = REMEDIES.get(code) or _register_remedies().get(code)
+    if remedy:
+        failure["remedy"] = remedy
+    return CallToolResult(content=[TextContent(type="text", text=json.dumps(failure, indent=2))],
+                          is_error=True)
 
 
 def build_server(catalog: ProductCatalog, *, name: str = "aran") -> MCPServer:
@@ -45,7 +119,7 @@ def build_server(catalog: ProductCatalog, *, name: str = "aran") -> MCPServer:
     server = MCPServer(
         name=name,
         title="Aran data products",
-        version="0.1.0",
+        version=__version__,
         instructions=INSTRUCTIONS,
     )
 
@@ -54,12 +128,18 @@ def build_server(catalog: ProductCatalog, *, name: str = "aran") -> MCPServer:
         title="List Aran data products",
         description=(
             "List the data products this token can read. Returns each product's name, "
-            "id, description, row count, the schema version it was defined against, and "
-            "whether its snapshot is stale."
+            "id, description, row count, the schema version it was defined against, its "
+            "status and whether its snapshot is stale. A product whose status is "
+            "MATERIALIZING or FAILED is still served from its previous build."
         ),
     )
     def list_products() -> str:
-        products = catalog.list_products()
+        # A failure is returned rather than raised (see tool_failure); the annotation stays str,
+        # which is what the success advertises as its output schema.
+        try:
+            products = catalog.list_products()
+        except Exception as exc:
+            return tool_failure(exc)  # type: ignore[return-value]
         return json.dumps(
             {
                 "count": len(products),
@@ -70,6 +150,7 @@ def build_server(catalog: ProductCatalog, *, name: str = "aran") -> MCPServer:
                         "description": p.description,
                         "rowCount": p.row_count,
                         "schemaVersionId": p.schema_version_id,
+                        "status": p.status,
                         "stale": p.is_stale,
                         "materializedAt": p.materialized_at,
                     }
@@ -93,12 +174,9 @@ def build_server(catalog: ProductCatalog, *, name: str = "aran") -> MCPServer:
         effective = max(1, min(int(limit), MAX_LIMIT))
         try:
             resolved = catalog.resolve(product)
-        except (ProductNotFound, AmbiguousProduct) as exc:
-            # Returned as content, not raised: the agent can correct itself from this,
-            # whereas a protocol error is opaque to it.
-            return json.dumps({"error": str(exc)}, indent=2)
-
-        payload = catalog.preview(resolved, effective)
+            payload = catalog.preview(resolved, effective)
+        except Exception as exc:
+            return tool_failure(exc)  # type: ignore[return-value]
         served = payload.get("rows", []) or []
         # Bounded here as well as upstream: an Aran that predates V37 gap 3's fix served a
         # VIRTUAL product's whole 1,000-row page whatever `limit` said, and every surplus row
@@ -112,6 +190,7 @@ def build_server(catalog: ProductCatalog, *, name: str = "aran") -> MCPServer:
                 "product": resolved.name,
                 "id": resolved.id,
                 "schemaVersionId": resolved.schema_version_id,
+                "status": resolved.status,
                 "stale": resolved.is_stale,
                 "materializedAt": resolved.materialized_at,
                 "columns": payload.get("headerNames") or payload.get("headers") or [],

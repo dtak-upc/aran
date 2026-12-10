@@ -13,14 +13,16 @@ import edu.upc.dtak.aran.core.domain.IcebergTableExtractor;
 import edu.upc.dtak.aran.core.domain.Job;
 import edu.upc.dtak.aran.core.domain.ObjectStorageExtractor;
 import edu.upc.dtak.aran.core.domain.ObjectStorageRepository;
+import edu.upc.dtak.aran.core.domain.ParquetExtract;
 import edu.upc.dtak.aran.core.domain.RelationalCatalogHarvestTrigger;
 import edu.upc.dtak.aran.core.domain.RelationalDatabaseRepository;
 import edu.upc.dtak.aran.core.domain.SingerTapExtractor;
 import edu.upc.dtak.aran.core.domain.SingerTapRepository;
 import edu.upc.dtak.aran.core.domain.TableExtractor;
-import edu.upc.dtak.aran.core.domain.WrapperSqlValidator;
 import edu.upc.dtak.aran.core.identity.AuthenticatedUser;
+import edu.upc.dtak.aran.core.identity.ProjectAccess;
 import edu.upc.dtak.aran.core.licensing.LicenseService;
+import edu.upc.dtak.aran.core.operator.BootstrapResultKeys;
 import edu.upc.dtak.aran.core.operator.OperatorOrchestrator;
 import edu.upc.dtak.aran.core.operator.OperatorRequest;
 import edu.upc.dtak.aran.core.operator.OperatorResult;
@@ -31,7 +33,7 @@ import edu.upc.dtak.aran.core.source.RelationalEngine;
 import edu.upc.dtak.aran.core.source.RelationalEngines;
 import edu.upc.dtak.aran.core.source.SourceAccess;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
-import edu.upc.dtak.aran.core.util.Names;
+import edu.upc.dtak.aran.core.util.Credentials;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -44,6 +46,8 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /**
  * Domain service for managing dataset definitions.
@@ -107,6 +111,41 @@ public class DatasetService {
     private final @Nullable IcebergTableExtractor icebergExtractor;
 
     /**
+     * The datasets whose copy a job is replacing right now — an import, a refresh, or a new
+     * version's check, apply or discard — and which of those holds each. One claim for all of
+     * them: two jobs that each attach a copy and bootstrap it overwrite each other's pointer, and
+     * the one that fails puts back what it read as "the previous copy", which may be the other's.
+     * In memory, because the job substrate already assumes one backend JVM: after a restart the
+     * orphan sweep has failed every job that held one.
+     */
+    private final Map<UUID, Claim> copyWork = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /**
+     * One holding of a dataset's claim. Compared by identity, so a rolled-back caller lets go of
+     * its own holding only, never one a later job took after it.
+     */
+    private static final class Claim {
+        private final CopyWork work;
+
+        private Claim(CopyWork work) {
+            this.work = work;
+        }
+    }
+
+    /** What holds a dataset's claim, as the refusal of a second request names it. */
+    enum CopyWork {
+        IMPORT("'%s' is still being imported."),
+        REFRESH("'%s' is already being refreshed from its upstream."),
+        VERSION("A new version of '%s' is already being checked, applied or discarded.");
+
+        private final String busy;
+
+        CopyWork(String busy) {
+            this.busy = busy;
+        }
+    }
+
+    /**
      * The model side of a dataset's lifecycle. Three callers, one collaborator:
      *
      * <ul>
@@ -125,40 +164,27 @@ public class DatasetService {
     private final IntegrationModelService integrationModels;
 
     /**
-     * What every materialize mechanism produces. The lake's native import writes parquet and so
-     * does the JDBC extract, which is why the filename hint (F14) can be a constant rather than
-     * something each branch decides.
+     * The snapshot previews. Built here rather than injected: nothing substitutes it, and
+     * injecting it would add a constructor parameter to every construction of the service.
      */
-    private static final String PARQUET_CONTENT_TYPE = "application/vnd.apache.parquet";
+    private final DatasetPreviewer previewer;
 
     /**
-     * Ceiling on one generic JDBC extract, guarding backend memory and disk rather than the
-     * tenant's quota — {@code registerDatasetWithFile} still applies the licence's storage limit
-     * to the bytes this produces. The lake has {@code materialize_max_bytes} for the same job on
-     * its side; this is the Java path's equivalent and should become configuration once anyone
-     * needs a different number.
+     * Ceiling on one extract, guarding backend memory and disk rather than the tenant's quota —
+     * {@link #uploadExtract} still applies the licence's storage limit to the parquet an extract
+     * produces. The lake has {@code materialize_max_bytes} for the same job on its side; this is
+     * the Java path's equivalent and should become configuration once anyone needs a different
+     * number.
      */
     private static final long MAX_EXTRACT_BYTES = 2L * 1024 * 1024 * 1024;
-
-    /**
-     * The bootstrapping operator's withheld-verdict keys, read out of {@code OperatorResult.data()}.
-     *
-     * <p>Duplicated as literals rather than imported from {@code BootstrappingOperator.APPLIED_KEY}
-     * because the operator modules depend on the core, not the other way round. Two readers is one
-     * too many to leave as bare strings: the refresh path's compensation (REFRESH_DRIFT-1) hinges on
-     * seeing the same "false" the bootstrap path does, and a typo in either would restore nothing
-     * while looking correct.
-     */
-    private static final String APPLIED_KEY = "applied";
-    private static final String DRIFT_SUMMARY_KEY = "driftSummary";
 
     /**
      * Ceiling on one lake-native import, and how often it is asked whether it is done. Generous by
      * default: a legitimate import of a large table is legitimately slow, and the deadline is here
      * to stop an unbounded wait, not to cap useful work.
      */
-    private static final Duration DEFAULT_LAKE_IMPORT_TIMEOUT = Duration.ofMinutes(30);
-    private static final Duration DEFAULT_LAKE_POLL_INTERVAL = Duration.ofSeconds(2);
+    private final Duration lakeImportTimeout;
+    private final Duration lakePollInterval;
 
     /**
      * How many polls in a row may fail before the import does. {@code HttpLakeClient} throws on
@@ -168,49 +194,6 @@ public class DatasetService {
      * still there, so the count resets.
      */
     private static final int MAX_CONSECUTIVE_POLL_FAILURES = 5;
-
-    private final Duration lakeImportTimeout;
-    private final Duration lakePollInterval;
-
-    /** Test-friendly constructor without the Iceberg extractor — the pre-Gap-2 shape. */
-    public DatasetService(DatasetRepository datasetRepository,
-                          DataRepositoryService repositoryService,
-                          LakeClient lakeClient,
-                          OperatorOrchestrator orchestrator,
-                          JobService jobService,
-                          UsageService usage,
-                          LicenseService licenses,
-                          Optional<TableExtractor> tableExtractor,
-                          Optional<ObjectStorageExtractor> objectStorageExtractor,
-                          Optional<DatasetRefreshRepository> datasetRefreshRepository,
-                          Optional<RelationalCatalogHarvestTrigger> harvestTrigger,
-                          IntegrationModelService integrationModels,
-                          Optional<SingerTapExtractor> singerTapExtractor) {
-        this(datasetRepository, repositoryService, lakeClient, orchestrator, jobService, usage,
-                licenses, tableExtractor, objectStorageExtractor, datasetRefreshRepository,
-                harvestTrigger, integrationModels, singerTapExtractor, Optional.empty());
-    }
-
-    /** Test-friendly constructor at the production poll cadence. */
-    public DatasetService(DatasetRepository datasetRepository,
-                          DataRepositoryService repositoryService,
-                          LakeClient lakeClient,
-                          OperatorOrchestrator orchestrator,
-                          JobService jobService,
-                          UsageService usage,
-                          LicenseService licenses,
-                          Optional<TableExtractor> tableExtractor,
-                          Optional<ObjectStorageExtractor> objectStorageExtractor,
-                          Optional<DatasetRefreshRepository> datasetRefreshRepository,
-                          Optional<RelationalCatalogHarvestTrigger> harvestTrigger,
-                          IntegrationModelService integrationModels,
-                          Optional<SingerTapExtractor> singerTapExtractor,
-                          Optional<IcebergTableExtractor> icebergExtractor) {
-        this(datasetRepository, repositoryService, lakeClient, orchestrator, jobService, usage,
-                licenses, tableExtractor, objectStorageExtractor, datasetRefreshRepository,
-                harvestTrigger, integrationModels, singerTapExtractor, icebergExtractor,
-                DEFAULT_LAKE_IMPORT_TIMEOUT, DEFAULT_LAKE_POLL_INTERVAL);
-    }
 
     @org.springframework.beans.factory.annotation.Autowired
     public DatasetService(DatasetRepository datasetRepository,
@@ -245,6 +228,7 @@ public class DatasetService {
         this.datasetRefreshRepository = datasetRefreshRepository;
         this.harvestTrigger = harvestTrigger;
         this.integrationModels = integrationModels;
+        this.previewer = new DatasetPreviewer(repositoryService, datasetRepository, lakeClient);
     }
 
     /**
@@ -252,12 +236,45 @@ public class DatasetService {
      */
     @Transactional(readOnly = true)
     public List<Dataset> listDatasets(AuthenticatedUser caller, UUID projectId, UUID repositoryId) {
-        repositoryService.getRepository(caller, projectId, repositoryId);
-        return datasetRepository.findAllByRepository(new TenantContext(caller.tenantId().toString()), repositoryId);
+        repositoryService.getRepository(caller, projectId, repositoryId, ProjectAccess.Need.READ);
+        return datasetRepository.findAllByRepository(caller.tenant(), repositoryId);
+    }
+
+    /** A dataset with the repository it belongs to — what its access mode is decided from. */
+    public record ListedDataset(Dataset dataset, DataRepository repository) {
     }
 
     /**
-     * The column profiles stored for one dataset, every generation (subject) at once (J3-F1).
+     * Every dataset of every repository the caller can see (UI audit J8-F2): the Datasets list's
+     * one read, where the SPA asked each project for its repositories and each repository for its
+     * datasets — an N+1 over HTTP that re-paid every round trip on each visit, and that let one
+     * slow source silently hide its rows. Visibility is exactly
+     * {@link DataRepositoryService#listVisibleRepositories}'s.
+     *
+     * <p>Grouped in the order of those repositories, so two loads list the same data the same way.
+     */
+    @Transactional(readOnly = true)
+    public List<ListedDataset> listVisibleDatasets(AuthenticatedUser caller) {
+        List<DataRepository> repositories = repositoryService.listVisibleRepositories(caller);
+        java.util.Map<UUID, DataRepository> byId = new java.util.LinkedHashMap<>();
+        java.util.Map<UUID, Integer> position = new java.util.HashMap<>();
+        for (DataRepository repository : repositories) {
+            position.put(repository.id(), byId.size());
+            byId.put(repository.id(), repository);
+        }
+        List<Dataset> datasets = datasetRepository.findAllByRepositories(
+                caller.tenant(), List.copyOf(byId.keySet()));
+        return datasets.stream()
+                .filter(d -> byId.containsKey(d.repositoryId()))
+                .sorted(java.util.Comparator.comparingInt(d -> position.getOrDefault(d.repositoryId(), Integer.MAX_VALUE)))
+                .map(d -> new ListedDataset(d, java.util.Objects.requireNonNull(byId.get(d.repositoryId()))))
+                .toList();
+    }
+
+    /**
+     * The column profiles stored for one dataset, every generation (subject) at once (J3-F1), with
+     * what each generation's run observed beside them (J3-F10): the rows it read, how long it took,
+     * and the columns it left out — none of which the columns can say.
      *
      * <p>Bootstrap persists a SNAPSHOT generation, a compile persists WRAPPER_OUTPUT (and
      * FEDERATED_LIVE for a live class), and a relational harvest persists HARVESTED rows — none of
@@ -266,17 +283,76 @@ public class DatasetService {
      *
      * <p>The dataset must belong to the repository named in the path. {@code findById} is scoped
      * to the tenant, not the repository, and a by-id read that ignores the path would let a
-     * member of one project read another project's evidence by guessing a dataset id.
+     * member of one project read another project's evidence by guessing a dataset id. The runs
+     * are read only once the dataset is known to be the path's.
      */
     @Transactional(readOnly = true)
-    public List<ColumnProfile> listColumnProfiles(AuthenticatedUser caller, UUID projectId,
-                                                  UUID repositoryId, UUID datasetId) {
-        repositoryService.getRepository(caller, projectId, repositoryId);
-        TenantContext tenant = new TenantContext(caller.tenantId().toString());
+    public StoredProfiles storedProfiles(AuthenticatedUser caller, UUID projectId,
+                                         UUID repositoryId, UUID datasetId) {
+        repositoryService.getRepository(caller, projectId, repositoryId, ProjectAccess.Need.READ);
+        TenantContext tenant = caller.tenant();
+        List<ColumnProfile> columns = requireDatasetIn(datasetRepository, tenant, repositoryId, datasetId,
+                "Dataset not found: " + datasetId).columns();
+        return new StoredProfiles(columns, datasetRepository.findProfileRuns(tenant, datasetId));
+    }
+
+    /**
+     * The dataset, when it is the path repository's; a 404 carrying {@code notFoundMessage}
+     * otherwise. {@code findById} is tenant-scoped only, so without the repository filter a URL
+     * naming one repository reaches another's dataset (review UA5 — naming an upload repository
+     * in the URL let a live dataset be renamed). 404 either way, never "it exists elsewhere".
+     *
+     * <p>Static, over the port, so a test that mocks this service cannot turn the check into a
+     * null; and not a default method on the port, which a Mockito mock would answer with empty.
+     */
+    static Dataset requireDatasetIn(DatasetRepository datasetRepository, TenantContext tenant,
+                                    UUID repositoryId, UUID datasetId, String notFoundMessage) {
         return datasetRepository.findById(tenant, datasetId)
                 .filter(d -> d.repositoryId().equals(repositoryId))
-                .map(Dataset::columns)
+                .orElseThrow(() -> new ResourceNotFoundException(notFoundMessage));
+    }
+
+    /**
+     * The dataset, when the caller has {@code need} of the repository's project and the dataset is
+     * that repository's; a 404 otherwise, for a route outside this service that names a dataset
+     * under a repository.
+     */
+    @Transactional(readOnly = true)
+    public Dataset getDataset(AuthenticatedUser caller, UUID projectId, UUID repositoryId,
+                              UUID datasetId, ProjectAccess.Need need) {
+        repositoryService.getRepository(caller, projectId, repositoryId, need);
+        return requireDatasetIn(datasetRepository, caller.tenant(), repositoryId, datasetId,
+                "Dataset not found: " + datasetId);
+    }
+
+    /** The profile rows of a dataset and the run summary of each generation that has one. */
+    public record StoredProfiles(List<ColumnProfile> columns, List<edu.upc.dtak.aran.core.domain.ProfileRun> runs) {}
+
+    /**
+     * The dataset, when it is one of this project's — its repository belongs to the project — for
+     * a project-scoped route that names a dataset by id alone (the model's wrapper save and its dry
+     * run, review of C1). {@code findById} is tenant-scoped, not project-scoped: without this a
+     * member of project A could run verify-wrapper over project B's dataset by putting B's id in
+     * A's path, and read B's column names out of a binder error. Another project's dataset is a
+     * 404, as an unknown one is — the answer must not confirm it exists.
+     */
+    @Transactional(readOnly = true)
+    public Dataset getProjectDataset(AuthenticatedUser caller, UUID projectId, UUID datasetId,
+                                     ProjectAccess.Need need) {
+        TenantContext tenant = caller.tenant();
+        Dataset dataset = datasetRepository.findById(tenant, datasetId)
                 .orElseThrow(() -> new ResourceNotFoundException("Dataset not found: " + datasetId));
+        try {
+            repositoryService.getRepository(caller, projectId, dataset.repositoryId(), need);
+        } catch (ProjectRoleRequiredException readableNotChangeable) {
+            // The caller reads this project, so the 403 confirms nothing; a 404 would tell a
+            // viewer their own project's dataset does not exist.
+            throw readableNotChangeable;
+        } catch (ResourceNotFoundException notThisProjects) {
+            // The sentence of a dataset that does not exist, word for word.
+            throw new ResourceNotFoundException("Dataset not found: " + datasetId);
+        }
+        return dataset;
     }
 
     /**
@@ -290,9 +366,9 @@ public class DatasetService {
      * and swallowed — it must never turn a successful registration into a failed one.
      */
     public Dataset registerDataset(AuthenticatedUser caller, UUID projectId, UUID repositoryId, Dataset dataset) {
-        DataRepository repository = repositoryService.getRepository(caller, projectId, repositoryId);
+        DataRepository repository = repositoryService.getRepository(caller, projectId, repositoryId, ProjectAccess.Need.CHANGE);
 
-        Dataset saved = datasetRepository.save(new TenantContext(caller.tenantId().toString()), dataset);
+        Dataset saved = datasetRepository.save(caller.tenant(), dataset);
         harvestIfRelational(caller.tenantId(), repository);
         return saved;
     }
@@ -304,21 +380,24 @@ public class DatasetService {
      * <p>This is what {@code POST …/datasets} without a file calls. A live table has nothing to
      * upload, so registration used to be the whole request: the row came back with no status, no
      * job ran, and the dataset sat unbootstrapped until someone found a way to start one. It is
-     * persisted {@code PENDING} now and the job id comes back with it. Every other repository
-     * kind keeps the plain registration: there is nothing a no-file bootstrap could read.
+     * persisted {@code PENDING} now and the job id comes back with it. An Iceberg REST catalog's
+     * table is read live the same way (audit J2-F8: its bare registration started no bootstrap at
+     * all, so "read live" left a dataset no query could reach). Every other repository kind keeps
+     * the plain registration: there is nothing a no-file bootstrap could read — object storage
+     * resolves FEDERATED too, but bootstrap has no live path for it (V35), so it is not let in.
      */
     public DatasetRegistration registerDatasetForLiveRead(AuthenticatedUser caller, UUID projectId,
                                                           UUID repositoryId, Dataset dataset) {
-        DataRepository repository = repositoryService.getRepository(caller, projectId, repositoryId);
-        boolean live = repository instanceof RelationalDatabaseRepository
-                && SourceAccess.resolve(repository, dataset.name(), false) == AccessMode.FEDERATED;
+        DataRepository repository = repositoryService.getRepository(caller, projectId, repositoryId, ProjectAccess.Need.CHANGE);
+        boolean live = isLiveReadable(repository, dataset.name());
         if (!live) {
             return new DatasetRegistration(registerDataset(caller, projectId, repositoryId, dataset), null);
         }
         Dataset saved = registerDataset(caller, projectId, repositoryId, new Dataset(
                 dataset.id(), dataset.repositoryId(), dataset.name(), dataset.description(),
-                dataset.snapshotId(), dataset.columns(), dataset.graphJson(), DatasetStatus.PENDING));
-        TenantContext tenant = new TenantContext(caller.tenantId().toString());
+                dataset.snapshotId(), dataset.columns(), dataset.graphJson(), DatasetStatus.PENDING,
+                dataset.displayLabel()));
+        TenantContext tenant = caller.tenant();
         UUID datasetId = saved.id();
         Job job = jobService.submit(
                 tenant,
@@ -326,8 +405,24 @@ public class DatasetService {
                 "dataset:bootstrap",
                 Map.of("datasetId", datasetId.toString()),
                 caller.userId(),
-                progress -> runBootstrapPipeline(tenant, caller.userId(), datasetId, null, progress));
+                progress -> runBootstrapPipeline(tenant, caller.userId(), datasetId, null, progress),
+                () -> failIfStillPending(tenant, datasetId));
         return new DatasetRegistration(datasetRepository.findById(tenant, datasetId).orElse(saved), job.id());
+    }
+
+    /**
+     * Whether a dataset registered under this name, with no file, is one bootstrap can read live:
+     * a federated relational repository's table, or an Iceberg REST catalog's (J2-F8).
+     *
+     * <p>Object storage is excluded although {@link SourceAccess#resolve} says FEDERATED for an
+     * uncopied object: no path enrols a bucket object live yet (V35, UI-OD13 — the picker says
+     * "connect only — upload files"), so such a dataset is an upload that has not landed.
+     * {@code canReadLive} in {@code aran-web/src/lib/enrolment.ts} makes the same call.
+     */
+    public static boolean isLiveReadable(DataRepository repository, String datasetName) {
+        return (repository instanceof RelationalDatabaseRepository
+                        || repository instanceof IcebergRestRepository)
+                && SourceAccess.resolve(repository, datasetName, false) == AccessMode.FEDERATED;
     }
 
     /**
@@ -350,7 +445,7 @@ public class DatasetService {
     }
 
     /**
-     * As the five-argument overload, but also carries the originally uploaded file's
+     * As the six-argument overload, but also carries the originally uploaded file's
      * name through to bootstrap-time format detection (F14). The dataset's own display name
      * ({@code dataset.name()}, e.g. "venues") routinely has no extension, so it is
      * useless as a format hint; the real filename ("venues.parquet") is only ever
@@ -359,12 +454,12 @@ public class DatasetService {
      */
     public DatasetRegistration registerDatasetWithFile(AuthenticatedUser caller, UUID projectId, UUID repositoryId, Dataset dataset, byte[] fileBytes, String contentType, String originalFilename) {
         // Visibility and ownership: refused here, before a single byte reaches the lake.
-        DataRepository repository = repositoryService.getRepository(caller, projectId, repositoryId);
+        DataRepository repository = repositoryService.getRepository(caller, projectId, repositoryId, ProjectAccess.Need.CHANGE);
         // So is a name the repository already holds (J2-F21). The row is saved only after the
         // upload, so without this the unique constraint refused it after every byte had been
         // sent — minutes of upload ending in a generic 500. A concurrent registration can still
         // win the race; the constraint stays the backstop, and it too answers 409.
-        requireNameFree(new TenantContext(caller.tenantId().toString()), repositoryId, repository,
+        requireNameFree(caller.tenant(), repositoryId, repository,
                 dataset.name());
 
         long started = System.currentTimeMillis();
@@ -372,13 +467,10 @@ public class DatasetService {
         // Before the upload, and counting what it is about to add: a ceiling you only discover
         // after crossing it is not a ceiling. Unset on every OSS install by default.
         licenses.requireWithinStorageLimit(caller, sizeBytes);
-        LakeClient.InitUploadResponse initResponse = lakeClient.initUpload(caller.tenantId(), dataset.id(), sizeBytes, contentType);
-        lakeClient.uploadToS3(initResponse.uploadUrl(), fileBytes, contentType);
-        String hash = lakeClient.computeSha256(fileBytes);
-        String snapshotId = lakeClient.completeUpload(caller.tenantId(), initResponse.uploadId(), hash, sizeBytes);
+        String snapshotId = LakeUploads.upload(lakeClient, caller.tenantId(), dataset.id(), fileBytes, contentType);
 
-        Dataset datasetWithSnapshot = new Dataset(dataset.id(), dataset.repositoryId(), dataset.name(), dataset.description(), snapshotId, dataset.columns(), dataset.graphJson(), DatasetStatus.PENDING);
-        TenantContext tenant = new TenantContext(caller.tenantId().toString());
+        Dataset datasetWithSnapshot = new Dataset(dataset.id(), dataset.repositoryId(), dataset.name(), dataset.description(), snapshotId, dataset.columns(), dataset.graphJson(), DatasetStatus.PENDING, dataset.displayLabel());
+        TenantContext tenant = caller.tenant();
         Dataset saved = datasetRepository.save(tenant, datasetWithSnapshot);
         UUID datasetId = saved.id();
 
@@ -393,7 +485,8 @@ public class DatasetService {
                 "dataset:bootstrap",
                 Map.of("datasetId", datasetId.toString()),
                 caller.userId(),
-                progress -> runBootstrapPipeline(tenant, caller.userId(), datasetId, originalFilename, progress));
+                progress -> runBootstrapPipeline(tenant, caller.userId(), datasetId, originalFilename, progress),
+                () -> failIfStillPending(tenant, datasetId));
 
         return new DatasetRegistration(datasetRepository.findById(tenant, datasetId).orElse(saved), job.id());
     }
@@ -409,9 +502,47 @@ public class DatasetService {
     private Map<String, String> runBootstrapPipeline(TenantContext tenant, UUID actor, UUID datasetId,
                                                      String filenameHint,
                                                      edu.upc.dtak.aran.core.operator.ProgressReporter progress) {
-        Map<String, String> bootstrapParams = (filenameHint == null || filenameHint.isBlank())
-                ? Map.of("datasetId", datasetId.toString())
-                : Map.of("datasetId", datasetId.toString(), "filenameHint", filenameHint);
+        return runBootstrapPipeline(tenant, actor, datasetId, filenameHint, false, progress);
+    }
+
+    /**
+     * As above; {@code force} applies a schema the drift gate would withhold — the decision a
+     * person made when they applied a held version anyway ({@link DatasetVersionService}).
+     */
+    Map<String, String> runBootstrapPipeline(TenantContext tenant, UUID actor, UUID datasetId,
+                                             @Nullable String filenameHint, boolean force,
+                                             edu.upc.dtak.aran.core.operator.ProgressReporter progress) {
+        return runBootstrapPipeline(tenant, actor, datasetId, filenameHint, force, () -> { }, () -> { }, progress);
+    }
+
+    /**
+     * As above, telling {@code onOperatorFailed} when — and only when — the bootstrapping operator
+     * itself failed, so the source graph was not rewritten. A caller that attached new bytes before
+     * the bootstrap puts the previous ones back there ({@link DatasetVersionService}); it must not
+     * do so on a failure AFTER the operator wrote the graph (marking READY, re-seeding wrappers),
+     * or the old bytes would serve under the new graph — the window REFRESH_DRIFT-1 closed. Runs
+     * after the FAILED write, so the caller's restored status is the one that stays.
+     *
+     * <p>{@code onOperatorApplied} runs the moment the operator has written the new graph — before
+     * this pipeline's own READY write and the post-write steps, any of which may still fail the
+     * job. What the attached bytes being live settles is settled there: a held version applied, or
+     * superseded, is released even when the wrapper re-seed then throws (C3 review) — otherwise it
+     * stayed on a dataset whose graph already described other bytes. Runs before the READY write so
+     * the status reflects the release.
+     */
+    Map<String, String> runBootstrapPipeline(TenantContext tenant, UUID actor, UUID datasetId,
+                                             @Nullable String filenameHint, boolean force,
+                                             Runnable onOperatorFailed,
+                                             Runnable onOperatorApplied,
+                                             edu.upc.dtak.aran.core.operator.ProgressReporter progress) {
+        Map<String, String> bootstrapParams = new java.util.HashMap<>();
+        bootstrapParams.put("datasetId", datasetId.toString());
+        if (filenameHint != null && !filenameHint.isBlank()) {
+            bootstrapParams.put("filenameHint", filenameHint);
+        }
+        if (force) {
+            bootstrapParams.put("force", "true");
+        }
         OperatorRequest req = new OperatorRequest(
                 tenant.value(),
                 actor,
@@ -421,15 +552,15 @@ public class DatasetService {
         try {
             result = orchestrator.execute("bootstrapping", req, progress);
         } catch (RuntimeException e) {
-            updateBootstrapStatus(tenant, datasetId, DatasetStatus.FAILED);
+            markFailedThen(tenant, datasetId, onOperatorFailed);
             throw e;
         }
         if (!result.success()) {
             log.warn("Auto-bootstrap failed for dataset {}: {}", datasetId, result.errorMessage());
-            updateBootstrapStatus(tenant, datasetId, DatasetStatus.FAILED);
+            markFailedThen(tenant, datasetId, onOperatorFailed);
             throw new JobFailureException(
-                    result.errorCode() != null ? result.errorCode() : "BOOTSTRAP_FAILED",
-                    result.errorMessage() != null ? result.errorMessage() : "bootstrapping reported failure");
+                    result.errorCodeOr("BOOTSTRAP_FAILED"),
+                    result.errorMessageOr("bootstrapping reported failure"));
         }
 
         // The operator succeeded but withheld the new schema because applying it would break
@@ -439,14 +570,15 @@ public class DatasetService {
         // Forcing READY here would be actively wrong twice over: it would claim the dataset is
         // serving a schema it is not, and it would send auto-profiling off to profile a snapshot
         // whose columns never made it into the graph, silently poisoning the CBO's statistics.
-        if ("false".equals(result.data().get(APPLIED_KEY))) {
+        if ("false".equals(result.data().get(BootstrapResultKeys.APPLIED))) {
             log.info("Bootstrap of dataset {} withheld by schema drift: {}",
-                    datasetId, result.data().get(DRIFT_SUMMARY_KEY));
+                    datasetId, result.data().get(BootstrapResultKeys.DRIFT_SUMMARY));
             updateBootstrapStatus(tenant, datasetId, DatasetStatus.DRIFTED);
             progress.stage("blocked by schema drift");
             return result.data();
         }
 
+        onOperatorApplied.run();
         updateBootstrapStatus(tenant, datasetId, DatasetStatus.READY);
 
         // V47: the graph now carries this dataset's freshly generated per-class wrapper SQL. Any
@@ -462,6 +594,7 @@ public class DatasetService {
 
         // Phase 1b: Synchronous Stats Freshness — Trigger profiling immediately
         // after bootstrap completes so Calcite CBO is always in sync with the lake snapshot.
+        OperatorResult profiled = null;
         try {
             Dataset ds = datasetRepository.findById(tenant, datasetId).orElse(null);
             if (ds != null && ds.snapshotId() != null) {
@@ -475,16 +608,70 @@ public class DatasetService {
                             "varcharOnly", "false"
                         ));
                 progress.stage("triggering auto-profiling");
-                orchestrator.execute("profiling", profileReq, progress);
+                profiled = orchestrator.execute("profiling", profileReq, progress);
             }
         } catch (Exception e) {
-            log.warn("Auto-profiling failed for dataset {}, but bootstrap succeeded: {}", datasetId, e.getMessage());
+            profiled = OperatorResult.failure("PROFILING_INVOCATION_FAILED",
+                    e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
         }
 
         // The job's last visible stage is "done" whatever became of the
         // best-effort profiling (freyja may be absent) — the job did succeed.
         progress.stage("done");
-        return result.data();
+        if (profiled == null || profiled.success()) {
+            return result.data();
+        }
+        // The profiling operator reports failure as a result, not an exception. Dropping it left a
+        // READY dataset, a SUCCEEDED job and an empty Profile tab with nothing anywhere saying why:
+        // join discovery found nothing and the planner fell back to guesses. The job stays
+        // SUCCEEDED, since the dataset is usable, and its result carries the reason the web client
+        // shows on the Profile tab and in the jobs drawer.
+        String code = profiled.errorCodeOr("PROFILING_FAILED");
+        String reason = publicReason(profiled.errorMessageOr("the profiling service gave no reason"));
+        log.warn("Profiling did not run for dataset {} after its bootstrap succeeded: {} {}",
+                datasetId, code, reason);
+        Map<String, String> withProfiling = new java.util.LinkedHashMap<>(result.data());
+        withProfiling.put(PROFILING, PROFILING_FAILED);
+        withProfiling.put(PROFILING_ERROR_CODE, code);
+        withProfiling.put(PROFILING_ERROR, reason);
+        return withProfiling;
+    }
+
+    /**
+     * The job-result keys a bootstrap writes when its profiling step did not run, read by the web
+     * client (they do not change): {@code profiling=failed}, the operator's error code, and its
+     * sentence as {@link #publicReason} leaves it.
+     */
+    public static final String PROFILING = "profiling";
+    public static final String PROFILING_FAILED = "failed";
+    public static final String PROFILING_ERROR_CODE = "profilingErrorCode";
+    public static final String PROFILING_ERROR = "profilingError";
+
+    /** The code of an import whose copy from the source failed, with the extractor's sentence. */
+    public static final String IMPORT_FAILED = "IMPORT_FAILED";
+
+    private static final java.util.regex.Pattern ADDRESS =
+            java.util.regex.Pattern.compile("(?i)\\b[a-z][a-z0-9+.-]*://\\S+");
+    /** A libpq-style {@code host='…'} setting, as a federated scan's refusal quotes it. */
+    private static final java.util.regex.Pattern HOST_SETTING =
+            java.util.regex.Pattern.compile("(?i)\\bhost\\s*=\\s*('[^']*'|\"[^\"]*\"|[^\\s\"']+)");
+    /**
+     * A {@code name:port} pair, as the JDK writes a refused connection; the name must hold a letter
+     * or a dot, so a time such as {@code 10:00} is left alone.
+     */
+    private static final java.util.regex.Pattern NAME_PORT = java.util.regex.Pattern.compile(
+            "\\b(?=[A-Za-z0-9._/-]*[A-Za-z.])[A-Za-z0-9][A-Za-z0-9._/-]*:\\d{1,5}\\b");
+
+    /**
+     * An operator's failure sentence as every member of the organization may read it in a job
+     * result: credentials masked, and any address — a URL, a {@code host=} setting, a
+     * {@code name:port} pair — replaced, since where a service runs is the deployment's business,
+     * not the reader's.
+     */
+    static String publicReason(String message) {
+        String scrubbed = ADDRESS.matcher(Credentials.scrub(message)).replaceAll("<address>");
+        scrubbed = HOST_SETTING.matcher(scrubbed).replaceAll("host=<address>");
+        return NAME_PORT.matcher(scrubbed).replaceAll("<address>");
     }
 
     /**
@@ -513,42 +700,76 @@ public class DatasetService {
                         .map(RelationalEngine::displayName).orElse(relational.engine())
                         + " table " + tableName,
                 null, List.of(), null, DatasetStatus.PENDING);
-        TenantContext tenant = new TenantContext(caller.tenantId().toString());
-        Dataset saved = datasetRepository.save(tenant, dataset);
+        // Refreshable, manual by default: a schedule nobody chose is a surprising thing to start
+        // running against someone else's production database.
+        return submitImport(caller, projectId, dataset, "tableName", true, filenameHintFor(tableName),
+                datasetId -> progress -> materializeTable(caller, datasetId, relational, tableName, progress),
+                // Relational-dataset enrolment (Task 5): the table is now a known Aran dataset, so
+                // its repository's catalog is worth harvesting. Inside the job, not on the request
+                // thread — this method's own contract above ("nothing expensive on the request
+                // thread") applies to a live JDBC catalog read exactly as it does to the extract.
+                () -> harvestCatalog(caller.tenantId(), relational));
+    }
+
+    /**
+     * The import every register-from-source path makes: persist the dataset {@code PENDING},
+     * record its upstream when its kind can be refreshed, then — inside one {@code dataset:import}
+     * job whose id comes back with the registration — copy it, attach the copy and bootstrap it.
+     *
+     * <p>The dataset is named after its source (the table, stream, table identifier or object
+     * key), so its name is also the job's {@code sourceParamKey} parameter and what a refresh
+     * re-reads. A copy that fails marks the dataset {@code FAILED} before the job fails, since
+     * no bootstrap will run to write a status; {@code afterBootstrap} runs only once the bootstrap
+     * pipeline has returned.
+     *
+     * @param refreshable    whether to record a manual {@link DatasetRefresh} for the upstream;
+     *                       false for a kind refresh is not wired for
+     * @param copy           the kind's copy into the lake, given the saved dataset's id
+     */
+    private DatasetRegistration submitImport(AuthenticatedUser caller, UUID projectId, Dataset pending,
+                                             String sourceParamKey, boolean refreshable, String filenameHint,
+                                             java.util.function.Function<UUID, Rematerialize> copy,
+                                             Runnable afterBootstrap) {
+        UUID repositoryId = pending.repositoryId();
+        String source = pending.name();
+        TenantContext tenant = caller.tenant();
+        Dataset saved = datasetRepository.save(tenant, pending);
         UUID datasetId = saved.id();
 
-        // The dataset now has an upstream, so it becomes refreshable. Manual by default: a
-        // schedule nobody chose is a surprising thing to start running against someone else's
-        // production database.
-        datasetRefreshRepository.ifPresent(refreshes -> refreshes.save(tenant,
-                DatasetRefresh.manual(datasetId, caller.tenantId(), repositoryId, projectId,
-                        caller.userId(), tableName)));
+        if (refreshable) {
+            datasetRefreshRepository.ifPresent(refreshes -> refreshes.save(tenant,
+                    DatasetRefresh.manual(datasetId, caller.tenantId(), repositoryId, projectId,
+                            caller.userId(), source)));
+        }
 
-        Job job = jobService.submit(
+        Rematerialize copyThis = copy.apply(datasetId);
+        // A new dataset, so the claim is free; holding it keeps a refresh asked for before the
+        // first copy lands from attaching a second one under it.
+        claimCopy(tenant, datasetId, CopyWork.IMPORT, "Nothing was started.");
+        Job job = submitHoldingClaim(
                 tenant,
                 projectId,
                 "dataset:import",
-                Map.of("datasetId", datasetId.toString(), "tableName", tableName),
+                Map.of("datasetId", datasetId.toString(), sourceParamKey, source),
                 caller.userId(),
+                datasetId,
                 progress -> {
                     String snapshotId;
                     try {
-                        snapshotId = materializeTable(caller, datasetId, relational, tableName, progress);
+                        snapshotId = copyThis.run(progress);
+                        // A copy that comes back after its job was ended is not attached.
+                        progress.requireLive();
                     } catch (RuntimeException e) {
                         updateBootstrapStatus(tenant, datasetId, DatasetStatus.FAILED);
                         throw e;
                     }
                     attachSnapshot(tenant, datasetId, snapshotId);
                     Map<String, String> result = runBootstrapPipeline(
-                            tenant, caller.userId(), datasetId, filenameHintFor(tableName), progress);
-                    // Relational-dataset enrolment (Task 5): the table is now a known Aran dataset,
-                    // so its repository's catalog is worth harvesting. Inside the job, not on the
-                    // request thread — this method's own contract above ("nothing expensive on the
-                    // request thread") applies to a live JDBC catalog read exactly as it does to the
-                    // extract itself.
-                    harvestCatalog(caller.tenantId(), relational);
+                            tenant, caller.userId(), datasetId, filenameHint, progress);
+                    afterBootstrap.run();
                     return result;
-                });
+                },
+                () -> failIfStillPending(tenant, datasetId));
 
         return new DatasetRegistration(datasetRepository.findById(tenant, datasetId).orElse(saved), job.id());
     }
@@ -557,12 +778,10 @@ public class DatasetService {
      * Register a dataset from one stream of a Singer tap (T6): the tap runs, its records land in
      * the lake as parquet, then the regular bootstrap pipeline runs over that snapshot.
      *
-     * <p>Structurally the same method as {@link #registerDatasetFromRepositoryTable} — persist
-     * {@code PENDING}, record the upstream so the dataset is refreshable, do everything expensive
-     * inside one job whose id comes back with the registration, and reuse the same
-     * {@code initUpload}/{@code uploadToS3}/{@code completeUpload} tail. Only the acquisition
-     * differs, which is the whole point of the {@link SingerTapExtractor} port: a tap is the one
-     * source kind Aran reaches by running a program rather than by speaking a protocol.
+     * <p>The same {@link #submitImport} as every other import, with the same upload tail
+     * ({@link #uploadExtract}). Only the acquisition differs, which is the whole point of the
+     * {@link SingerTapExtractor} port: a tap is the one source kind Aran reaches by running a
+     * program rather than by speaking a protocol.
      */
     public DatasetRegistration registerDatasetFromSingerStream(AuthenticatedUser caller,
             UUID projectId, UUID repositoryId, String stream) {
@@ -572,36 +791,12 @@ public class DatasetService {
                 UUID.randomUUID(), repositoryId, stream,
                 "Pulled by the " + tap.tapId() + " tap, stream " + stream,
                 null, List.of(), null, DatasetStatus.PENDING);
-        TenantContext tenant = new TenantContext(caller.tenantId().toString());
-        Dataset saved = datasetRepository.save(tenant, dataset);
-        UUID datasetId = saved.id();
-
-        // Manual by default, like a table import: a tap calls someone else's API, often against a
-        // rate limit, and a schedule nobody chose is a surprising thing to start doing to it.
-        datasetRefreshRepository.ifPresent(refreshes -> refreshes.save(tenant,
-                DatasetRefresh.manual(datasetId, caller.tenantId(), repositoryId, projectId,
-                        caller.userId(), stream)));
-
-        Job job = jobService.submit(
-                tenant,
-                projectId,
-                "dataset:import",
-                Map.of("datasetId", datasetId.toString(), "stream", stream),
-                caller.userId(),
-                progress -> {
-                    String snapshotId;
-                    try {
-                        snapshotId = materializeStream(caller, datasetId, tap, stream, progress);
-                    } catch (RuntimeException e) {
-                        updateBootstrapStatus(tenant, datasetId, DatasetStatus.FAILED);
-                        throw e;
-                    }
-                    attachSnapshot(tenant, datasetId, snapshotId);
-                    return runBootstrapPipeline(
-                            tenant, caller.userId(), datasetId, filenameHintFor(stream), progress);
-                });
-
-        return new DatasetRegistration(datasetRepository.findById(tenant, datasetId).orElse(saved), job.id());
+        // Refreshable, manual by default like a table import: a tap calls someone else's API,
+        // often against a rate limit, and a schedule nobody chose is a surprising thing to start
+        // doing to it.
+        return submitImport(caller, projectId, dataset, "stream", true, filenameHintFor(stream),
+                datasetId -> progress -> materializeStream(caller, datasetId, tap, stream, progress),
+                () -> { });
     }
 
     /**
@@ -609,9 +804,8 @@ public class DatasetService {
      * current snapshot is read via DuckDB's {@code iceberg} extension, its rows land in the lake as
      * parquet, then the regular bootstrap pipeline runs over that snapshot. The MATERIALIZED
      * counterpart to federated Iceberg — federated re-reads the table's live metadata at query
-     * time, this takes a durable copy — and the exact structural mirror of
-     * {@link #registerDatasetFromSingerStream}: persist {@code PENDING}, record the upstream so the
-     * dataset is refreshable, do everything expensive inside one job, reuse the same upload tail.
+     * time, this takes a durable copy — through the same {@link #submitImport} and upload tail as
+     * every other import.
      */
     public DatasetRegistration registerDatasetFromIcebergTable(AuthenticatedUser caller,
             UUID projectId, UUID repositoryId, String tableIdentifier) {
@@ -622,37 +816,13 @@ public class DatasetService {
                 UUID.randomUUID(), repositoryId, tableIdentifier,
                 "Copied from Iceberg table " + tableIdentifier,
                 null, List.of(), null, DatasetStatus.PENDING);
-        TenantContext tenant = new TenantContext(caller.tenantId().toString());
-        Dataset saved = datasetRepository.save(tenant, dataset);
-        UUID datasetId = saved.id();
-
-        // Manual by default, like a table import: re-reading someone's lakehouse on a schedule
-        // nobody chose is a surprising thing to start doing to it.
-        datasetRefreshRepository.ifPresent(refreshes -> refreshes.save(tenant,
-                DatasetRefresh.manual(datasetId, caller.tenantId(), repositoryId, projectId,
-                        caller.userId(), tableIdentifier)));
-
-        Job job = jobService.submit(
-                tenant,
-                projectId,
-                "dataset:import",
-                Map.of("datasetId", datasetId.toString(), "tableIdentifier", tableIdentifier),
-                caller.userId(),
-                progress -> {
-                    String snapshotId;
-                    try {
-                        snapshotId = materializeIcebergTable(
-                                caller, datasetId, catalog, tableIdentifier, progress);
-                    } catch (RuntimeException e) {
-                        updateBootstrapStatus(tenant, datasetId, DatasetStatus.FAILED);
-                        throw e;
-                    }
-                    attachSnapshot(tenant, datasetId, snapshotId);
-                    return runBootstrapPipeline(
-                            tenant, caller.userId(), datasetId, filenameHintFor(tableIdentifier), progress);
-                });
-
-        return new DatasetRegistration(datasetRepository.findById(tenant, datasetId).orElse(saved), job.id());
+        // Refreshable, manual by default like a table import: re-reading someone's lakehouse on a
+        // schedule nobody chose is a surprising thing to start doing to it.
+        return submitImport(caller, projectId, dataset, "tableIdentifier", true,
+                filenameHintFor(tableIdentifier),
+                datasetId -> progress -> materializeIcebergTable(
+                        caller, datasetId, catalog, tableIdentifier, progress),
+                () -> { });
     }
 
     /**
@@ -663,21 +833,17 @@ public class DatasetService {
      */
     private IcebergRestRepository requireImportableIcebergTable(
             AuthenticatedUser caller, UUID projectId, UUID repositoryId, String tableIdentifier) {
-        DataRepository repo = repositoryService.getRepository(caller, projectId, repositoryId);
+        DataRepository repo = repositoryService.getRepository(caller, projectId, repositoryId, ProjectAccess.Need.CHANGE);
         if (!(repo instanceof IcebergRestRepository catalog)) {
             throw new UnsupportedImportSourceException(
                     "Iceberg table import is only available for Iceberg REST catalog repositories. "
                     + "Use table import for relational sources or file upload for other kinds.");
         }
-        if (icebergExtractor == null) {
-            throw new UnsupportedImportSourceException(
-                    "This build has no Iceberg extractor available, so tables cannot be copied "
-                    + "into the lake. Use file upload instead.");
-        }
+        requireIcebergExtractor();
         if (tableIdentifier == null || tableIdentifier.isBlank()) {
             throw new IllegalArgumentException("tableIdentifier must not be blank");
         }
-        List<String> available = repositoryService.listAvailableDatasets(caller, projectId, repositoryId);
+        List<String> available = repositoryService.listAvailableDatasets(caller, projectId, repositoryId, ProjectAccess.Need.CHANGE);
         if (!available.contains(tableIdentifier)) {
             throw new IllegalArgumentException(
                     "Table '" + tableIdentifier + "' is not offered by this catalog (scan returned "
@@ -690,36 +856,20 @@ public class DatasetService {
      * Copy one Iceberg table's current contents into the lake and return the new snapshot id.
      *
      * <p>Deliberately identical in shape to {@link #materializeObject}: the extractor produces
-     * parquet bytes, the licence ceiling is checked against the bytes actually produced, and the
-     * same upload tail uploads them. Runs on a job worker thread.
+     * parquet bytes, and {@link #uploadExtract} checks the licence ceiling against the bytes
+     * actually produced and uploads them. Runs on a job worker thread.
      */
     private String materializeIcebergTable(AuthenticatedUser caller, UUID datasetId,
             IcebergRestRepository catalog, String tableIdentifier,
             edu.upc.dtak.aran.core.operator.ProgressReporter progress) {
-        if (icebergExtractor == null) {
-            throw new UnsupportedImportSourceException(
-                    "This build has no Iceberg extractor available, so tables cannot be copied "
-                    + "into the lake. Use file upload instead.");
-        }
+        IcebergTableExtractor extractor = requireIcebergExtractor();
         progress.stage("copying " + tableIdentifier + " via iceberg_scan");
         long started = System.currentTimeMillis();
 
-        IcebergTableExtractor.Extracted extracted =
-                icebergExtractor.extract(catalog, tableIdentifier, MAX_EXTRACT_BYTES);
+        ParquetExtract extracted = extract(() -> extractor.extract(catalog, tableIdentifier, MAX_EXTRACT_BYTES));
 
         progress.stage("uploading copy");
-        byte[] parquet = extracted.parquet();
-        long sizeBytes = parquet.length;
-        licenses.requireWithinStorageLimit(caller, sizeBytes);
-
-        LakeClient.InitUploadResponse init = lakeClient.initUpload(
-                caller.tenantId(), datasetId, sizeBytes, PARQUET_CONTENT_TYPE);
-        lakeClient.uploadToS3(init.uploadUrl(), parquet, PARQUET_CONTENT_TYPE);
-        String snapshotId = lakeClient.completeUpload(
-                caller.tenantId(), init.uploadId(), lakeClient.computeSha256(parquet), sizeBytes);
-
-        usage.record(caller, UsageKind.UPLOAD, System.currentTimeMillis() - started, null, sizeBytes);
-        return snapshotId;
+        return uploadExtract(caller, datasetId, extracted.parquet(), started);
     }
 
     /**
@@ -734,21 +884,17 @@ public class DatasetService {
     private SingerTapRepository requireImportableStream(
             AuthenticatedUser caller, UUID projectId, UUID repositoryId, String stream) {
 
-        DataRepository repo = repositoryService.getRepository(caller, projectId, repositoryId);
+        DataRepository repo = repositoryService.getRepository(caller, projectId, repositoryId, ProjectAccess.Need.CHANGE);
         if (!(repo instanceof SingerTapRepository tap)) {
             throw new UnsupportedImportSourceException(
                     "Stream import is only available for Singer tap repositories. Use table import "
                     + "for relational sources or file upload for other kinds.");
         }
-        if (singerTapExtractor == null) {
-            throw new UnsupportedImportSourceException(
-                    "This build cannot run Singer taps, so a stream cannot be imported. Use file "
-                    + "upload instead.");
-        }
+        requireTapExtractor();
         if (stream == null || stream.isBlank()) {
             throw new IllegalArgumentException("stream must not be blank");
         }
-        List<String> available = repositoryService.listAvailableDatasets(caller, projectId, repositoryId);
+        List<String> available = repositoryService.listAvailableDatasets(caller, projectId, repositoryId, ProjectAccess.Need.CHANGE);
         if (!available.contains(stream)) {
             throw new IllegalArgumentException(
                     "Stream '" + stream + "' is not offered by this tap (discovery returned "
@@ -761,37 +907,21 @@ public class DatasetService {
      * Run one stream and put its records in the lake, returning the new snapshot id.
      *
      * <p>Deliberately identical in shape to {@link #materializeByJdbcExtract} and
-     * {@link #materializeObject}: the extractor produces parquet bytes, the licence ceiling is
-     * checked against the bytes actually produced, and the same upload tail uploads them. Runs on a
+     * {@link #materializeObject}: the extractor produces parquet bytes, and {@link #uploadExtract}
+     * checks the licence ceiling against the bytes actually produced and uploads them. Runs on a
      * job worker thread — a tap paginating a SaaS API is minutes of work, not milliseconds.
      */
     private String materializeStream(AuthenticatedUser caller, UUID datasetId,
             SingerTapRepository tap, String stream,
             edu.upc.dtak.aran.core.operator.ProgressReporter progress) {
-        if (singerTapExtractor == null) {
-            throw new UnsupportedImportSourceException(
-                    "This build cannot run Singer taps, so a stream cannot be imported. Use file "
-                    + "upload instead.");
-        }
+        SingerTapExtractor extractor = requireTapExtractor();
         progress.stage("running the " + tap.tapId() + " tap for stream " + stream);
         long started = System.currentTimeMillis();
 
-        SingerTapExtractor.Extracted extracted =
-                singerTapExtractor.extract(tap, stream, MAX_EXTRACT_BYTES);
+        ParquetExtract extracted = extract(() -> extractor.extract(tap, stream, MAX_EXTRACT_BYTES));
 
         progress.stage("uploading records");
-        byte[] parquet = extracted.parquet();
-        long sizeBytes = parquet.length;
-        licenses.requireWithinStorageLimit(caller, sizeBytes);
-
-        LakeClient.InitUploadResponse init = lakeClient.initUpload(
-                caller.tenantId(), datasetId, sizeBytes, PARQUET_CONTENT_TYPE);
-        lakeClient.uploadToS3(init.uploadUrl(), parquet, PARQUET_CONTENT_TYPE);
-        String snapshotId = lakeClient.completeUpload(
-                caller.tenantId(), init.uploadId(), lakeClient.computeSha256(parquet), sizeBytes);
-
-        usage.record(caller, UsageKind.UPLOAD, System.currentTimeMillis() - started, null, sizeBytes);
-        return snapshotId;
+        return uploadExtract(caller, datasetId, extracted.parquet(), started);
     }
 
     /**
@@ -807,7 +937,7 @@ public class DatasetService {
             AuthenticatedUser caller, UUID projectId, UUID repositoryId, String tableName) {
 
         edu.upc.dtak.aran.core.domain.DataRepository repo =
-                repositoryService.getRepository(caller, projectId, repositoryId);
+                repositoryService.getRepository(caller, projectId, repositoryId, ProjectAccess.Need.CHANGE);
         RelationalEngine.BulkExtract mechanism = repo instanceof RelationalDatabaseRepository r0
                 ? RelationalEngines.defaults().find(r0.engine())
                         .map(RelationalEngine::bulkExtract)
@@ -818,15 +948,13 @@ public class DatasetService {
                     "Table import is not available for this repository\'s engine. "
                     + "Use file upload for other sources, or a federated repository for live passthrough.");
         }
-        if (mechanism == RelationalEngine.BulkExtract.JDBC_GENERIC && tableExtractor == null) {
-            throw new UnsupportedImportSourceException(
-                    "This build has no JDBC extract available, so " + relational.engine()
-                    + " tables cannot be imported. Use file upload instead.");
+        if (mechanism == RelationalEngine.BulkExtract.JDBC_GENERIC) {
+            requireTableExtractor(relational.engine());
         }
 
         // SQL-injection guard: the table name must be an exact member of what the
         // repository actually exposes — we never interpolate free-form input into SQL.
-        List<String> available = repositoryService.listAvailableDatasets(caller, projectId, repositoryId);
+        List<String> available = repositoryService.listAvailableDatasets(caller, projectId, repositoryId, ProjectAccess.Need.CHANGE);
         if (!available.contains(tableName)) {
             throw new IllegalArgumentException(
                     "Table \'" + tableName + "\' is not visible in this repository (scan returned "
@@ -954,21 +1082,41 @@ public class DatasetService {
         }
     }
 
+    /**
+     * Runs an extractor's copy, keeping the sentence of a failure it reports on purpose.
+     *
+     * <p>The extractors report what went wrong at the source — a tap's exit status, a driver's
+     * refusal, a bucket the credentials cannot bind — as {@link IllegalStateException}, and a
+     * dataset has no error of its own: the job row is the one place the person reads why. Left
+     * as it is, the job would carry the generic server sentence, and nobody could tell that the
+     * tap's settings or the account's permissions are what to fix. Addresses and credentials are
+     * removed from the sentence as from a profiling failure's reason, since every member of the
+     * project reads the job.
+     */
+    private static ParquetExtract extract(java.util.function.Supplier<ParquetExtract> copy) {
+        try {
+            return copy.get();
+        } catch (IllegalStateException | edu.upc.dtak.aran.core.source.SingerTapCatalog.TapNotAllowedException e) {
+            String message = e.getMessage();
+            if (message == null || message.isBlank()) {
+                throw e;
+            }
+            log.warn("Copying a dataset from its source failed", e);
+            throw new JobFailureException(IMPORT_FAILED, publicReason(message));
+        }
+    }
+
     /** Aran reads the table over JDBC, writes parquet, and uploads it like any other file. */
     private String materializeByJdbcExtract(AuthenticatedUser caller, UUID datasetId,
                                             RelationalDatabaseRepository relational, String tableName,
                                             edu.upc.dtak.aran.core.operator.ProgressReporter progress) {
-        if (tableExtractor == null) {
-            throw new UnsupportedImportSourceException(
-                    "This build has no JDBC extract available, so " + relational.engine()
-                    + " tables cannot be imported. Use file upload instead.");
-        }
+        TableExtractor extractor = requireTableExtractor(relational.engine());
         progress.stage("extracting " + tableName + " over JDBC");
         long started = System.currentTimeMillis();
 
-        TableExtractor.Extracted extracted;
+        ParquetExtract extracted;
         try {
-            extracted = tableExtractor.extract(relational, tableName, MAX_EXTRACT_BYTES);
+            extracted = extract(() -> extractor.extract(relational, tableName, MAX_EXTRACT_BYTES));
         } catch (UnsupportedOperationException e) {
             // The engine declared a mechanism this build cannot perform. That is a wiring mistake
             // rather than a user\'s, so it must not read as "your database is unsupported".
@@ -978,32 +1126,76 @@ public class DatasetService {
         }
 
         progress.stage("uploading extract");
-        byte[] parquet = extracted.parquet();
+        return uploadExtract(caller, datasetId, extracted.parquet(), started);
+    }
+
+    /**
+     * The tail every extract shares: the licence ceiling an uploaded file gets, the upload, and
+     * one usage record timed from {@code started} — the extract included.
+     *
+     * <p>The ceiling is checked after the extract rather than before because the source's size
+     * (a table on disk, an object, a stream) is not the parquet's size, and guessing would either
+     * refuse imports that fit or admit ones that do not.
+     */
+    private String uploadExtract(AuthenticatedUser caller, UUID datasetId, byte[] parquet, long started) {
         long sizeBytes = parquet.length;
-        // The same ceiling an uploaded file gets. Checked after the extract rather than before
-        // because the source table\'s size on disk is not the parquet\'s size, and guessing would
-        // either refuse imports that fit or admit ones that do not.
         licenses.requireWithinStorageLimit(caller, sizeBytes);
-
-        LakeClient.InitUploadResponse init = lakeClient.initUpload(
-                caller.tenantId(), datasetId, sizeBytes, PARQUET_CONTENT_TYPE);
-        lakeClient.uploadToS3(init.uploadUrl(), parquet, PARQUET_CONTENT_TYPE);
-        String snapshotId = lakeClient.completeUpload(
-                caller.tenantId(), init.uploadId(), lakeClient.computeSha256(parquet), sizeBytes);
-
+        String snapshotId = LakeUploads.upload(
+                lakeClient, caller.tenantId(), datasetId, parquet, LakeUploads.PARQUET_CONTENT_TYPE);
         usage.record(caller, UsageKind.UPLOAD, System.currentTimeMillis() - started, null, sizeBytes);
         return snapshotId;
+    }
+
+    // The extractors are runtimeOnly operator beans, so a build can genuinely lack one. Each is
+    // checked when the import is requested and again where it is used, with one message each.
+
+    private TableExtractor requireTableExtractor(String engine) {
+        TableExtractor extractor = tableExtractor;
+        if (extractor == null) {
+            throw new UnsupportedImportSourceException(
+                    "This build has no JDBC extract available, so " + engine
+                    + " tables cannot be imported. Use file upload instead.");
+        }
+        return extractor;
+    }
+
+    private ObjectStorageExtractor requireObjectExtractor() {
+        ObjectStorageExtractor extractor = objectStorageExtractor;
+        if (extractor == null) {
+            throw new UnsupportedImportSourceException(
+                    "This build has no object-storage extractor available, so objects cannot be "
+                    + "copied into the lake. Use file upload instead.");
+        }
+        return extractor;
+    }
+
+    private SingerTapExtractor requireTapExtractor() {
+        SingerTapExtractor extractor = singerTapExtractor;
+        if (extractor == null) {
+            throw new UnsupportedImportSourceException(
+                    "This build cannot run Singer taps, so a stream cannot be imported. Use file "
+                    + "upload instead.");
+        }
+        return extractor;
+    }
+
+    private IcebergTableExtractor requireIcebergExtractor() {
+        IcebergTableExtractor extractor = icebergExtractor;
+        if (extractor == null) {
+            throw new UnsupportedImportSourceException(
+                    "This build has no Iceberg extractor available, so tables cannot be copied "
+                    + "into the lake. Use file upload instead.");
+        }
+        return extractor;
     }
 
     /**
      * Register a dataset whose data is copied from one object in an object store: the object is read
      * live over {@code httpfs}, copied into the lake as parquet, then the regular bootstrap pipeline
      * runs over that snapshot. The MATERIALIZED counterpart to federated object storage — federated
-     * reads the {@code s3://} object at query time, this takes a durable copy — and the exact
-     * structural mirror of {@link #registerDatasetFromRepositoryTable}: persist {@code PENDING}
-     * immediately, do all the expensive work inside one job whose id comes back with the
-     * registration, reuse the same {@code initUpload}/{@code uploadToS3}/{@code completeUpload} tail
-     * every other materialize path takes.
+     * reads the {@code s3://} object at query time, this takes a durable copy — through the same
+     * {@link #submitImport} and upload tail ({@link #uploadExtract}) as every other import, except
+     * that it records no upstream: refresh is not wired for this kind.
      *
      * @param objectKey the object's key within the repository's bucket — the specific object to copy
      * @param format    the object's format ({@code PARQUET}/{@code CSV}/…); blank degrades to PARQUET
@@ -1017,31 +1209,10 @@ public class DatasetService {
                 UUID.randomUUID(), repositoryId, objectKey,
                 "Copied from " + objectStore.provider() + " object " + objectKey,
                 null, List.of(), null, DatasetStatus.PENDING);
-        TenantContext tenant = new TenantContext(caller.tenantId().toString());
-        Dataset saved = datasetRepository.save(tenant, dataset);
-        UUID datasetId = saved.id();
-
-        Job job = jobService.submit(
-                tenant,
-                projectId,
-                "dataset:import",
-                Map.of("datasetId", datasetId.toString(), "objectKey", objectKey),
-                caller.userId(),
-                progress -> {
-                    String snapshotId;
-                    try {
-                        snapshotId = materializeObject(
-                                caller, datasetId, objectStore, objectKey, format, progress);
-                    } catch (RuntimeException e) {
-                        updateBootstrapStatus(tenant, datasetId, DatasetStatus.FAILED);
-                        throw e;
-                    }
-                    attachSnapshot(tenant, datasetId, snapshotId);
-                    return runBootstrapPipeline(
-                            tenant, caller.userId(), datasetId, filenameHintForObject(objectKey), progress);
-                });
-
-        return new DatasetRegistration(datasetRepository.findById(tenant, datasetId).orElse(saved), job.id());
+        return submitImport(caller, projectId, dataset, "objectKey", false, filenameHintForObject(objectKey),
+                datasetId -> progress -> materializeObject(
+                        caller, datasetId, objectStore, objectKey, format, progress),
+                () -> { });
     }
 
     /**
@@ -1052,17 +1223,13 @@ public class DatasetService {
      */
     private ObjectStorageRepository requireImportableObject(
             AuthenticatedUser caller, UUID projectId, UUID repositoryId, String objectKey) {
-        DataRepository repo = repositoryService.getRepository(caller, projectId, repositoryId);
+        DataRepository repo = repositoryService.getRepository(caller, projectId, repositoryId, ProjectAccess.Need.CHANGE);
         if (!(repo instanceof ObjectStorageRepository objectStore)) {
             throw new UnsupportedImportSourceException(
                     "Object copy is only available for object-storage repositories. Use table import "
                     + "for relational sources or file upload for other kinds.");
         }
-        if (objectStorageExtractor == null) {
-            throw new UnsupportedImportSourceException(
-                    "This build has no object-storage extractor available, so objects cannot be "
-                    + "copied into the lake. Use file upload instead.");
-        }
+        requireObjectExtractor();
         if (objectKey == null || objectKey.isBlank()) {
             throw new IllegalArgumentException("objectKey must not be blank");
         }
@@ -1073,39 +1240,22 @@ public class DatasetService {
      * Copy one object's current contents into the lake and return the new snapshot id.
      *
      * <p>Deliberately identical in shape to {@link #materializeByJdbcExtract}: the extractor produces
-     * parquet bytes, the licence ceiling is checked against the bytes actually produced, and the same
-     * {@code initUpload}/{@code uploadToS3}/{@code completeUpload} tail uploads them. Only the
-     * extractor differs — one reads a table over JDBC, the other an object over httpfs — which is the
-     * whole point of the {@link ObjectStorageExtractor} port. Runs on a job worker thread.
+     * parquet bytes, and {@link #uploadExtract} checks the licence ceiling against the bytes
+     * actually produced and uploads them. Only the extractor differs — one reads a table over
+     * JDBC, the other an object over httpfs — which is the whole point of the
+     * {@link ObjectStorageExtractor} port. Runs on a job worker thread.
      */
     private String materializeObject(AuthenticatedUser caller, UUID datasetId,
             ObjectStorageRepository objectStore, String objectKey, String format,
             edu.upc.dtak.aran.core.operator.ProgressReporter progress) {
-        if (objectStorageExtractor == null) {
-            throw new UnsupportedImportSourceException(
-                    "This build has no object-storage extractor available, so objects cannot be "
-                    + "copied into the lake. Use file upload instead.");
-        }
+        ObjectStorageExtractor extractor = requireObjectExtractor();
         progress.stage("copying " + objectKey + " over httpfs");
         long started = System.currentTimeMillis();
 
-        ObjectStorageExtractor.Extracted extracted =
-                objectStorageExtractor.extract(objectStore, objectKey, format, MAX_EXTRACT_BYTES);
+        ParquetExtract extracted = extract(() -> extractor.extract(objectStore, objectKey, format, MAX_EXTRACT_BYTES));
 
         progress.stage("uploading copy");
-        byte[] parquet = extracted.parquet();
-        long sizeBytes = parquet.length;
-        // The same ceiling an uploaded file gets, checked against the parquet actually produced.
-        licenses.requireWithinStorageLimit(caller, sizeBytes);
-
-        LakeClient.InitUploadResponse init = lakeClient.initUpload(
-                caller.tenantId(), datasetId, sizeBytes, PARQUET_CONTENT_TYPE);
-        lakeClient.uploadToS3(init.uploadUrl(), parquet, PARQUET_CONTENT_TYPE);
-        String snapshotId = lakeClient.completeUpload(
-                caller.tenantId(), init.uploadId(), lakeClient.computeSha256(parquet), sizeBytes);
-
-        usage.record(caller, UsageKind.UPLOAD, System.currentTimeMillis() - started, null, sizeBytes);
-        return snapshotId;
+        return uploadExtract(caller, datasetId, extracted.parquet(), started);
     }
 
     /**
@@ -1113,7 +1263,7 @@ public class DatasetService {
      *
      * <p>The rule is F14's: the hint names the file that was <em>uploaded</em>. What
      * {@link #materializeObject} uploads is the extractor's parquet under
-     * {@link #PARQUET_CONTENT_TYPE} — never the object's own bytes — so the hint is a
+     * {@link LakeUploads#PARQUET_CONTENT_TYPE} — never the object's own bytes — so the hint is a
      * {@code .parquet} name whatever the key looked like. This used to pass a key containing a dot
      * through unchanged, which described the object read rather than the file produced, and for
      * {@code raw/people.csv} that is not a cosmetic mismatch: detection is N independent boolean
@@ -1135,20 +1285,108 @@ public class DatasetService {
     }
 
     /**
+     * Claim the dataset for one job that replaces its copy, or refuse: another holds it. The
+     * refusal names what holds it and ends with what the refused request left undone.
+     */
+    void claimCopy(TenantContext tenant, UUID datasetId, CopyWork work, String nothingDone) {
+        Claim claim = new Claim(work);
+        Claim holder = copyWork.putIfAbsent(datasetId, claim);
+        if (holder != null) {
+            String name = datasetRepository.findById(tenant, datasetId)
+                    .map(Dataset::shownName).orElse(datasetId.toString());
+            throw new ConflictException(DatasetVersionService.DATASET_BUSY,
+                    holder.work.busy.formatted(name) + " " + nothingDone);
+        }
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            // JobService hands a job to the executor only once this transaction commits, so after
+            // a rollback no job body runs to release the claim, and it would refuse every later
+            // refresh or version of the dataset until a restart.
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCompletion(int status) {
+                    if (status != STATUS_COMMITTED) {
+                        copyWork.remove(datasetId, claim);
+                    }
+                }
+            });
+        }
+    }
+
+    void releaseCopy(UUID datasetId) {
+        copyWork.remove(datasetId);
+    }
+
+    /**
+     * Submit a job that holds the dataset's claim from now until its body ends, however it ends.
+     * Released here too when the submission itself throws, since no body will run to do it.
+     *
+     * <p>A job the deadline ended keeps the claim until its body returns: a body stuck in a native
+     * call may still come back and write, and a second copy job started under it would meet those
+     * writes. {@code onTimeout} is the cleanup the deadline runs on the job's objects meanwhile.
+     */
+    private Job submitHoldingClaim(TenantContext tenant, UUID projectId, String type,
+                                   Map<String, String> parameters, UUID actor, UUID datasetId,
+                                   JobService.JobTask body, Runnable onTimeout) {
+        try {
+            return jobService.submit(tenant, projectId, type, parameters, actor, progress -> {
+                try {
+                    return body.run(progress);
+                } finally {
+                    releaseCopy(datasetId);
+                }
+            }, onTimeout);
+        } catch (RuntimeException e) {
+            releaseCopy(datasetId);
+            throw e;
+        }
+    }
+
+    /**
+     * Put the copy that served before an attempt back, with the status it is to have now. Nothing
+     * to do for a dataset that had no copy before: it keeps the new one.
+     */
+    void restoreCopy(TenantContext tenant, @Nullable Dataset before, @Nullable Instant takenBefore,
+                     DatasetStatus status) {
+        if (before == null || before.snapshotId() == null) {
+            return;
+        }
+        log.warn("The new copy of dataset {} was not applied; restoring snapshot {}",
+                before.id(), before.snapshotId());
+        reattach(tenant, before.id(), before.snapshotId(), takenBefore);
+        updateBootstrapStatus(tenant, before.id(), status);
+    }
+
+    /** When the dataset's current copy was taken, read before a new one replaces it; null if unknown. */
+    @Nullable Instant copyTakenAt(TenantContext tenant, UUID datasetId) {
+        return datasetRepository.snapshotTimes(tenant, List.of(datasetId)).get(datasetId);
+    }
+
+    /**
+     * Attach a previous copy again with the time it was taken: attaching stamps the copy as taken
+     * now, and the copy age a product's sources show would then call old bytes fresh.
+     */
+    private void reattach(TenantContext tenant, UUID datasetId, String snapshotId, @Nullable Instant takenAt) {
+        attachSnapshot(tenant, datasetId, snapshotId);
+        if (takenAt != null) {
+            datasetRepository.restoreSnapshotTime(tenant, datasetId, takenAt);
+        }
+    }
+
+    /**
      * Point the dataset at a newly produced snapshot.
      *
-     * <p>Bootstrap reads the dataset row, so this must land before it runs — and on a refresh it is
-     * also the moment queries start seeing the new copy. That is why the refresh path keeps the
+     * <p>Bootstrap reads the dataset row, so this must land before it runs. It is not the moment
+     * queries start seeing the new copy: a query reads the copy the project's ACTIVE schema version
+     * pins, which moves only when a rebuild that reads the re-bootstrapped source graph is promoted
+     * (a dataset read live, or live with a copy, is served differently). The refresh path keeps the
      * previous snapshot id in hand and calls this a second time when the drift gate withholds the
-     * new schema (REFRESH_DRIFT-1): the graph and the bytes have to be put back together.
+     * new schema (REFRESH_DRIFT-1): the source graph and the bytes have to be put back together.
      */
-    private void attachSnapshot(TenantContext tenant, UUID datasetId, String snapshotId) {
+    void attachSnapshot(TenantContext tenant, UUID datasetId, String snapshotId) {
         Dataset current = datasetRepository.findById(tenant, datasetId)
                 .orElseThrow(() -> new JobFailureException("DATASET_GONE",
                         "dataset " + datasetId + " disappeared during import"));
-        datasetRepository.save(tenant, new Dataset(
-                current.id(), current.repositoryId(), current.name(), current.description(),
-                snapshotId, current.columns(), current.graphJson(), current.bootstrapStatus()));
+        datasetRepository.save(tenant, current.withSnapshotId(snapshotId));
     }
 
     /**
@@ -1177,18 +1415,19 @@ public class DatasetService {
      * <p>One thing is <em>not</em> identical, and it is what noticing costs (REFRESH_DRIFT-1): a
      * first import that the drift gate withholds leaves nothing behind, whereas a refresh has
      * already replaced the copy the active graph was compiled against. So this path alone unwinds
-     * that — see {@link #blockedByDrift}.
+     * that — see {@link #blockedByDrift} — and a bootstrap that fails on the new copy is unwound
+     * the same way ({@link #restoreCopy}).
      *
      * <p>T6: which upstream is re-read is decided here and nowhere else. A Singer dataset's upstream
      * is a tap stream rather than a table, and everything after the re-read — the drift
-     * compensation, the outcome recording, the stale wrapper verdicts — is identical, so the two
-     * kinds differ by exactly one lambda rather than by a second copy of this method.
+     * compensation, the outcome recording, the stale wrapper verdicts — is identical, so the
+     * kinds differ by exactly one lambda rather than by a copy of this method each.
      *
      * @return the submitted job
      */
     public Job refreshDataset(AuthenticatedUser caller, UUID projectId, UUID repositoryId,
                               UUID datasetId, DatasetRefresh refresh) {
-        DataRepository repository = repositoryService.getRepository(caller, projectId, repositoryId);
+        DataRepository repository = repositoryService.getRepository(caller, projectId, repositoryId, ProjectAccess.Need.CHANGE);
         if (repository instanceof SingerTapRepository) {
             SingerTapRepository tap = requireImportableStream(
                     caller, projectId, repositoryId, refresh.sourceTable());
@@ -1216,7 +1455,10 @@ public class DatasetService {
                 () -> harvestCatalog(caller.tenantId(), relational));
     }
 
-    /** How a refresh re-reads its upstream. The only thing that differs between source kinds. */
+    /**
+     * How an import copies its upstream, or a refresh re-reads it. The only thing that differs
+     * between source kinds.
+     */
     @FunctionalInterface
     private interface Rematerialize {
         /** @return the new snapshot id */
@@ -1232,24 +1474,33 @@ public class DatasetService {
     private Job submitRefresh(AuthenticatedUser caller, UUID projectId, UUID datasetId,
                               DatasetRefresh refresh, Rematerialize rematerialize,
                               Runnable afterSuccess) {
-        TenantContext tenant = new TenantContext(caller.tenantId().toString());
-
-        return jobService.submit(
+        TenantContext tenant = caller.tenant();
+        // For the whole job: a second refresh reading this one's new copy as "the previous one"
+        // would put the wrong copy back when it fails.
+        claimCopy(tenant, datasetId, CopyWork.REFRESH,
+                "No refresh was started; try again once it has finished.");
+        return submitHoldingClaim(
                 tenant,
                 projectId,
                 "dataset:refresh",
                 Map.of("datasetId", datasetId.toString(), "tableName", refresh.sourceTable()),
                 caller.userId(),
+                datasetId,
                 progress -> {
                     // REFRESH_DRIFT-1: read before the copy, because attaching the copy is what
                     // overwrites it. This is the only pointer that can put the dataset back where
                     // the still-active graph expects to find its bytes.
-                    String priorSnapshotId = datasetRepository.findById(tenant, datasetId)
-                            .map(Dataset::snapshotId)
-                            .orElse(null);
+                    Dataset before = datasetRepository.findById(tenant, datasetId).orElse(null);
+                    String priorSnapshotId = before == null ? null : before.snapshotId();
+                    Instant priorTakenAt = copyTakenAt(tenant, datasetId);
+                    DatasetStatus statusBefore = before == null || before.bootstrapStatus() == null
+                            ? DatasetStatus.READY : before.bootstrapStatus();
                     String snapshotId;
                     try {
                         snapshotId = rematerialize.run(progress);
+                        // A copy that comes back after its job was ended is not attached: the
+                        // dataset keeps the copy it has.
+                        progress.requireLive();
                     } catch (RuntimeException e) {
                         // The dataset keeps its previous snapshot and stays queryable: a failed
                         // refresh must not take a working dataset down. The failure is recorded on
@@ -1260,9 +1511,13 @@ public class DatasetService {
                     attachSnapshot(tenant, datasetId, snapshotId);
                     Map<String, String> result;
                     try {
+                        // An operator that failed on the new bytes left the graph describing the
+                        // old ones, so the old copy goes back under it, as a new version's does: a
+                        // read placed on the row's copy would otherwise meet bytes no graph describes.
                         result = runBootstrapPipeline(
                                 tenant, caller.userId(), datasetId,
-                                filenameHintFor(refresh.sourceTable()), progress);
+                                filenameHintFor(refresh.sourceTable()), false,
+                                () -> restoreCopy(tenant, before, priorTakenAt, statusBefore), () -> { }, progress);
                     } catch (RuntimeException e) {
                         // REFRESH_DRIFT-1: same channel as the materialize failure above. Without
                         // this the refresh row stayed silent on a failed bootstrap — the freshness
@@ -1270,8 +1525,8 @@ public class DatasetService {
                         recordRefreshOutcome(tenant, refresh, e);
                         throw e;
                     }
-                    if ("false".equals(result.get(APPLIED_KEY))) {
-                        throw blockedByDrift(tenant, datasetId, refresh, priorSnapshotId, result);
+                    if ("false".equals(result.get(BootstrapResultKeys.APPLIED))) {
+                        throw blockedByDrift(tenant, datasetId, refresh, priorSnapshotId, priorTakenAt, result);
                     }
                     recordRefreshOutcome(tenant, refresh, null);
                     // T2 (audit WRAPPER_VERIFY-1): the new bytes invalidate any EXPANDED wrapper
@@ -1285,17 +1540,23 @@ public class DatasetService {
                     }
                     afterSuccess.run();
                     return result;
-                });
+                },
+                () -> recordRefreshOutcome(tenant, refresh, new JobFailureException(JobService.TIMEOUT_CODE,
+                        "The refresh ran past the job time limit and was stopped. The dataset keeps its"
+                                + " previous copy.")));
     }
 
     /**
      * REFRESH_DRIFT-1: undo a refresh whose new schema the drift gate refused to apply.
      *
      * <p>The attach has to come before the bootstrap — bootstrap reads the dataset row to find the
-     * bytes it is about to describe — so by the time the gate speaks, queries are already reading
-     * the new copy through wrappers compiled from the <em>old</em> graph. That is the wrong-results
-     * channel this closes: a dropped column errors, and a redefined one answers differently with
-     * nothing saying so. Putting the pointer back is the only thing that restores the pairing,
+     * bytes it is about to describe — so by the time the gate speaks, the row points at the new copy
+     * while the graph still describes the old one. Most queries read the copy the ACTIVE version
+     * pins, not the row's, but two readers take the row's: a dual-access read the planner forces
+     * onto the copy, and the next rebuild, which would compile the old graph's wrappers over the
+     * new bytes. That is the wrong-results channel this closes: a dropped column errors, and a
+     * redefined one answers differently with nothing saying so. Putting the pointer back is the
+     * only thing that restores the pairing,
      * because the graph is deliberately left alone for a human to decide about.
      *
      * <p>The job is failed rather than completed with a "blocked" marker in its result map. The
@@ -1314,12 +1575,20 @@ public class DatasetService {
     private JobFailureException blockedByDrift(TenantContext tenant, UUID datasetId,
                                                DatasetRefresh refresh,
                                                @Nullable String priorSnapshotId,
+                                               @Nullable Instant priorTakenAt,
                                                Map<String, String> bootstrapResult) {
-        String summary = bootstrapResult.get(DRIFT_SUMMARY_KEY);
+        String summary = bootstrapResult.get(BootstrapResultKeys.DRIFT_SUMMARY);
+        // The advice differs with what is attached afterwards. With the previous copy back, a
+        // re-bootstrap re-reads that copy and adopts nothing, so the way forward is the
+        // alignments and then another refresh. With no previous copy the new one stays attached,
+        // and a forced re-bootstrap does adopt it.
+        String advice = priorSnapshotId == null
+                ? "review the drift report, then re-bootstrap with force to adopt the new schema"
+                : "the dataset keeps its previous copy. Repair or reject the alignments that use"
+                        + " what changed, then refresh again";
         JobFailureException failure = new JobFailureException(
                 "REFRESH_BLOCKED_BY_DRIFT",
-                "blocked by schema drift — review the drift report and force a re-bootstrap to "
-                + "adopt the new schema"
+                "blocked by schema drift — " + advice
                 + (summary == null || summary.isBlank() ? "" : ". " + summary));
         // Recorded before the restore: if the dataset vanished under us, the reason the refresh
         // stopped is still the thing the user needs on the row.
@@ -1330,7 +1599,7 @@ public class DatasetService {
         } else {
             log.warn("Refresh of dataset {} was blocked by schema drift; restoring snapshot {}",
                     datasetId, priorSnapshotId);
-            attachSnapshot(tenant, datasetId, priorSnapshotId);
+            reattach(tenant, datasetId, priorSnapshotId, priorTakenAt);
         }
         return failure;
     }
@@ -1346,6 +1615,26 @@ public class DatasetService {
     }
 
     /**
+     * A job that timed out before its dataset's first bootstrap finished: FAILED, as at a restart,
+     * so the dataset takes a new version or a retry instead of refusing both. A dataset the stuck
+     * job had already moved on is left as it is.
+     */
+    private void failIfStillPending(TenantContext tenant, UUID datasetId) {
+        datasetRepository.findById(tenant, datasetId)
+                .filter(d -> d.bootstrapStatus() == DatasetStatus.PENDING)
+                .ifPresent(d -> datasetRepository.save(tenant, d.withBootstrapStatus(DatasetStatus.FAILED)));
+    }
+
+    /** The operator failed: say FAILED, then let the caller restore what it changed beforehand. */
+    private void markFailedThen(TenantContext tenant, UUID datasetId, Runnable onOperatorFailed) {
+        try {
+            updateBootstrapStatus(tenant, datasetId, DatasetStatus.FAILED);
+        } finally {
+            onOperatorFailed.run();
+        }
+    }
+
+    /**
      * Force the dataset's bootstrap status, whatever the operator did or did not write.
      *
      * <p>Runs on the job's worker thread, outside the registering request's
@@ -1356,262 +1645,67 @@ public class DatasetService {
             if (status == current.bootstrapStatus()) {
                 return;
             }
-            datasetRepository.save(tenant, new Dataset(
-                    current.id(), current.repositoryId(), current.name(), current.description(),
-                    current.snapshotId(), current.columns(), current.graphJson(), status));
+            datasetRepository.save(tenant, current.withBootstrapStatus(status));
         });
     }
 
     /** {@link #updateDataset}'s refusal code: the dataset is read live, and its name is its table. */
     public static final String LIVE_DATASET_RENAME = "LIVE_DATASET_RENAME";
 
+    /** {@link #updateDataset}'s refusal code: the identifier names the dataset's IRIs (UI-OD8). */
+    public static final String DATASET_IDENTIFIER_IMMUTABLE = "DATASET_IDENTIFIER_IMMUTABLE";
+
     /**
-     * Update an existing dataset definition, after verifying user access.
+     * Update a dataset's description and display label, after verifying user access.
      *
-     * <p><b>UI-OD8 (audit J2-F6): a dataset read live cannot be renamed.</b> Its name is the
-     * source table the live scan reads ({@code SourceAccess}'s FEDERATED), so a rename points
-     * every query over its class at a table that does not exist. The description stays editable.
-     * An upload may still be renamed — its bytes are in the lake under its id — though the next
-     * re-bootstrap re-mints its IRIs and is held as BREAKING drift, which the UI warns about.
-     * An immutable identifier under an editable display label is the C3 follow-up.
+     * <p><b>UI-OD8 (audit J2-F6): the identifier ({@code name}) does not change.</b> A dataset
+     * read live names its source table with it, so a rename pointed every query over its class at
+     * a table that does not exist ({@link #LIVE_DATASET_RENAME}, Tier A); an upload's every class
+     * and property IRI is minted from it, so a rename made the next re-bootstrap re-mint the whole
+     * source graph and be held as BREAKING drift ({@link #DATASET_IDENTIFIER_IMMUTABLE}, C3). A
+     * request that names a different identifier is refused with nothing written; what a person
+     * renames is the display label, written through {@link DatasetRepository#relabel} so that a
+     * job saving the row meanwhile cannot put the old one back.
      */
     public Dataset updateDataset(AuthenticatedUser caller, UUID projectId, UUID repositoryId, Dataset dataset) {
-        DataRepository repository = repositoryService.getRepository(caller, projectId, repositoryId);
+        DataRepository repository = repositoryService.getRepository(caller, projectId, repositoryId, ProjectAccess.Need.CHANGE);
 
-        TenantContext tenant = new TenantContext(caller.tenantId().toString());
-        // The dataset must be the path repository's: findById is tenant-scoped only, and the
-        // access mode below is read off that repository (review UA5 — naming an upload repository
-        // in the URL let a live dataset be renamed). 404 either way, never "it exists elsewhere".
-        Dataset existing = datasetRepository.findById(tenant, dataset.id())
-                .filter(d -> d.repositoryId().equals(repositoryId))
-                .orElseThrow(() -> new ResourceNotFoundException("dataset not found"));
-        if (!existing.name().equals(dataset.name())
-                && SourceAccess.resolve(repository, existing.name(), existing.snapshotId() != null)
-                        == AccessMode.FEDERATED) {
-            throw new StateConflictException(LIVE_DATASET_RENAME,
-                    "'" + existing.name() + "' is read live from its source, and its name is the "
-                            + "table every query reads: renaming it would break every query over "
-                            + "its class. Nothing was changed. Register the new table as its own "
-                            + "dataset instead.");
+        TenantContext tenant = caller.tenant();
+        // The access mode below is read off the path repository, so the dataset must be its.
+        Dataset existing = requireDatasetIn(datasetRepository, tenant, repositoryId, dataset.id(),
+                "dataset not found");
+        if (!existing.name().equals(dataset.name())) {
+            if (SourceAccess.resolve(repository, existing.name(), existing.snapshotId() != null)
+                    == AccessMode.FEDERATED) {
+                throw new ConflictException(LIVE_DATASET_RENAME,
+                        "'" + existing.name() + "' is read live from its source, and its name is the "
+                                + "table every query reads: renaming it would break every query over "
+                                + "its class. Nothing was changed. Give it a display label instead, or "
+                                + "register the new table as its own dataset.");
+            }
+            throw new ConflictException(DATASET_IDENTIFIER_IMMUTABLE,
+                    "'" + existing.name() + "' is this dataset's identifier: its classes and "
+                            + "properties are named from it, so it cannot change after registration. "
+                            + "Nothing was changed. Give it a display label instead.");
         }
 
-        Dataset merged = new Dataset(
-                existing.id(),
-                existing.repositoryId(),
-                dataset.name(),
-                dataset.description(),
-                existing.snapshotId(),
-                existing.columns(),
-                existing.graphJson(),
-                existing.bootstrapStatus()
-        );
-        return datasetRepository.save(tenant, merged);
+        Dataset current = existing;
+        if (!existing.description().equals(dataset.description())) {
+            current = datasetRepository.save(tenant, existing.withDescription(dataset.description()));
+        }
+        if (!java.util.Objects.equals(existing.displayLabel(), dataset.displayLabel())) {
+            current = datasetRepository.relabel(tenant, existing.id(), dataset.displayLabel())
+                    .orElseThrow(() -> new ResourceNotFoundException("dataset not found"));
+        }
+        return current;
     }
 
     /**
-     * Preview the first rows the given wrapper SQL produces over the dataset's snapshot.
-     *
-     * <p>{@code wrapperSql} is request-body text — the Wrapper tab sends whatever is in the
-     * editor, saved or not — so it gets the same two layers every other snapshot-executing path
-     * applies, in the same order (T3.6 / audit WRAPPER_VERIFY-3, which found this method running
-     * on a raw unconfined connection with the screen as its only layer): {@link
-     * WrapperSqlValidator}'s token screen first, fail-closed, before the repository is read or a
-     * byte is downloaded; then the connection's own filesystem lockdown, once the snapshot view
-     * exists. Unlike the query path there is no federated branch to skip — a preview always reads
-     * a downloaded snapshot FILE, never {@code postgres_scan}/{@code mysql_scan} — so the second
-     * layer always applies here.
+     * Preview the first rows the given wrapper SQL produces over the dataset's snapshot. The SQL is
+     * request-body text: {@link DatasetPreviewer#previewWrapper} screens it and runs it locked down.
      */
     public edu.upc.dtak.aran.core.domain.DatasetPreview previewWrapper(AuthenticatedUser caller, UUID projectId, UUID repositoryId, UUID datasetId, String wrapperSql) {
-        WrapperSqlValidator.validate(wrapperSql);
-
-        DataRepository repository = repositoryService.getRepository(caller, projectId, repositoryId);
-        TenantContext tenant = new TenantContext(caller.tenantId().toString());
-        Dataset dataset = datasetRepository.findById(tenant, datasetId)
-                .orElseThrow(() -> new IllegalArgumentException("dataset not found"));
-
-        if (dataset.snapshotId() == null) {
-            throw noStoredSnapshot(repository, dataset);
-        }
-
-        // WRAPPER_VERIFY-5: the scratch directory is owned by THIS try/finally, from creation.
-        // The temp file used to be created inside the try and deleted by an inner finally around
-        // the DuckDB connection alone, so anything that threw between the two — a download that
-        // returned nothing usable, the delimiter sniff, a driver that would not load — left the
-        // snapshot bytes on disk for good.
-        java.nio.file.Path workDir = null;
-        try {
-            // A per-invocation scratch DIRECTORY, not the shared temp root, for the same reason
-            // ConstraintDiscoveryOperator uses one: the lockdown below allowlists exactly this
-            // directory, and it holds only this preview's single file. Allowlisting the JVM's
-            // temp root would allowlist every other tenant's snapshot sitting next to it.
-            workDir = java.nio.file.Files.createTempDirectory("aran-wrapper-preview-");
-            LakeClient.SnapshotBytes blob = lakeClient.downloadSnapshot(caller.tenantId(), dataset.snapshotId());
-
-            java.nio.file.Path snapshotFile =
-                    java.nio.file.Files.createTempFile(workDir, "snapshot-", ".data");
-            java.nio.file.Files.write(snapshotFile, blob.bytes());
-
-            return runWrapperPreview(previewReadExpression(blob, dataset.name(), snapshotFile),
-                    wrapperSql, workDir);
-        } catch (Exception e) {
-            throw new PreviewFailedException("Failed to execute wrapper preview: " + e.getMessage(), e);
-        } finally {
-            deletePreviewScratchDir(workDir);
-        }
-    }
-
-    /**
-     * The DuckDB read expression for a downloaded snapshot.
-     *
-     * <p>WRAPPER_VERIFY-4: this used to know only JSON and CSV, so every parquet snapshot — what
-     * a relational import, a JDBC extract and an object-storage copy all produce — was read as
-     * delimited text and either failed or previewed garbage. {@link #isParquet} decides on the
-     * {@code PAR1} magic as well as the content type, because the content type an import records
-     * is not always the one that reaches here.
-     */
-    private String previewReadExpression(LakeClient.SnapshotBytes blob, String datasetName,
-                                         java.nio.file.Path snapshotFile) {
-        String path = Names.sqlLiteral(snapshotFile.toAbsolutePath().toString());
-        if (isParquet(blob)) {
-            return "read_parquet('" + path + "')";
-        }
-        String ct = blob.contentType() == null ? "" : blob.contentType().toLowerCase(java.util.Locale.ROOT);
-        if (ct.contains("json") || datasetName.toLowerCase(java.util.Locale.ROOT).endsWith(".json")) {
-            return "read_json_auto('" + path + "')";
-        }
-        return "read_csv_auto('" + path + "', delim='" + detectDelimiter(blob.bytes()) + "', header=true)";
-    }
-
-    /** The view a preview's {@code ${SNAPSHOT}} binds to — never the read expression itself. */
-    private static final String PREVIEW_SNAPSHOT_VIEW = "src_snapshot";
-
-    /** Rows a wrapper preview returns. The Wrapper tab shows a sample, not a result set. */
-    private static final int PREVIEW_ROW_LIMIT = 20;
-
-    /**
-     * Run the (already screened) wrapper SQL against the snapshot on a locked-down in-memory
-     * DuckDB, and read back at most {@link #PREVIEW_ROW_LIMIT} rows.
-     *
-     * <p>Binding the snapshot behind a view rather than substituting the read expression into the
-     * user's text is what makes the lockdown possible at all: the read expression is created
-     * before the filesystem is taken away, and the statement that runs afterwards names only a
-     * view. Same idiom as {@code QueryEngineOperator.verifyWrapper}'s scratch connection.
-     */
-    private edu.upc.dtak.aran.core.domain.DatasetPreview runWrapperPreview(
-            String readExpr, String wrapperSql, java.nio.file.Path allowedDir) throws Exception {
-        java.util.List<String> headers = new java.util.ArrayList<>();
-        java.util.List<java.util.List<Object>> rows = new java.util.ArrayList<>();
-
-        try (java.sql.Connection conn = edu.upc.dtak.aran.core.util.DuckDbSession.open()) {
-            try (java.sql.Statement stmt = conn.createStatement()) {
-                // Operator-built expression over the file just downloaded — not user text — so it
-                // is deliberately not subject to the wrapper screen; the wrapper only ever sees
-                // this view through ${SNAPSHOT}.
-                stmt.execute("CREATE OR REPLACE VIEW " + PREVIEW_SNAPSHOT_VIEW
-                        + " AS SELECT * FROM " + readExpr);
-                lockDownFilesystem(stmt, allowedDir);
-            }
-            String boundSql = wrapperSql.replace("${SNAPSHOT}", PREVIEW_SNAPSHOT_VIEW);
-            try (java.sql.Statement stmt = conn.createStatement();
-                 java.sql.ResultSet rs = stmt.executeQuery(capPreviewRows(boundSql))) {
-                java.sql.ResultSetMetaData meta = rs.getMetaData();
-                int colCount = meta.getColumnCount();
-                for (int i = 1; i <= colCount; i++) {
-                    headers.add(meta.getColumnName(i));
-                }
-                while (rs.next()) {
-                    java.util.List<Object> row = new java.util.ArrayList<>();
-                    for (int i = 1; i <= colCount; i++) {
-                        Object value = rs.getObject(i);
-                        row.add(value != null ? value.toString() : null);
-                    }
-                    rows.add(row);
-                }
-            }
-        }
-        return new edu.upc.dtak.aran.core.domain.DatasetPreview(headers, rows);
-    }
-
-    /**
-     * Bound the preview by wrapping the user's statement as a subquery, never by appending.
-     *
-     * <p>WRAPPER_VERIFY-5, and the same bug class {@code QueryEngineOperator.capRows} documents:
-     * {@code sql + " LIMIT 20"} is defeated by a trailing {@code --} comment (which swallows the
-     * clause outright, so the preview downloads and materialises the whole snapshot) and by a
-     * trailing semicolon (which makes it a parse error). A subquery keeps the user's comments,
-     * literals and their own LIMIT inside it, and caps whatever it produces. The newline before
-     * the closing paren is what stops a trailing comment from commenting the paren out.
-     */
-    static String capPreviewRows(String sql) {
-        String stripped = sql.strip();
-        while (stripped.endsWith(";")) {
-            stripped = stripped.substring(0, stripped.length() - 1).strip();
-        }
-        return "SELECT * FROM (\n" + stripped + "\n) AS _aran_preview LIMIT " + PREVIEW_ROW_LIMIT;
-    }
-
-    /**
-     * The three-statement DuckDB filesystem lockdown, in the one order that actually restricts
-     * anything — a local mirror of {@code DuckDbExecutor.lockDownFilesystem} (query-engine),
-     * whose javadoc and {@code DuckDbLockdownTest} are the canonical explanation: an
-     * {@code allowed_directories} list is an exemption list, not a restriction, and means nothing
-     * until {@code enable_external_access=false} has taken the filesystem away first.
-     *
-     * <p>Mirrored rather than imported because aran-core cannot depend on an operator module (the
-     * dependency runs the other way, and the operators are {@code runtimeOnly} in the
-     * application), exactly as {@code ConstraintDiscoveryOperator} already mirrors it for the same
-     * reason. The security-critical decision that IS shared — the {@link WrapperSqlValidator}
-     * token screen — lives here in core and is reused by both. Re-verify all three copies against
-     * {@code DuckDbLockdownTest} on any DuckDB engine bump.
-     */
-    static void lockDownFilesystem(java.sql.Statement stmt, java.nio.file.Path allowedDir)
-            throws Exception {
-        stmt.execute("SET allowed_directories=['"
-                + Names.sqlLiteral(allowedDir.toAbsolutePath().toString()) + "']");
-        stmt.execute("SET enable_external_access=false");
-        stmt.execute("SET lock_configuration=true");
-    }
-
-    /** Best-effort removal of a preview's scratch directory and the one file in it. */
-    private static void deletePreviewScratchDir(java.nio.file.@Nullable Path workDir) {
-        if (workDir == null) {
-            return;
-        }
-        try (java.util.stream.Stream<java.nio.file.Path> entries =
-                     java.nio.file.Files.list(workDir)) {
-            for (java.nio.file.Path entry : entries.toList()) {
-                java.nio.file.Files.deleteIfExists(entry);
-            }
-        } catch (Exception e) {
-            log.warn("Could not clear wrapper-preview scratch directory {}: {}", workDir, e.toString());
-        }
-        try {
-            java.nio.file.Files.deleteIfExists(workDir);
-        } catch (Exception e) {
-            log.warn("Could not delete wrapper-preview scratch directory {}: {}", workDir, e.toString());
-        }
-    }
-
-    /**
-     * The 409 for a preview of a dataset with no stored snapshot (J2-F12/J4-F13). Two different
-     * situations share the missing id, and the sentence tells them apart: a table a federated
-     * repository reads live never has a copy to preview, while an upload or import has one only
-     * once it lands.
-     *
-     * <p>Object storage is excluded from "read live" although {@link SourceAccess#resolve} says
-     * FEDERATED for an uncopied object: no path enrols a bucket object live yet (V35, UI-OD13 —
-     * the picker says "connect only — upload files"), so such a dataset is an upload that has not
-     * landed, and "query it through its integrated class" would send the user to a class that
-     * does not exist. {@code aran-web/src/lib/liveSource.ts} makes the same call.
-     */
-    private static ConflictException noStoredSnapshot(DataRepository repository, Dataset dataset) {
-        boolean live = !(repository instanceof ObjectStorageRepository)
-                && SourceAccess.resolve(repository, dataset.name(), false) == AccessMode.FEDERATED;
-        return new ConflictException(ConflictException.NO_SNAPSHOT, live
-                ? "'" + dataset.name() + "' is read live from its source, so Aran holds no stored "
-                        + "copy of it to preview. Query it through its integrated class instead."
-                : "'" + dataset.name() + "' has no stored data yet — its upload or import has not "
-                        + "finished. Try again once it is ready.");
+        return previewer.previewWrapper(caller, projectId, repositoryId, datasetId, wrapperSql);
     }
 
     /** Refuses a dataset name the repository already holds (the V7 {@code uq_dataset_repository_name}). */
@@ -1628,69 +1722,27 @@ public class DatasetService {
         }
     }
 
-    public edu.upc.dtak.aran.core.domain.DatasetPreview previewRawDataset(AuthenticatedUser caller, UUID projectId, UUID repositoryId, UUID datasetId) {
-        DataRepository repository = repositoryService.getRepository(caller, projectId, repositoryId);
-        TenantContext tenant = new TenantContext(caller.tenantId().toString());
-        Dataset dataset = datasetRepository.findById(tenant, datasetId)
-                .orElseThrow(() -> new IllegalArgumentException("dataset not found"));
-
-        if (dataset.snapshotId() == null) {
-            throw noStoredSnapshot(repository, dataset);
-        }
-
-        try {
-            LakeClient.SnapshotBytes blob = lakeClient.downloadSnapshot(caller.tenantId(), dataset.snapshotId());
-
-            // Parquet is binary — reading it as UTF-8 text yields garbage. Detect it by
-            // its "PAR1" magic (present at both ends) or content type, and preview it via
-            // DuckDB read_parquet instead of the text/CSV/JSON path below.
-            if (isParquet(blob)) {
-                return previewParquetRaw(blob.bytes());
-            }
-
-            String content = new String(blob.bytes(), java.nio.charset.StandardCharsets.UTF_8);
-
-            java.util.List<String> headers = new java.util.ArrayList<>();
-            java.util.List<java.util.List<Object>> rows = new java.util.ArrayList<>();
-
-            if (content.startsWith("{") || content.startsWith("[")) {
-                headers.add("Raw JSON");
-                String[] lines = content.split("\\r?\\n");
-                for (int i = 0; i < Math.min(20, lines.length); i++) {
-                    rows.add(java.util.List.of(lines[i]));
-                }
-                if (lines.length > 20) rows.add(java.util.List.of("... (truncated)"));
-            } else {
-                // Treat as text/csv/tsv
-                String[] lines = content.split("\\r?\\n");
-                if (lines.length > 0) {
-                    String headerLine = lines[0];
-                    String delim = ",";
-                    if (headerLine.contains("\t")) delim = "\t";
-                    else if (headerLine.contains(";")) delim = ";";
-                    
-                    headers = new java.util.ArrayList<>(java.util.List.of(headerLine.split(delim)));
-                    for (int i = 1; i < Math.min(6, lines.length); i++) {
-                        String[] parts = lines[i].split(delim, -1);
-                        java.util.List<Object> row = new java.util.ArrayList<>();
-                        for (String part : parts) row.add(part);
-                        while(row.size() < headers.size()) row.add("");
-                        rows.add(row);
-                    }
-                }
-            }
-            return new edu.upc.dtak.aran.core.domain.DatasetPreview(headers, rows);
-        } catch (Exception e) {
-            throw new PreviewFailedException("Failed to load raw dataset preview: " + e.getMessage(), e);
-        }
+    /**
+     * The dataset's stored copy, previewed, saying when that copy was taken
+     * ({@code DatasetPreview.snapshotTakenAt}, J2-F29). {@code takenAt} answers for the very
+     * snapshot this preview read — passed in rather than looked up here, so this service needs no
+     * drift dependency for one timestamp. A lookup that fails leaves the time out; it never fails
+     * a preview that worked.
+     */
+    public edu.upc.dtak.aran.core.domain.DatasetPreview previewRawDataset(
+            AuthenticatedUser caller, UUID projectId, UUID repositoryId, UUID datasetId,
+            java.util.function.Function<String, Optional<java.time.Instant>> takenAt) {
+        return previewer.previewRawDataset(caller, projectId, repositoryId, datasetId, takenAt);
     }
 
     /**
      * Delete a dataset from a given repository, after verifying user access.
      */
     public void deleteDataset(AuthenticatedUser caller, UUID projectId, UUID repositoryId, UUID datasetId) {
-        repositoryService.getRepository(caller, projectId, repositoryId);
-        TenantContext tenant = new TenantContext(caller.tenantId().toString());
+        repositoryService.getRepository(caller, projectId, repositoryId, ProjectAccess.Need.CHANGE);
+        TenantContext tenant = caller.tenant();
+        requireDatasetIn(datasetRepository, tenant, repositoryId, datasetId,
+                "Dataset not found: " + datasetId);
         // Model-side cleanup BEFORE the row delete (T1.8): reject the dataset's mappings, flag
         // the model for rebuild, clear the bootstrap's source graph. The model_source rows
         // themselves cascade with the row (V37). Without this, the next compile ships a class
@@ -1722,62 +1774,10 @@ public class DatasetService {
     private void harvestCatalog(UUID tenantId, RelationalDatabaseRepository relational) {
         harvestTrigger.ifPresent(trigger -> {
             try {
-                trigger.harvest(new TenantContext(tenantId.toString()), relational);
+                trigger.harvest(TenantContext.of(tenantId), relational);
             } catch (RuntimeException e) {
                 log.warn("Catalog harvest for repository {} failed: {}", relational.id(), e.toString());
             }
         });
-    }
-
-    /** True when the snapshot bytes are Parquet — recognised by the {@code PAR1} magic or content type. */
-    private static boolean isParquet(LakeClient.SnapshotBytes blob) {
-        String ct = blob.contentType() == null ? "" : blob.contentType().toLowerCase(java.util.Locale.ROOT);
-        if (ct.contains("parquet")) return true;
-        byte[] b = blob.bytes();
-        return b.length >= 4 && b[0] == 'P' && b[1] == 'A' && b[2] == 'R' && b[3] == '1';
-    }
-
-    /** Preview a parquet snapshot's first rows via an in-memory DuckDB {@code read_parquet}. */
-    private edu.upc.dtak.aran.core.domain.DatasetPreview previewParquetRaw(byte[] bytes) throws Exception {
-        java.io.File tempFile = java.io.File.createTempFile("snapshot_", ".parquet");
-        java.util.List<String> headers = new java.util.ArrayList<>();
-        java.util.List<java.util.List<Object>> rows = new java.util.ArrayList<>();
-        try (java.io.FileOutputStream fos = new java.io.FileOutputStream(tempFile)) {
-            fos.write(bytes);
-        }
-        try {
-            String path = Names.sqlLiteral(tempFile.getAbsolutePath());
-            try (java.sql.Connection conn = edu.upc.dtak.aran.core.util.DuckDbSession.open();
-                 java.sql.Statement stmt = conn.createStatement();
-                 java.sql.ResultSet rs = stmt.executeQuery(
-                         "SELECT * FROM read_parquet('" + path + "') LIMIT 20")) {
-                java.sql.ResultSetMetaData meta = rs.getMetaData();
-                int colCount = meta.getColumnCount();
-                for (int i = 1; i <= colCount; i++) {
-                    headers.add(meta.getColumnName(i));
-                }
-                while (rs.next()) {
-                    java.util.List<Object> row = new java.util.ArrayList<>();
-                    for (int i = 1; i <= colCount; i++) {
-                        Object v = rs.getObject(i);
-                        row.add(v != null ? v.toString() : null);
-                    }
-                    rows.add(row);
-                }
-            }
-        } finally {
-            tempFile.delete();
-        }
-        return new edu.upc.dtak.aran.core.domain.DatasetPreview(headers, rows);
-    }
-
-    private char detectDelimiter(byte[] bytes) {
-        int end = Math.min(bytes.length, 4096);
-        String head = new String(bytes, 0, end, java.nio.charset.StandardCharsets.UTF_8);
-        int newline = head.indexOf('\n');
-        String firstLine = newline >= 0 ? head.substring(0, newline) : head;
-        if (firstLine.indexOf('\t') >= 0) return '\t';
-        if (firstLine.indexOf(';') >= 0) return ';';
-        return ',';
     }
 }

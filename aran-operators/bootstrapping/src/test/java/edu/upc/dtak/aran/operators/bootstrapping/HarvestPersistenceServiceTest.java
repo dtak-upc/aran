@@ -12,9 +12,9 @@ import static org.mockito.Mockito.when;
 
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.spi.ILoggingEvent;
-import ch.qos.logback.core.read.ListAppender;
 import edu.upc.dtak.aran.core.domain.CatalogCacheInvalidator;
 import edu.upc.dtak.aran.core.domain.ColumnProfile;
+import edu.upc.dtak.aran.core.domain.ColumnProfiles;
 import edu.upc.dtak.aran.core.domain.Dataset;
 import edu.upc.dtak.aran.core.domain.DatasetRepository;
 import edu.upc.dtak.aran.core.domain.DeclaredForeignKey;
@@ -25,6 +25,7 @@ import edu.upc.dtak.aran.core.source.Harvest.ColKey;
 import edu.upc.dtak.aran.core.source.Harvest.ForeignKey;
 import edu.upc.dtak.aran.core.source.HarvestedColumnProfiles;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
+import edu.upc.dtak.aran.core.testing.LogCapture;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -32,7 +33,6 @@ import java.util.UUID;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
-import org.slf4j.LoggerFactory;
 
 /**
  * {@link HarvestPersistenceService} — the write path {@code RelationalCatalogHarvestService}
@@ -52,32 +52,11 @@ class HarvestPersistenceServiceTest {
     }
 
     private static ColumnProfile snapshotProfile(String column) {
-        return new ColumnProfile(UUID.randomUUID(), UUID.randomUUID(), column, 0, "VARCHAR",
-                1L, null, 1.0, 0.0,
-                0.0, 0L, 0L, 0.0, 0.0,
-                0.0, 0.0, 0.0, 0.0,
-                0, 0, 0.0,
-                0L, 0, 0, 0.0, 0.0,
-                null, null, false, false, List.of(), List.of());
+        return ColumnProfiles.column(column).cardinality(1L).uniqueness(1.0).build();
     }
 
     private static Dataset dataset(UUID id, String name, List<ColumnProfile> columns) {
         return new Dataset(id, REPO_ID, name, "", null, columns, null, null);
-    }
-
-    private static List<ILoggingEvent> capturingWarnings(Runnable body) {
-        ch.qos.logback.classic.Logger logger =
-                (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(HarvestPersistenceService.class);
-        ListAppender<ILoggingEvent> captured = new ListAppender<>();
-        captured.start();
-        logger.addAppender(captured);
-        try {
-            body.run();
-        } finally {
-            logger.detachAppender(captured);
-            captured.stop();
-        }
-        return captured.list;
     }
 
     // ── stats: additive-only per table ──────────────────────────────────────────
@@ -213,7 +192,7 @@ class HarvestPersistenceServiceTest {
         ForeignKey bad = new ForeignKey("employees", List.of("x"), "unknown_table", List.of("y"));
         Harvest harvest = new Harvest(Map.of(), Map.of(), List.of(bad, good));
 
-        List<ILoggingEvent> warnings = capturingWarnings(() ->
+        List<ILoggingEvent> warnings = LogCapture.capture(HarvestPersistenceService.class, () ->
                 new HarvestPersistenceService(datasets, fks).persist(TENANT, repo(), harvest));
 
         assertThat(warnings).anySatisfy(e -> {
@@ -309,7 +288,7 @@ class HarvestPersistenceServiceTest {
         DeclaredForeignKeyRepository fks = mock(DeclaredForeignKeyRepository.class);
         Harvest harvest = new Harvest(Map.of("t", 1L), Map.of(), List.of(), false);
 
-        List<ILoggingEvent> warnings = capturingWarnings(() ->
+        List<ILoggingEvent> warnings = LogCapture.capture(HarvestPersistenceService.class, () ->
                 new HarvestPersistenceService(datasets, fks).persist(TENANT, repo(), harvest));
 
         assertThat(warnings).anySatisfy(e -> {
@@ -365,7 +344,7 @@ class HarvestPersistenceServiceTest {
         Harvest harvest = new Harvest(
                 Map.of("employees", 900L), Map.of(new ColKey("employees", "id"), 900L), List.of());
 
-        List<ILoggingEvent> warnings = capturingWarnings(() ->
+        List<ILoggingEvent> warnings = LogCapture.capture(HarvestPersistenceService.class, () ->
                 new HarvestPersistenceService(datasets, fks).persist(TENANT, repo(), harvest));
 
         assertThat(warnings).anySatisfy(e -> {

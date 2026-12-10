@@ -1,29 +1,36 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { useStore } from 'zustand';
-import useProjectsStore, { preferredProjectId, projectSource } from '@/stores/projectsStore';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { cachedImpactSources } from '@/services/impactSources';
+import useProjectsStore, { preferredProjectId } from '@/stores/projectsStore';
 import { api } from '@/services/api';
-import { emptyListClaim, loadDatasetList, projectRepositoryClaim } from '@/lib/listLoads';
-import type { SourceFailure } from '@/lib/fanOut';
+import { queryKeys } from '@/services/queryKeys';
+import { useDatasetList } from '@/hooks/queries';
+import { emptyListClaim } from '@/lib/listLoads';
 import { ErrorNotice } from '@/components/ErrorNotice';
-import { LoadFailures } from '@/components/LoadFailures';
 import { ListEmptyBody } from '@/components/ListEmptyBody';
+import { ListOnboarding } from '@/components/ListOnboarding';
+import { ListSearchBox } from '@/components/ListSearchBox';
 import { BlockedReason } from '@/components/BlockedReason';
 import { DataTable, Column } from '@/components/DataTable';
 import { CONCEPTS } from '@/lib/concepts';
-import { RegisterDatasetDialog, RegisterDatasetDialogHandle } from '@/components/RegisterDatasetDialog';
+import { RegisterDatasetDialog } from '@/components/RegisterDatasetDialog';
+import { EditDatasetDialog } from '@/components/datasets/EditDatasetDialog';
+import { DatasetTitle } from '@/components/datasets/DatasetName';
+import { DatasetFreshnessCell } from '@/components/datasets/DatasetFreshnessCell';
+import { DatasetNameCell } from '@/components/datasets/DatasetNameCell';
+import { DriftReviewDialogs } from '@/components/datasets/DriftReviewDialogs';
 import { LocalGraphModal } from '@/components/LocalGraphModal';
-import { SchemaDriftPanel } from '@/components/SchemaDriftPanel';
 import { OChip } from '@/components/OChip';
 import { JobCard } from '@/components/JobCard';
-import { Dialog } from '@/components/ui/Dialog';
 import { Toast } from '@/components/ui/Toast';
-import { toastLifetimeMs, type ToastMessage } from '@/lib/toast';
-import { Search, Plus, X, Pencil, Trash2, Eye, Table, FileText, Loader2, ShieldAlert, Sparkles, Network } from 'lucide-react';
-import type { DatasetPreview, DatasetRefreshPolicy, DataRepository, DriftReport, GraphNode, GraphEdge, Job, ModelConstraint } from '@/services/types';
-import { decide, repairableRenames, statusAfterDriftCheck } from '@/lib/driftModel';
+import { useToast } from '@/hooks/useToast';
+import { Plus, X, Pencil, Trash2, Eye, Table, Loader2, Sparkles, Network, RefreshCw } from 'lucide-react';
+import type { Dataset, DatasetCreated, DatasetPreview, DatasetRefreshPolicy, DriftReport, GraphNode, GraphEdge, Job } from '@/services/types';
+import { datasetShownName } from '@/lib/datasetName';
+import { awaitsReview, decide, hasHeldVersion, repairableRenames, statusAfterDriftCheck } from '@/lib/driftModel';
 import { errorMessage } from '@/lib/errors';
-import { constraintToggleToast } from '@/lib/impactCopy';
 import { useConfirm } from '@/components/ui/useConfirm';
 import { readsLive } from '@/lib/datasetAccess';
 import { createModelSession } from '@/components/datasets/modelSession';
@@ -33,28 +40,67 @@ import { AccessBadge, DatasetOverviewTab } from '@/components/datasets/DatasetOv
 import { DatasetPreviewTab } from '@/components/datasets/DatasetPreviewTab';
 import { DatasetProfileTab } from '@/components/datasets/DatasetProfileTab';
 import { DatasetConstraintsTab } from '@/components/datasets/DatasetConstraintsTab';
-import { DatasetWrapperTab } from '@/components/datasets/DatasetWrapperTab';
+import { useDatasetConstraints } from '@/components/datasets/useDatasetConstraints';
+import { DatasetWrapperTab, type WrapperPreviewState } from '@/components/datasets/DatasetWrapperTab';
 import { useJobsStore } from '@/stores/jobsStore';
+import { useJobsRead } from '@/hooks/useJobsRead';
+import { useIsDark } from '@/lib/theme';
+import { useUrlChoice, useUrlState, useUrlText } from '@/hooks/useUrlState';
+import { KindFilter } from '@/components/KindFilter';
+import { KIND_FILTER_VALUES, REPOSITORY_KIND_SHORT } from '@/lib/repositoryKinds';
+import { formatSort, parseSort } from '@/lib/tableSort';
+import { usePageObject } from '@/stores/navigationStore';
+import { datasetsImpact, datasetUsage } from '@/lib/impact';
+import { DatasetUsedByTab } from '@/components/datasets/DatasetUsedByTab';
+import { DatasetHistoryTab } from '@/components/datasets/DatasetHistoryTab';
 import { usePendingDatasetWatch } from '@/hooks/usePendingDatasetWatch';
-import { DatasetFailureNote } from '@/components/datasets/DatasetFailureNote';
+import { DatasetStatusChip } from '@/components/datasets/DatasetStatusChip';
+import { ObjectPage, type ObjectTab } from '@/components/objectPage/ObjectPage';
 import { useJobsSettled } from '@/hooks/useJobEvents';
 import {
   datasetBusyLabel,
-  formatDuration,
   isDatasetJob,
   isFailure,
   isLive,
   isProfilingJob,
-  jobDurationMs,
+  jobForCard,
   latestJob,
+  profilingSkipped,
   resolveDatasetStatus,
   retryFor,
+  type RetryAction,
 } from '@/lib/jobs';
 import { profilingRequest, runErrorsOf, type ProfileLoad } from '@/components/datasets/profileModel';
 import { sourceSchemaColumns } from '@/components/datasets/sourceSchema';
 import type { SourceSchemaState } from '@/components/datasets/DatasetOverviewTab';
+import { formatDateTime } from '@/lib/format';
+import { datasetPath, projectPath, repositoryPath } from '@/lib/objectPaths';
+import { without } from '@/lib/records';
+import { useProjectPermissionsOf } from '@/hooks/useProjectPermissions';
+import { ReadOnlyNote, ReadOnlyProjectsNote } from '@/components/ReadOnlyNote';
+import { readOnlyNoteId, readOnlyProps } from '@/lib/projectAccess';
+import { DATASET_READ_ONLY_NOTE } from '@/components/datasets/types';
 
-export type { AggregatedDataset } from '@/components/datasets/types';
+/**
+ * The dataset page's tabs, in the object-page anatomy's order (UI Tier C1). `metadata` is the
+ * Overview — the id `?tab=` links already carry — and the testids are the e2e page objects'
+ * contract (`DatasetsPage`), kept as they were.
+ */
+const DETAIL_TAB_META = [
+  { id: 'metadata', label: 'Overview', testId: 'dataset-tab-overview' },
+  { id: 'preview', label: 'Preview', testId: 'dataset-tab-preview' },
+  { id: 'profile', label: 'Profile', testId: 'dataset-tab-profile' },
+  { id: 'constraints', label: 'Constraints', testId: 'dataset-tab-constraints' },
+  { id: 'wrapper', label: 'Wrapper', testId: 'dataset-tab-wrapper' },
+  { id: 'used-by', label: 'Used by', testId: 'dataset-tab-used-by' },
+  { id: 'history', label: 'History', testId: 'dataset-tab-history' },
+] as const;
+type DetailTab = (typeof DETAIL_TAB_META)[number]['id'];
+const DETAIL_TABS: readonly DetailTab[] = DETAIL_TAB_META.map((t) => t.id);
+/** The detail tab a `?tab=` value names; anything else is the Overview. */
+function detailTabOf(raw: string): DetailTab {
+  return (DETAIL_TABS as readonly string[]).includes(raw) ? (raw as DetailTab) : 'metadata';
+}
 
 export const DatasetsListView: React.FC = () => {
   const navigate = useNavigate();
@@ -62,48 +108,67 @@ export const DatasetsListView: React.FC = () => {
   // Selected field by field: `load()` fires several separate `set()` calls, and a
   // whole-store subscription re-renders this whole view on each one.
   const projects = useProjectsStore((s) => s.projects);
-  const loadProjects = useProjectsStore((s) => s.load);
   const storeActiveProjectId = useProjectsStore((s) => s.activeProjectId);
   const setStoreActiveProject = useProjectsStore((s) => s.setActiveProject);
+  // Rows belong to several projects: each row's changes follow the caller's role in its project,
+  // and only the projects they may change are offered to register into.
+  const permissionsOf = useProjectPermissionsOf();
+  const rowReadOnly = (projectId: string) => readOnlyProps(permissionsOf(projectId).readOnlyReason, readOnlyNoteId('datasets', projectId));
+  const changeableProjects = projects.filter((p) => permissionsOf(p.id).canChange);
 
-  const registerDialogRef = useRef<RegisterDatasetDialogHandle>(null);
+  // The list is server state in the query cache (UI Tier C7, D8): a return visit paints the last
+  // answer and re-reads it underneath (J8-F18), from two workspace-wide reads instead of a request
+  // per project and per repository (J8-F2), and any write or job anywhere that changes it
+  // re-reads it (lib/cacheInvalidation.ts). `loading` is true until projects and both reads have
+  // answered: Register must not be live before the projects and repositories its wizard lists
+  // have loaded (F9, J1-F16, J2-F31). A failed read is rendered, never shown as "No datasets
+  // found" (J2-F22, FRONTEND-6).
+  const queryClient = useQueryClient();
+  const datasetList = useDatasetList();
+  const { repositories, error, loading, refreshing, retry: retryList } = datasetList;
+  const datasets = useMemo<AggregatedDataset[]>(
+    () => datasetList.datasets.map((ds, index) => ({ ...ds, idx: String(index + 1).padStart(2, '0') })),
+    [datasetList.datasets],
+  );
+  /**
+   * Fold what a row's own re-read, its job or a drift check learned into the cached list — so the
+   * list, and any other view of it, shows it without another workspace-wide read.
+   */
+  const setDatasets = (update: (prev: Dataset[]) => Dataset[]) =>
+    queryClient.setQueryData<Dataset[]>(queryKeys.datasets, (prev) => (prev ? update(prev) : prev));
+  const [registerNotice, setRegisterNotice] = useState<'no-project' | 'repository-not-found' | null>(null);
+  /** A `?add=` link to a repository of a project the caller only reads: which one, and why not. */
+  const [addRefused, setAddRefused] = useState<{ repository: string; reason: string } | null>(null);
+  // From the one theme store (J8-F20), not a MutationObserver on <html>.
+  const isDark = useIsDark();
 
-  const [datasets, setDatasets] = useState<AggregatedDataset[]>([]);
-  const [repositories, setRepositories] = useState<DataRepository[]>([]);
-  // True from the first render: Register must not be live before the projects and
-  // repositories its wizard lists have loaded (F9, J1-F16, J2-F31).
-  const [loading, setLoading] = useState(true);
-  // A failed load is rendered, never shown as "No datasets found" (J2-F22, FRONTEND-6) — this
-  // used to be `[, setError]`, set and never read. Sources that failed while others answered
-  // are named above the rows instead (J8-F2).
-  const [error, setError] = useState<unknown>(null);
-  const [loadFailures, setLoadFailures] = useState<SourceFailure[]>([]);
-  // Projects whose repository list failed: the wizard must not call them empty (review of UA2).
-  const [unreadProjectIds, setUnreadProjectIds] = useState<string[]>([]);
-  const [sourceCount, setSourceCount] = useState(0);
-  const [registerNotice, setRegisterNotice] = useState<'no-project' | 'no-repository' | 'repositories-unread' | null>(null);
-  const [isDark, setIsDark] = useState(() => document.documentElement.classList.contains('dark'));
-
+  // The list's search, kind filter and order live in the URL (C4, J8-P5): a reload or a shared
+  // link shows the same list. The open dataset's tab does too (`?tab=` on /datasets/:id).
+  const [search, setSearch] = useUrlText('q');
+  const [filterType, setFilterType] = useUrlChoice('kind', KIND_FILTER_VALUES, 'all');
+  const [sortParam, setSortParam] = useUrlState('sort');
+  const [tabParam, setTabParam] = useUrlState('tab');
+  const location = useLocation();
+  // The list's own address, so closing a dataset returns to the list as it was filtered.
+  const listSearchRef = useRef('');
   useEffect(() => {
-    const observer = new MutationObserver(() => {
-      setIsDark(document.documentElement.classList.contains('dark'));
-    });
-    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
-    return () => observer.disconnect();
-  }, []);
+    if (!routeDatasetId) listSearchRef.current = location.search;
+  }, [routeDatasetId, location.search]);
 
-  const [search, setSearch] = useState('');
-  const [filterType, setFilterType] = useState<string>('all');
-
-  const [isRegisterSelectOpen, setIsRegisterSelectOpen] = useState(false);
-  const [registerStep, setRegisterStep] = useState<1 | 2>(1);
-  const [activeProjectId, setActiveProjectId] = useState<string>('');
-  const [activeRepoId, setActiveRepoId] = useState<string>('');
+  /**
+   * The "Add datasets" sheet (C3, J2-F9): open on a project, and on a repository when it was
+   * launched from one (`?add=<repositoryId>`, the Repositories page's row action).
+   */
+  const [addSheet, setAddSheet] = useState<{ projectId: string; repositoryId?: string } | null>(null);
+  const [addParam, setAddParam] = useUrlState('add');
 
   const [deletingDatasetId, setDeletingDatasetId] = useState<string | null>(null);
   const [confirm, confirmDialog] = useConfirm();
-  const [, setEditingDataset] = useState<AggregatedDataset | null>(null);
-  const [toast, setToast] = useState<ToastMessage | null>(null);
+  /** The dataset whose label and description are being edited (UI-OD8). */
+  const [editingDataset, setEditingDataset] = useState<AggregatedDataset | null>(null);
+  // J8-F8: a success hides itself; an error stays until dismissed or replaced (lib/toast.ts).
+  // `showToast` is stable, so the model session below can hold it for the view's lifetime.
+  const { toast, show: showToast, dismiss: dismissToast } = useToast();
 
   // Local Graph (bootstrapping) states
   const [bootstrapLoading, setBootstrapLoading] = useState<string | null>(null); // datasetId being bootstrapped
@@ -136,10 +201,12 @@ export const DatasetsListView: React.FC = () => {
   const graphInstanceRef = useRef<SchemaGraphInstance | null>(null);
 
   const [selectedDataset, setSelectedDataset] = useState<AggregatedDataset | null>(null);
-  const [activeDetailTab, setActiveDetailTab] = useState<'metadata' | 'preview' | 'profile' | 'constraints' | 'wrapper'>('metadata');
+  const [activeDetailTab, setActiveDetailTab] = useState<DetailTab>('metadata');
   const [detailPreviewData, setDetailPreviewData] = useState<DatasetPreview | null>(null);
   const [detailPreviewLoading, setDetailPreviewLoading] = useState(false);
   const [detailPreviewError, setDetailPreviewError] = useState<string | null>(null);
+  /** Which preview read owns the pane: selecting another dataset or a newer read retires the rest. */
+  const previewRunRef = useRef(0);
   /** The open dataset's stored column profiles (J3-F1), keyed by the dataset they are for (J3-F8). */
   const [profileLoad, setProfileLoad] = useState<ProfileLoad | null>(null);
   /**
@@ -154,21 +221,12 @@ export const DatasetsListView: React.FC = () => {
   // dblp's (third review of UA2).
   // Keyed by the selection AND the SQL it ran (fourth review of UA2): a re-seeded editor must not sit
   // beside the rows of an edit that was discarded.
-  const [wrapperPreview, setWrapperPreview] = useState<{ selection: string; sql: string; data: DatasetPreview } | null>(null);
+  // What Validate found, keyed by the selection and the text it ran on: Save's checks run dry
+  // (J4-F13) and, where the dataset has a copy, the rows.
+  const [wrapperPreview, setWrapperPreview] = useState<WrapperPreviewState | null>(null);
   const [previewingSelection, setPreviewingSelection] = useState<string | null>(null);
-
-  // Each toast lives four seconds from when it is shown; a newer one restarts the clock, and the
-  // cleanup clears it on unmount.
-  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // J8-F8: a success hides itself; an error stays until dismissed or replaced (lib/toast.ts).
-  // Stable, so the model session below can hold it for the view's lifetime.
-  const showToast = React.useCallback((message: string, type: 'success' | 'error' = 'success') => {
-    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = null;
-    setToast({ message, type });
-    const lifetime = toastLifetimeMs(type);
-    if (lifetime !== null) toastTimerRef.current = setTimeout(() => setToast(null), lifetime);
-  }, []);
+  // Which Validate click owns the pane: an answer from an older one never lands over a newer's.
+  const validateRunRef = useRef(0);
 
   // ── Integration-model state for the wrapper & constraints tabs (M6) ─────────
   // The wrapper users edit lives on model_source and reaches the engine at compile.
@@ -202,23 +260,13 @@ export const DatasetsListView: React.FC = () => {
   const savingWrappers = useStore(session, (s) => s.savingWrappers);
   const saveChecks = useStore(session, (s) => s.saveChecks);
   const checkingSaves = useStore(session, (s) => s.checkingSaves);
+  const saveRefusals = useStore(session, (s) => s.saveRefusals);
   const enrollingDatasets = useStore(session, (s) => s.enrolling);
   const enrolChecks = useStore(session, (s) => s.enrolChecks);
   const checkingEnrols = useStore(session, (s) => s.checkingEnrols);
-  const [constraintExpr, setConstraintExpr] = useState<string>('');
-  const [savingConstraint, setSavingConstraint] = useState(false);
-  // Constraint discovery (Phase 3B): LIMA runs on the job substrate like compile, so these only
-  // track submitted jobs — `handleDiscoverJobDone` below reloads the model when one lands. Keyed
-  // by classIri, same precedent as `bootstrapJobs` below (keyed by datasetId): discovery is a
-  // per-class action, so switching the class dropdown mid-job must not show class A's card,
-  // disabled button, or completion toast while class B is the one on screen.
-  const [discoveringClasses, setDiscoveringClasses] = useState<Record<string, boolean>>({});
-  const [discoverJobs, setDiscoverJobs] = useState<Record<string, string>>({});
-  // V43: classIri → the server's own sentence about the last discovery run on that class, kept
-  // only when the run persisted nothing. Discovery over a real dependency can complete having
-  // found something genuine that this product cannot yet express as a single-row constraint, and
-  // a toast that has already faded is not an answer to "I clicked discover and nothing appeared".
-  const [discoveryNotes, setDiscoveryNotes] = useState<Record<string, string>>({});
+  const constraints = useDatasetConstraints({
+    dataset: selectedDataset, session, confirm, notify: showToast, datasetClasses,
+  });
 
   // Put the opened dataset on the session and read its project's model + active catalog, so the
   // wrapper tab can list its enrolled classes and the constraints tab its integrated classes.
@@ -229,45 +277,17 @@ export const DatasetsListView: React.FC = () => {
     // render-time equivalent.
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setWrapperPreview(null);
-    // A different dataset (or the panel closing) invalidates any in-flight discovery UI carried
-    // over from the last one — same hard-reset-on-dataset-change rule as the preview clear above,
-    // not a class-by-class merge (a classIri shared by two datasets that both contribute to it is
-    // an edge case not worth tracking through a context switch this size).
-    setDiscoveringClasses({});
-    setDiscoverJobs({});
     void session.getState().open(selectedDataset);
   }, [selectedDataset, session]);
 
-  const fetchAllDatasetsAndRepos = async () => {
-    setLoading(true);
-    setError(null);
-    setLoadFailures([]);
-    try {
-      const result = await loadDatasetList(
-        projectSource(loadProjects),
-        (projectId) => api.listRepositories(projectId),
-        (projectId, repositoryId) => api.listDatasets(projectId, repositoryId),
-      );
-      setRepositories(result.repositories);
-      setUnreadProjectIds(result.unreadProjectIds);
-      setDatasets(result.datasets.map((ds, index) => ({ ...ds, idx: String(index + 1).padStart(2, '0') })));
-      setLoadFailures(result.failures);
-      setSourceCount(result.sources);
-      if (result.error) setError(result.error);
-    } catch (err: unknown) {
-      setError(err);
-    } finally {
-      setLoading(false);
-    }
-  };
-
+  // A link from a refused rebuild names the class whose wrapper to fix (`?class=`). Chosen once the
+  // model lists it, then dropped from the address, so a reload keeps the class picked after it.
+  const [classParam, setClassParam] = useUrlState('class');
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    fetchAllDatasetsAndRepos();
-    // fetchAllDatasetsAndRepos is a plain function re-created every render, not
-    // memoized; this intentionally runs once on mount.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    if (!classParam || !modelSources.some((s) => s.classIri === classParam)) return;
+    session.getState().selectWrapperClass(classParam);
+    setClassParam('');
+  }, [classParam, modelSources, session, setClassParam]);
 
   /**
    * The open dataset's refresh policy, or null when it has no upstream to refresh from.
@@ -289,6 +309,11 @@ export const DatasetsListView: React.FC = () => {
   // the policy, and such a read issued just before a schedule change was saved used to answer
   // after it and put the old policy back (a6-refresh, Tier A merge).
   const refreshPolicySeqRef = useRef(0);
+  /** The open dataset, for a write that resolves after the user has moved on. */
+  const selectedDatasetIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    selectedDatasetIdRef.current = selectedDataset?.id ?? null;
+  }, [selectedDataset]);
   const loadRefreshPolicy = React.useCallback(async (row: { id: string; projectId: string; repositoryId: string } | null) => {
     if (!row) return;
     const seq = ++refreshPolicySeqRef.current;
@@ -364,18 +389,36 @@ export const DatasetsListView: React.FC = () => {
   const jobList = useMemo(() => Object.values(storeJobs), [storeJobs]);
   const datasetJob = (datasetId: string) => latestJob(jobList, (j) => isDatasetJob(j, datasetId));
 
-  /** A job worth a card on the open dataset: one still running, or a failure nobody dismissed. */
-  const shownJob = (job: Job | null) => {
-    if (!job) return null;
-    if (isLive(job)) return job;
-    return isFailure(job) && !dismissedJobs[job.id] ? job : null;
-  };
   const selectedDatasetJob = selectedDataset ? datasetJob(selectedDataset.id) : null;
   const selectedProfileJob = selectedDataset
     ? latestJob(jobList, (j) => isProfilingJob(j, selectedDataset.id))
     : null;
-  const detailJob = shownJob(selectedDatasetJob);
-  const profileJob = shownJob(selectedProfileJob);
+  // A held job is worth a card only while its decision still waits — the dataset still reads
+  // DRIFTED (after a discard or an apply it does not, and the card would describe a decision
+  // already taken).
+  const detailJob = jobForCard(selectedDatasetJob, dismissedJobs, {
+    awaitingDecision: !!selectedDataset && awaitsReview(selectedDataset),
+  });
+  const profileJob = jobForCard(selectedProfileJob, dismissedJobs);
+  // A profiling run started after the bootstrap supersedes what the bootstrap said about it.
+  const skippedProfiling = selectedProfileJob && selectedDatasetJob
+    && selectedProfileJob.createdAt > selectedDatasetJob.createdAt
+    ? null
+    : profilingSkipped(selectedDatasetJob);
+  const jobsRead = useJobsRead();
+
+  /**
+   * What uses the open dataset (UI Tier C1, J2-F14), read when its "Used by" tab opens — the same
+   * reading its delete's confirmation names. Through the cache: the catalog and product
+   * references are shared with the workbench and the class pages, and a write or promote that
+   * moves either re-reads it (lib/cacheInvalidation.ts).
+   */
+  const usageQuery = useQuery({
+    queryKey: queryKeys.datasetUsage(selectedDataset?.id ?? ''),
+    queryFn: () => datasetUsage([selectedDataset!.id],
+      cachedImpactSources(projects, queryClient, selectedDataset!.projectId)),
+    enabled: !!selectedDataset && activeDetailTab === 'used-by',
+  });
 
   // When the open dataset's job ends, re-read what it changed: the row and its freshness after a
   // bootstrap, import or refresh (J2-F11); the stored profile after a profiling run this page
@@ -408,18 +451,11 @@ export const DatasetsListView: React.FC = () => {
     });
   });
 
-  const typeOptions = [
-    { label: 'All',        value: 'all' },
-    { label: 'Relational', value: 'RELATIONAL_DB' },
-    { label: 'Object',     value: 'OBJECT_STORAGE' },
-    { label: 'Files',      value: 'FILE_SYSTEM' },
-    { label: 'Iceberg',    value: 'ICEBERG_REST' },
-  ];
-
   const filteredDatasets = useMemo(() => {
     return datasets.filter((ds) => {
       const matchesSearch =
         ds.name.toLowerCase().includes(search.toLowerCase()) ||
+        (ds.displayLabel ?? '').toLowerCase().includes(search.toLowerCase()) ||
         ds.description.toLowerCase().includes(search.toLowerCase()) ||
         ds.repoName.toLowerCase().includes(search.toLowerCase());
 
@@ -429,16 +465,24 @@ export const DatasetsListView: React.FC = () => {
     });
   }, [datasets, search, filterType]);
 
-  const columns: Column[] = [
-    { key: 'idx', label: '', width: '28px', num: true, mono: true },
-    { key: 'name', label: 'dataset identifier', mono: true },
+  // Sortable by what a reader scans for (J2-F28, C4's Table); the actions stay pinned to the right
+  // edge, which a 1280 px screen used to clip.
+  const columns: Column<AggregatedDataset>[] = [
+    { key: 'idx', label: '', srLabel: 'Row', width: '28px', num: true, mono: true, rowNumber: true },
+    // The actions are pinned right from 768 px and the name left from 1024 px, bounded at 22 rem by
+    // Table (J8-F15, D1): the table is ~1,400 px wide, and a row that has scrolled sideways must
+    // keep its buttons and, where the box can hold both pins, still say what it is.
+    { key: 'name', label: 'dataset identifier', mono: true, sortValue: true, sticky: 'left' },
     { key: 'description', label: 'description' },
-    { key: 'repoName', label: 'repository location', width: '150px' },
-    { key: 'repoType', label: 'origin type', width: '120px' },
-    { key: 'accessMode', label: 'access', width: '96px' },
-    { key: 'projectName', label: 'project', width: '130px' },
-    { key: 'actions', label: 'actions', width: '120px', align: 'right' },
+    { key: 'repoName', label: 'repository', width: '150px', sortValue: true },
+    { key: 'repoType', label: 'kind', width: '120px', sortValue: (d) => REPOSITORY_KIND_SHORT[d.repoType] },
+    { key: 'accessMode', label: 'read from', width: '96px', sortValue: true },
+    // How old what a query reads is, how it is kept fresh, and what needs someone (J2-F17).
+    { key: 'freshness', label: 'updates', width: '170px' },
+    { key: 'projectName', label: 'project', width: '130px', sortValue: true },
+    { key: 'actions', label: 'actions', width: '120px', align: 'right', sticky: 'right' },
   ];
+  const sort = parseSort(sortParam, columns.filter((c) => c.sortValue).map((c) => c.key));
 
   const handleRegisterClick = () => {
     // Reachable only once the list has loaded (the button is disabled until then), so an empty
@@ -448,73 +492,134 @@ export const DatasetsListView: React.FC = () => {
       return;
     }
     setRegisterNotice(null);
-    setActiveProjectId(preferredProjectId(projects, storeActiveProjectId));
-    setRegisterStep(1);
-    setIsRegisterSelectOpen(true);
+    setAddSheet({ projectId: preferredProjectId(changeableProjects, storeActiveProjectId) });
   };
 
-  const handleProjectConfirm = () => {
-    const claim = projectRepositoryClaim(activeProjectId, repositories, unreadProjectIds);
-    if (claim !== 'some') {
-      // A project whose repository list failed to load is not a project with none (review of UA2).
-      setRegisterNotice(claim === 'unread' ? 'repositories-unread' : 'no-repository');
-      return;
+  // Launched from a repository (`/datasets?add=<id>`): open the sheet on it once the list knows
+  // it, then drop the parameter so a reload does not reopen it. A link to a repository this list
+  // does not hold (deleted, or in a project the user is not in) says so — it used to do nothing.
+  useEffect(() => {
+    if (!addParam || loading) return;
+    const repository = repositories.find((r) => r.id === addParam);
+    // A repository of a project the caller only reads has nothing to add to: the link says why in
+    // place instead of opening a sheet whose every write would be refused.
+    if (repository) {
+      const { readOnlyReason } = permissionsOf(repository.projectId);
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      if (readOnlyReason) setAddRefused({ repository: repository.name, reason: readOnlyReason });
+      else setAddSheet({ projectId: repository.projectId, repositoryId: repository.id });
+    } else setRegisterNotice('repository-not-found');
+    setAddParam('');
+  }, [addParam, loading, repositories, setAddParam, permissionsOf]);
+
+  /** The datasets the sheet started: follow their bootstrap jobs, and say so. */
+  const handleDatasetsStarted = (created: DatasetCreated[]) => {
+    for (const ds of created) {
+      // Remember the bootstrap job before the list refreshes: it is what turns the new PENDING
+      // row into a live one instead of one that never moves.
+      if (ds.bootstrapJobId) {
+        useJobsStore.getState().started(ds.bootstrapJobId);
+        setBootstrapJobs((prev) => ({ ...prev, [ds.id]: ds.bootstrapJobId! }));
+      }
     }
-    const projectRepos = repositories.filter((r) => r.projectId === activeProjectId);
-    setRegisterNotice(null);
-    setActiveRepoId(projectRepos[0].id);
-    setRegisterStep(2);
-  };
-
-  const handleRepoConfirm = () => {
-    setIsRegisterSelectOpen(false);
-    setEditingDataset(null);
-    setTimeout(() => {
-      registerDialogRef.current?.open();
-    }, 100);
+    // Announced by `http.ts`: the cached list is already re-reading (C7).
+    showToast(created.length === 1
+      ? `Dataset ${created[0].name} registered. Reading its columns…`
+      : `${created.length} datasets registered. Reading their columns…`);
   };
 
   const handleEditClick = (e: React.MouseEvent, row: AggregatedDataset) => {
     e.stopPropagation();
     setEditingDataset(row);
-    setActiveProjectId(row.projectId);
-    setActiveRepoId(row.repositoryId);
-    setTimeout(() => {
-      registerDialogRef.current?.open(row);
-    }, 100);
   };
 
   const deleteDatasetDirect = async (e: React.MouseEvent, row: AggregatedDataset) => {
     e.stopPropagation();
+    await confirmAndDeleteDataset(row);
+  };
+
+  /**
+   * The dataset page's Delete (J2-F14): the same confirmation as the list's, and on success back to
+   * the list — the page it was on no longer exists.
+   */
+  const deleteFromPage = async (row: AggregatedDataset) => {
+    if (await confirmAndDeleteDataset(row)) closeDataset();
+  };
+
+  /**
+   * Read the dataset's upstream again, as a job. The job is kept, not discarded (J2-F11): the
+   * dataset stays READY and keeps serving its previous copy while the refresh runs, so nothing on
+   * the row would change for minutes. Its card appears above the tabs, with stages, and re-reads
+   * the row and the freshness when the job ends. Awaited until the job is in the store, where
+   * `datasetBusyLabel` keeps every refresh button disabled ("Refreshing…") until it ends.
+   */
+  const startRefresh = async (refreshed: AggregatedDataset) => {
+    const { jobId } = await api.refreshDataset(refreshed.projectId, refreshed.repositoryId, refreshed.id);
+    await useJobsStore.getState().started(jobId, () => {
+      void refreshDataset(refreshed);
+      void loadRefreshPolicy(refreshed);
+    });
+    await loadRefreshPolicy(refreshed);
+  };
+
+  /** The page header's Refresh (J2-F14); a refusal is said, never swallowed. */
+  const [headerRefreshing, setHeaderRefreshing] = useState(false);
+  const refreshFromHeader = async (row: AggregatedDataset) => {
+    setHeaderRefreshing(true);
+    try {
+      await startRefresh(row);
+    } catch (err: unknown) {
+      showToast(`Refresh of ${datasetShownName(row)} could not start: ${errorMessage(err, 'the request failed.')}`, 'error');
+    } finally {
+      setHeaderRefreshing(false);
+    }
+  };
+
+  /** Ask, naming what the delete reaches, then delete. True when the dataset is gone. */
+  const confirmAndDeleteDataset = async (row: AggregatedDataset): Promise<boolean> => {
     // J8-F14 / J2-F15: name what the delete does. detachDataset rejects the dataset's alignments
     // in EVERY project and flags those models for a rebuild; a live dataset's queries fail at once
     // (nothing is left to read), an upload's keep reading the active schema's snapshot until the
     // next promoted rebuild drops its classes. The lake copy is not deleted.
     const live = readsLive(repositories.find((r) => r.id === row.repositoryId), row);
     const ok = await confirm({
-      title: `Delete dataset ${row.name}?`,
+      title: `Delete dataset ${datasetShownName(row)}?`,
       confirmLabel: 'Delete dataset',
       testId: 'dataset-delete',
+      // C4: the alignments, models and classes it reaches, named — and its name typed back when
+      // it reaches any, or when the check cannot finish (J2-F15).
+      // C1: also the products that read it — the same reading its "Used by" tab lists (J2-F14).
+      impact: () => datasetsImpact([row.id], {
+        projects,
+        getModel: (id) => api.getModel(id),
+        catalog: () => api.queryEngineCatalog(row.projectId),
+        productReferences: () => api.listProductReferences(),
+      }),
+      escalateTo: row.name,
       consequences: [
         'Its registration and its source schema are removed.',
         'Every alignment that uses it is rejected, in every project, and those integration models need a full rebuild.',
-        live
-          ? 'It is read live, so queries, products and constraints over the classes it feeds fail from now on.'
-          : 'The active schema keeps serving its last snapshot until the next rebuild is promoted, which drops the classes only it feeds.',
-        'Its lake copy, if any, is kept.',
+        ...(live
+          ? [
+              'It is read live, so queries, products and constraints over the classes it feeds fail from now on.',
+              'Its lake copy, if any, is kept.',
+            ]
+          : ['Its rows stay queryable until the next promoted rebuild, and its lake copy is not deleted.']),
       ],
     });
     if (!ok) {
-      return;
+      return false;
     }
 
     setDeletingDatasetId(row.id);
     try {
+      // Announced by `http.ts`: the cached list re-reads itself (C7).
       await api.deleteDataset(row.projectId, row.repositoryId, row.id);
-      showToast(`Dataset ${row.name} removed successfully.`);
-      fetchAllDatasetsAndRepos();
+      showToast(`Dataset ${datasetShownName(row)} removed successfully.`);
+      return true;
     } catch (err: unknown) {
       showToast(errorMessage(err, 'Failed to delete dataset.'), 'error');
+      return false;
     } finally {
       setDeletingDatasetId(null);
     }
@@ -572,6 +677,12 @@ export const DatasetsListView: React.FC = () => {
    * every mapping that referenced it with no warning. Now the drift check runs first and only a
    * BREAKING verdict interrupts: warnings and additions apply straight through, because a dialog
    * that appears on every added column is one people learn to click past.
+   *
+   * A dataset with a new version held for review (J2-F23) always goes to the review instead: the
+   * check reads the HELD version's bytes, so a clean verdict says nothing about the copy a plain
+   * bootstrap would re-read — and re-reading that copy would leave the held version undecided.
+   * The review's clean branch offers "Apply new version" and Discard, the decision actually
+   * waiting (C3 review).
    */
   const reBootstrapGraph = async () => {
     if (!graphDataset?.snapshotId) return;
@@ -590,7 +701,7 @@ export const DatasetsListView: React.FC = () => {
     }
     setDriftChecking(false);
 
-    if (decide(report).action === 'review') {
+    if (hasHeldVersion(target) || decide(report).action === 'review') {
       // Pre-tick the renames: they are the repair the user almost always wants, and the panel
       // shows the column names so an unwanted one is one click to drop.
       setSelectedRenames(repairableRenames(report).map((r) => r.fromIri));
@@ -619,13 +730,13 @@ export const DatasetsListView: React.FC = () => {
     return null;
   };
 
-  const runDatasetRetry = async (row: AggregatedDataset, retry: { label: string; run: () => Promise<{ jobId: string }> }) => {
+  const runDatasetRetry = async (row: AggregatedDataset, retry: RetryAction) => {
     try {
       const { jobId } = await retry.run();
       useJobsStore.getState().started(jobId);
-      showToast(`${retry.label} started for ${row.name}.`);
+      showToast(`${retry.label} started for ${datasetShownName(row)}.`);
     } catch (err: unknown) {
-      showToast(errorMessage(err, `Could not retry ${row.name}.`), 'error');
+      showToast(errorMessage(err, `Could not retry ${datasetShownName(row)}.`), 'error');
     }
   };
 
@@ -659,33 +770,86 @@ export const DatasetsListView: React.FC = () => {
     }
   };
 
-  /** Submit the bootstrap job itself. `force` applies a schema the drift gate withheld. */
-  const startBootstrapJob = async (target: AggregatedDataset, force: boolean) => {
+  /** Submit a job that rewrites the dataset's source graph, and follow it in the bootstrap overlay. */
+  const startOverlayJob = async (
+    target: AggregatedDataset, submit: () => Promise<{ jobId: string }>, failure: string,
+  ) => {
     setBootstrapTarget(target);
     setBootstrapLoading(target.id);
     setGraphData(null);
     setGraphSelectedNode(null);
     try {
-      const { jobId } = force
-        ? await api.forceBootstrapDataset(target.id)
-        : await api.bootstrapDataset(target.id);
+      const { jobId } = await submit();
       useJobsStore.getState().started(jobId);
       setBootstrapJobs((prev) => ({ ...prev, [target.id]: jobId }));
     } catch (err: unknown) {
-      showToast(errorMessage(err, 'Failed to re-bootstrap.'), 'error');
+      showToast(errorMessage(err, failure), 'error');
       setBootstrapLoading(null);
       setBootstrapTarget(null);
     }
   };
 
+  /** Submit the bootstrap job itself. `force` applies a schema the drift gate withheld. */
+  const startBootstrapJob = (target: AggregatedDataset, force: boolean) =>
+    startOverlayJob(target, () => (force ? api.forceBootstrapDataset(target.id) : api.bootstrapDataset(target.id)),
+      'Failed to re-bootstrap.');
+
+  /**
+   * Apply a new version held for review (J2-F23): attach it and bootstrap with the gate overridden,
+   * as a job whose card the bootstrap overlay follows.
+   */
+  const startApplyVersionJob = (target: AggregatedDataset) =>
+    startOverlayJob(target, () => api.applyPendingVersion(target.projectId, target.repositoryId, target.id),
+      'Could not apply the new version.');
+
   /** Apply the withheld schema as-is, leaving the affected mappings dangling for now. */
   const applyDriftAnyway = async () => {
     if (!driftReview) return;
     const target = driftReview.dataset;
-    setDriftBusy(true);
     setDriftReview(null);
-    setDriftBusy(false);
-    await startBootstrapJob(target, true);
+    // A held new version is what was reviewed: applying means attaching THAT version (J2-F23).
+    if (target.pendingVersion) await startApplyVersionJob(target);
+    else await startBootstrapJob(target, true);
+  };
+
+  /**
+   * Discard a held new version: the dataset keeps the version it serves (J2-F23).
+   *
+   * Asked first, naming the file and what is lost (J8-F14's one ConfirmDialog): the server deletes
+   * the held row, so nothing in Aran can reach that upload again — applying it later means finding
+   * and uploading the file again. Cancel takes the initial focus. Exemplar: Dataiku's and dbt
+   * Cloud's discard confirmations, which name the thing discarded and say it cannot be undone.
+   */
+  const discardPendingVersion = async () => {
+    if (!driftReview) return;
+    const target = driftReview.dataset;
+    const held = target.pendingVersion;
+    const file = held?.filename ?? null;
+    const ok = await confirm({
+      title: file ? `Discard ${file}?` : 'Discard the new version?',
+      body: held
+        ? `The new version of ${datasetShownName(target)}${file ? ` (${file})` : ''}, uploaded ${formatDateTime(held.uploadedAt)}, is held for review.`
+        : undefined,
+      confirmLabel: 'Discard new version',
+      testId: 'drift-discard',
+      consequences: [
+        `${datasetShownName(target)} keeps serving its current version; its schema, alignments and queries do not change.`,
+        `The held version is forgotten: to apply ${file ?? 'this file'} later you will have to upload it again.`,
+        'Its uploaded bytes are not deleted from the lake.',
+      ],
+    });
+    if (!ok) return;
+    setDriftBusy(true);
+    try {
+      await api.discardPendingVersion(target.projectId, target.repositoryId, target.id);
+      showToast(`Discarded the new version of ${datasetShownName(target)}; it keeps the version it serves.`);
+      setDriftReview(null);
+      void refreshDataset(target);
+    } catch (err: unknown) {
+      showToast(errorMessage(err, 'Could not discard the new version.'), 'error');
+    } finally {
+      setDriftBusy(false);
+    }
   };
 
   /**
@@ -708,7 +872,7 @@ export const DatasetsListView: React.FC = () => {
       const result = await api.repairDatasetDrift(
         target.projectId, target.repositoryId, target.id, renames,
       );
-      showToast(`Repointed ${result.rewritten} mapping${result.rewritten === 1 ? '' : 's'}.`);
+      showToast(`Repointed ${result.rewritten} alignment${result.rewritten === 1 ? '' : 's'}.`);
     } catch (err: unknown) {
       // Nothing is applied when the repair fails — the old graph is still live and still correct.
       showToast(errorMessage(err, 'Repair failed — the schema was left unchanged.'), 'error');
@@ -717,7 +881,8 @@ export const DatasetsListView: React.FC = () => {
     }
     setDriftBusy(false);
     setDriftReview(null);
-    await startBootstrapJob(target, true);
+    if (target.pendingVersion) await startApplyVersionJob(target);
+    else await startBootstrapJob(target, true);
   };
 
   /** The re-bootstrap job finished: refresh the row, then the graph it just rewrote. */
@@ -743,7 +908,7 @@ export const DatasetsListView: React.FC = () => {
     try {
       const updated = await api.fetchSourceGraph(target.id);
       setGraphData({ nodes: updated.nodes, edges: updated.edges, tripleCount: updated.tripleCount });
-      showToast(`Source schema re-read for ${target.name}: ${updated.tripleCount} triples.`);
+      showToast(`${datasetShownName(target)}'s new schema is applied. Queries read it after the next rebuild and promote.`);
     } catch (err: unknown) {
       showToast(errorMessage(err, 'Failed to load the rebuilt source graph.'), 'error');
     }
@@ -763,8 +928,12 @@ export const DatasetsListView: React.FC = () => {
     // freshness block until the one for THIS dataset arrives.
     void loadRefreshPolicy(row);
     setActiveDetailTab(tab);
+    // One view serves /datasets/A → /datasets/B: a preview still out for A is dropped when it
+    // answers, and B's own is not held back by A's loading flag (review 3 of C1).
+    previewRunRef.current += 1;
     setDetailPreviewData(null);
     setDetailPreviewError(null);
+    setDetailPreviewLoading(false);
 
     void loadSourceSchema(row);
     void loadProfiles(row, true);
@@ -784,11 +953,11 @@ export const DatasetsListView: React.FC = () => {
   const openDataset = (row: AggregatedDataset, tab: typeof activeDetailTab = 'metadata') => {
     pendingDetailTab.current = tab;
     if (routeDatasetId !== row.id) {
-      navigate(`/datasets/${row.id}`);
+      navigate(datasetPath(row.id, tab === 'metadata' ? undefined : tab));
     } else {
       // Already on the route (e.g. a second action button on the open row): the effect will
       // not re-fire, so apply the tab directly.
-      setActiveDetailTab(tab);
+      selectTab(tab);
       pendingDetailTab.current = null;
     }
   };
@@ -806,7 +975,13 @@ export const DatasetsListView: React.FC = () => {
    * waited ten minutes for a tab on a panel that had gone for good.
    */
   const closeDataset = () => {
-    navigate('/datasets');
+    navigate(`/datasets${listSearchRef.current}`);
+  };
+
+  /** A detail tab, mirrored into the address (`?tab=`), so a reload or a link opens the same tab. */
+  const selectTab = (tab: typeof activeDetailTab) => {
+    setActiveDetailTab(tab);
+    setTabParam(tab === 'metadata' ? '' : tab);
   };
 
   // URL → state: a deep link, browser back/forward, or a handler's navigate() above drives the
@@ -821,7 +996,7 @@ export const DatasetsListView: React.FC = () => {
     if (selectedDataset?.id === routeDatasetId) return;
     const row = datasets.find((d) => d.id === routeDatasetId);
     if (row) {
-      selectDataset(row, pendingDetailTab.current ?? 'metadata');
+      selectDataset(row, pendingDetailTab.current ?? detailTabOf(tabParam));
       pendingDetailTab.current = null;
     }
     // selectDataset is a plain function re-created every render; keying on it would
@@ -829,31 +1004,46 @@ export const DatasetsListView: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [routeDatasetId, datasets, selectedDataset?.id]);
 
-  // "Not found" is a claim about the whole list, so it is made only when every source answered;
-  // with a source unaccounted for, the dataset may be in it (J8-F2).
-  const listComplete = !loading && !error && loadFailures.length === 0;
+  // The open dataset's name for the crumbs and the tab title (J8-F16) — never its id.
+  usePageObject(routeDatasetId && selectedDataset ? datasetShownName(selectedDataset) : null);
+
+  // "Not found" is a claim about the whole list, so it is made only when the list loaded; with
+  // the read failed, the dataset may be in it (J8-F2).
+  const listComplete = !loading && !error;
   const registerBlockedReason = loading
     ? 'Loading your projects and repositories…'
     : error ? 'Unavailable until your datasets load' : null;
-  const routeDatasetAbsent = !!routeDatasetId && !loading && !datasets.some((d) => d.id === routeDatasetId);
+  // Someone who may change none of their projects has nowhere to register into. The reason is
+  // said once, in the note that names the project, and the button points at it.
+  const readOnlyProjectId = !registerBlockedReason && projects.length > 0 && changeableProjects.length === 0
+    ? preferredProjectId(projects, storeActiveProjectId) : null;
+  // Not while the list re-reads under a cached answer: a dataset registered since that answer is
+  // in the one on its way, and "not found" or "couldn't load" said meanwhile would be false (C7).
+  const routeDatasetAbsent = !!routeDatasetId && !loading && !refreshing && !datasets.some((d) => d.id === routeDatasetId);
   const routeDatasetMissing = routeDatasetAbsent && listComplete;
   const routeDatasetUnknown = routeDatasetAbsent && !listComplete;
+  // Meanwhile the page says what it is doing: the list is hidden under a detail route, so a deep
+  // link the first load or a re-read has not answered yet was a blank body (review of C7).
+  const routeDatasetSeeking = !!routeDatasetId && (loading || refreshing) && !datasets.some((d) => d.id === routeDatasetId);
 
   const handleRowClick = (row: AggregatedDataset) => openDataset(row, 'metadata');
 
   const loadDetailPreview = async (dataset: AggregatedDataset, force = false) => {
     if (!force && (detailPreviewData || detailPreviewLoading)) return;
+    const run = ++previewRunRef.current;
     setDetailPreviewLoading(true);
     setDetailPreviewError(null);
     try {
       const res = await api.previewDatasetById(dataset.projectId, dataset.repositoryId, dataset.id);
+      if (run !== previewRunRef.current) return;
       setDetailPreviewData(res);
     } catch (err: unknown) {
+      if (run !== previewRunRef.current) return;
       // A failed preview shows the source's own message. It never falls back to rows.
       setDetailPreviewData(null);
       setDetailPreviewError(errorMessage(err, 'Failed to retrieve preview.'));
     } finally {
-      setDetailPreviewLoading(false);
+      if (run === previewRunRef.current) setDetailPreviewLoading(false);
     }
   };
 
@@ -865,11 +1055,7 @@ export const DatasetsListView: React.FC = () => {
   const runDetailProfiling = async (dataset: AggregatedDataset) => {
     const id = dataset.id;
     setProfilingRuns((prev) => ({ ...prev, [id]: true }));
-    setProfileRunErrors((prev) => {
-      const next = { ...prev };
-      delete next[id];
-      return next;
-    });
+    setProfileRunErrors((prev) => without(prev, id));
     try {
       const res = await api.runOperatorJob('profiling', profilingRequest(dataset), {
         // The job's own card replaces the tab's scripted narration, and the job stays findable
@@ -882,20 +1068,16 @@ export const DatasetsListView: React.FC = () => {
         const failed = Object.keys(errors).length;
         // Named, because the user may be looking at another dataset by now.
         showToast(failed === 0
-          ? `Profiled ${dataset.name}.`
-          : `Profiled ${dataset.name}; ${failed} column${failed === 1 ? '' : 's'} could not be profiled.`,
+          ? `Profiled ${datasetShownName(dataset)}.`
+          : `Profiled ${datasetShownName(dataset)}; ${failed} column${failed === 1 ? '' : 's'} could not be profiled.`,
           failed === 0 ? 'success' : 'error');
       } else {
-        showToast(`Profiling ${dataset.name} failed: ${res.errorMessage || 'no reason was reported.'}`, 'error');
+        showToast(`Profiling ${datasetShownName(dataset)} failed: ${res.errorMessage || 'no reason was reported.'}`, 'error');
       }
     } catch (err: unknown) {
-      showToast(`Profiling ${dataset.name} failed: ${errorMessage(err, 'the request failed.')}`, 'error');
+      showToast(`Profiling ${datasetShownName(dataset)} failed: ${errorMessage(err, 'the request failed.')}`, 'error');
     } finally {
-      setProfilingRuns((prev) => {
-        const next = { ...prev };
-        delete next[id];
-        return next;
-      });
+      setProfilingRuns((prev) => without(prev, id));
       void loadProfiles(dataset, false);
     }
   };
@@ -919,153 +1101,59 @@ export const DatasetsListView: React.FC = () => {
   // Enrol the dataset in the project's model — seeds one editable wrapper per source class.
   const handleEnrollDataset = () => void session.getState().enrol();
 
-  // ── model constraints (M6) ─────────────────────────────────────────────────
-  const handleAddConstraint = async () => {
-    if (!selectedDataset || !selectedConstraintClass || !constraintExpr.trim()) return;
-    setSavingConstraint(true);
-    try {
-      await api.addConstraint(selectedDataset.projectId, {
-        classIri: selectedConstraintClass,
-        expression: constraintExpr.trim(),
-      });
-      setConstraintExpr('');
-      showToast('Constraint added (unenforced).', 'success');
-      await session.getState().load(selectedDataset);
-    } catch (err: unknown) {
-      // The server validates the expression against the class's columns via DuckDB and
-      // returns the parse error as the RFC-7807 detail — surface it verbatim.
-      showToast(errorMessage(err, 'Invalid constraint expression.'), 'error');
-    } finally {
-      setSavingConstraint(false);
-    }
-  };
-
-  const handleToggleConstraintEnforced = async (c: ModelConstraint) => {
-    if (!selectedDataset) return;
-    try {
-      await api.patchConstraint(selectedDataset.projectId, c.id, !c.enforced);
-      // J4-F4: enforcement is read per query, so the toast says "next query", never "recompile".
-      const className = session.getState().datasetClasses.find((k) => k.iri === c.classIri)?.name ?? null;
-      showToast(constraintToggleToast(!c.enforced, className), 'success');
-      await session.getState().load(selectedDataset);
-    } catch (err: unknown) {
-      showToast(errorMessage(err, 'Failed to update constraint.'), 'error');
-    }
-  };
-
-  const handleDeleteConstraint = async (c: ModelConstraint) => {
-    if (!selectedDataset) return;
-    try {
-      await api.deleteConstraint(selectedDataset.projectId, c.id);
-      await session.getState().load(selectedDataset);
-    } catch (err: unknown) {
-      showToast(errorMessage(err, 'Failed to delete constraint.'), 'error');
-    }
-  };
-
-  // ── constraint discovery (Phase 3B) ─────────────────────────────────────────
-  // LIMA samples the class's rows, so this runs on the job substrate exactly like
-  // compile: submit, watch the returned job (<JobCard> below), reload on success.
-  // There is no separate accept step — a survivor lands unenforced and is enforced
-  // through handleToggleConstraintEnforced above, same as a manual constraint.
-  //
-  // Both maps are keyed by classIri (the tab always passes its own resolved `selCls.iri`, never
-  // this view's `selectedConstraintClass`, which can briefly lag it) so that switching the class
-  // dropdown while a job is in flight can never misattribute its card, disabled button, or
-  // completion toast to whichever class happens to be on screen when it finishes.
-  const handleDiscoverConstraints = async (classIri: string) => {
-    if (!selectedDataset) return;
-    setDiscoveringClasses(prev => ({ ...prev, [classIri]: true }));
-    // Clear the previous run's note up front: it describes a run that is now being replaced.
-    setDiscoveryNotes(prev => {
-      const next = { ...prev };
-      delete next[classIri];
-      return next;
-    });
-    try {
-      const { jobId } = await api.discoverConstraints(selectedDataset.projectId, {
-        datasetId: selectedDataset.id,
-        classIri,
-      });
-      setDiscoverJobs(prev => ({ ...prev, [classIri]: jobId }));
-    } catch (err: unknown) {
-      showToast(errorMessage(err, 'Failed to start constraint discovery.'), 'error');
-      setDiscoveringClasses(prev => {
-        const next = { ...prev };
-        delete next[classIri];
-        return next;
-      });
-    }
-  };
-
-  const handleDiscoverJobDone = (classIri: string, job: Job) => {
-    setDiscoveringClasses(prev => {
-      const next = { ...prev };
-      delete next[classIri];
-      return next;
-    });
-    setDiscoverJobs(prev => {
-      const next = { ...prev };
-      delete next[classIri];
-      return next;
-    });
-    // Named so the toast is unambiguous even if the user has since switched to another class.
-    const className = datasetClasses.find(c => c.iri === classIri)?.name ?? classIri;
-    if (job.status === 'SUCCEEDED') {
-      // V43: the server phrases the outcome, because "complete — review candidates below" was a
-      // lie whenever nothing was persisted, and the honest wording depends on WHY nothing was
-      // (found nothing at all, versus found row-PAIR dependencies that cannot be expressed as a
-      // constraint on one row). `summary` is built in IntegrationModelService.discoverySummary,
-      // which also leads with the degraded reason when there is one.
-      const summary = job.result?.summary;
-      const persisted = Number(job.result?.persisted ?? '0');
-      // A discovery that could not run — the lake down, the wrapper broken, LIMA crashing — still
-      // SUCCEEDS with zero candidates, because one awkward class must not fail the whole request
-      // (ConstraintDiscoveryOperator.discoverOverWrapperOutput). That outage was once
-      // indistinguishable here from a class that genuinely has no constraints. It is the one case
-      // that gets the error toast: an empty-but-honest run is still a completed job, and there is
-      // no third toast kind to introduce for it — its honesty is in the sentence, and (because a
-      // toast fades in four seconds while "why is the list still empty?" does not) in the note
-      // pinned to the tab below.
-      const degraded = job.result?.degraded === 'true';
-      showToast(
-        summary
-          ? `${className}: ${summary}`
-          : degraded
-            ? `Constraint discovery for ${className} could not complete — ${job.result?.reason ?? 'no reason reported'}.`
-            : `Constraint discovery complete for ${className}.`,
-        degraded ? 'error' : 'success',
-      );
-      if (summary && persisted === 0) {
-        setDiscoveryNotes(prev => ({ ...prev, [classIri]: summary }));
-      }
-      void session.getState().reload();
-    } else {
-      // FAILED or CANCELLED — nothing was persisted worth reloading for.
-      showToast(job.errorMessage ?? `Constraint discovery for ${className} did not complete.`, 'error');
-    }
-  };
-
+  /**
+   * Validate (J4-F13): Save's own checks, run dry on the server, beside the wrapper's rows. Both
+   * answers stay pinned to the text they ran on — a refusal no longer fades with a toast — and a
+   * dataset read live, with no copy to preview, is only checked (against its source, as Save is).
+   *
+   * Each answer lands as soon as it arrives (review of C1): the preview is a LIMIT read and answers
+   * in a moment, while the check runs verify-wrapper — a COUNT(*) and a row hash over the whole
+   * copy, or the whole source table — so waiting for both held the rows back as long as a full
+   * verify. The check says it is still running, beside the rows, until it answers. The button
+   * stays busy until both have, so a second click never starts a second verify.
+   */
   const handlePreviewWrapper = async () => {
     const ds = selectedDataset;
-    const selection = wrapperSeedSelection(ds?.id, selectedWrapperClass);
-    if (!ds || selection === null) return;
+    const classIri = selectedWrapperClass;
+    const selection = wrapperSeedSelection(ds?.id, classIri);
+    if (!ds || classIri === null || selection === null) return;
+    const run = ++validateRunRef.current;
     setPreviewingSelection(selection);
     const sql = wrapperText;
-    try {
-      const res = await api.previewWrapper(ds.projectId, ds.repositoryId, ds.id, sql);
-      setWrapperPreview({ selection, sql, data: res });
-    } catch (err: unknown) {
-      const message = errorMessage(err, 'Failed to preview wrapper.');
-      showToast(session.getState().dataset?.id === ds.id ? message : `${ds.name}: ${message}`, 'error');
-    } finally {
+    const hasCopy = Boolean(ds.snapshotId);
+    setWrapperPreview({
+      selection,
+      sql,
+      data: null,
+      validation: {
+        check: null, checkError: null, previewError: null,
+        checking: true, previewing: hasCopy, checkReads: hasCopy ? 'copy' : 'source',
+      },
+    });
+    const land = (update: (current: WrapperPreviewState) => WrapperPreviewState) => {
+      if (validateRunRef.current !== run) return;
+      setWrapperPreview((current) =>
+        current !== null && current.selection === selection && current.sql === sql ? update(current) : current);
+    };
+    const checked = api.checkModelWrapper(ds.projectId, ds.id, classIri, sql).then(
+      (check) => land((c) => ({ ...c, validation: { ...c.validation, check, checking: false } })),
+      (err: unknown) => land((c) => ({
+        ...c, validation: { ...c.validation, checkError: errorMessage(err, 'the check did not answer'), checking: false },
+      })),
+    );
+    const previewed = hasCopy
+      ? api.previewWrapper(ds.projectId, ds.repositoryId, ds.id, sql).then(
+        (data) => land((c) => ({ ...c, data, validation: { ...c.validation, previewing: false } })),
+        (err: unknown) => land((c) => ({
+          ...c, validation: { ...c.validation, previewError: errorMessage(err, 'Failed to preview wrapper.'), previewing: false },
+        })),
+      )
+      : Promise.resolve();
+    await Promise.allSettled([checked, previewed]);
+    if (validateRunRef.current === run) {
       setPreviewingSelection((current) => (current === selection ? null : current));
     }
   };
-
-  const projectRepos = useMemo(() => {
-    return repositories.filter((r) => r.projectId === activeProjectId);
-  }, [repositories, activeProjectId]);
 
   /** The dataset a running bootstrap job belongs to, wherever it was started from (J2-F16). */
   const overlayTarget = bootstrapTarget ?? graphDataset;
@@ -1073,44 +1161,175 @@ export const DatasetsListView: React.FC = () => {
   // Every keyed piece of wrapper state is read through it.
   const wrapperSelection = wrapperSeedSelection(selectedDataset?.id, selectedWrapperClass);
 
+  /** One tab of the open dataset's page: the panels the detail always had, by id. */
+  const renderDetailTab = (selectedDataset: AggregatedDataset, tab: DetailTab) => (
+    <>
+        {tab === 'metadata' && (
+          <DatasetOverviewTab
+            dataset={selectedDataset}
+            schema={sourceSchema}
+            onRetrySchema={() => void loadSourceSchema(selectedDataset)}
+            refreshPolicy={refreshPolicyState?.policy ?? null}
+            // Withheld until the answer for THIS dataset has arrived, so the panel never
+            // shows another dataset's policy or claims "no upstream" while still loading.
+            refreshReady={refreshPolicyState?.datasetId === selectedDataset.id}
+            refreshBusyLabel={datasetBusyLabel(selectedDatasetJob)}
+            onRefreshNow={() => startRefresh(selectedDataset)}
+            onSetRefreshPolicy={async (policy, intervalSeconds) => {
+              const row = selectedDataset;
+              const seq = ++refreshPolicySeqRef.current;
+              const saved = await api.setRefreshPolicy(row.projectId, row.repositoryId, row.id, policy, intervalSeconds);
+              if (seq !== refreshPolicySeqRef.current) {
+                // A read was issued while this write was in flight — a settling job re-reads the
+                // policy (J2-F11) — and the sequence calls it newer, but it may have reached the
+                // server BEFORE the write and carry the old policy, which would then stand over the
+                // schedule just saved (a6-refresh on Tier D's gate: "on request only" after
+                // "every hour" was saved, no next run). A fresh read, newest of all, settles it from
+                // the server — unless another dataset has been opened since, whose own read owns
+                // the state now.
+                if (selectedDatasetIdRef.current === row.id) void loadRefreshPolicy(row);
+                return;
+              }
+              setRefreshPolicyState({ datasetId: row.id, policy: saved });
+            }}
+          />
+        )}
+
+        {tab === 'preview' && (
+          <DatasetPreviewTab
+            datasetName={selectedDataset.name}
+            loading={detailPreviewLoading}
+            data={detailPreviewData}
+            error={detailPreviewError}
+            onRetry={() => loadDetailPreview(selectedDataset, true)}
+          />
+        )}
+
+        {tab === 'profile' && (
+          <DatasetProfileTab
+            readOnlyReason={permissionsOf(selectedDataset.projectId).readOnlyReason}
+            // Keyed by dataset: the tab's own selection (which generation, which column)
+            // belongs to one dataset and must not carry over to the next (J3-F8).
+            key={selectedDataset.id}
+            datasetId={selectedDataset.id}
+            load={profileLoad}
+            running={!!profilingRuns[selectedDataset.id] || (!!profileJob && isLive(profileJob))}
+            runErrors={profileRunErrors[selectedDataset.id] ?? null}
+            hasSnapshot={!!selectedDataset.snapshotId}
+            readsLive={readsLive(repositories.find((r) => r.id === selectedDataset.repositoryId), selectedDataset)}
+            onRunProfiling={() => void runDetailProfiling(selectedDataset)}
+            onRetry={() => void loadProfiles(selectedDataset, true)}
+            profilingSkipped={skippedProfiling}
+            activity={profileJob && (
+              <JobCard
+                jobId={profileJob.id}
+                onRetried={() => undefined}
+                retryReadOnly={readOnlyProps(permissionsOf(selectedDataset.projectId).readOnlyReason, DATASET_READ_ONLY_NOTE)}
+                onDismiss={() => useJobsStore.getState().dismiss(profileJob.id)}
+              />
+            )}
+          />
+        )}
+
+        {tab === 'constraints' && (
+          <DatasetConstraintsTab
+            readOnlyReason={permissionsOf(selectedDataset.projectId).readOnlyReason}
+            modelLoading={modelLoading}
+            modelError={modelError ?? catalogError}
+            onRetryModel={() => void session.getState().reload()}
+            datasetClasses={datasetClasses}
+            selectedConstraintClass={selectedConstraintClass}
+            setSelectedConstraintClass={(iri) => session.getState().selectConstraintClass(iri)}
+            modelConstraints={modelConstraints}
+            orphanedConstraints={orphanedConstraints}
+            {...constraints}
+          />
+        )}
+
+        {tab === 'wrapper' && (
+          <DatasetWrapperTab
+            readOnlyReason={permissionsOf(selectedDataset.projectId).readOnlyReason}
+            modelLoading={modelLoading}
+            modelError={modelError}
+            onRetryModel={() => void session.getState().reload()}
+            modelSources={modelSources}
+            onEnrollDataset={handleEnrollDataset}
+            enrolling={selectedDataset.id in enrollingDatasets}
+            enrolCheck={enrolChecks[selectedDataset.id] ?? null}
+            checkingEnrol={selectedDataset.id in checkingEnrols}
+            onCheckEnrol={() => void session.getState().recheckEnrol()}
+            savingWrapper={wrapperSelection !== null && wrapperSelection in savingWrappers}
+            projectId={selectedDataset.projectId}
+            saveCheck={wrapperSelection === null ? null : (saveChecks[wrapperSelection]?.check ?? null)}
+            checkingSave={wrapperSelection !== null && wrapperSelection in checkingSaves}
+            onCheckSave={() => void session.getState().recheckWrapperSave()}
+            selectedWrapperClass={selectedWrapperClass}
+            setSelectedWrapperClass={(iri) => session.getState().selectWrapperClass(iri)}
+            wrapperText={wrapperText}
+            // Keyed off the dataset the ROUTE has open, not the session's: for the one render
+            // between a route change and the effect that opens it, the editor stays read-only.
+            wrapperSeeded={seededSelection !== null && seededSelection === wrapperSelection}
+            setWrapperText={(sql) => session.getState().setWrapperText(sql)}
+            wrapperPreviewLoading={wrapperSelection !== null && previewingSelection === wrapperSelection}
+            wrapperPreviewData={wrapperPreview !== null && wrapperPreview.selection === wrapperSelection && wrapperPreview.sql === wrapperText ? wrapperPreview.data : null}
+            wrapperValidation={wrapperPreview !== null && wrapperPreview.selection === wrapperSelection && wrapperPreview.sql === wrapperText ? wrapperPreview.validation : null}
+            saveRefusal={wrapperSelection !== null && saveRefusals[wrapperSelection]?.sql === wrapperText ? saveRefusals[wrapperSelection].message : null}
+            previewUnavailable={selectedDataset.snapshotId ? null
+              : 'This dataset is read live and has no copy in the lake to preview. Validate checks the wrapper against the source itself, as Save does — it reads the whole source table, so on a large table it takes as long as a full scan.'}
+            onPreviewWrapper={handlePreviewWrapper}
+            onSaveWrapper={handleSaveWrapper}
+            enforcedConstraintClasses={datasetClasses
+              .filter(c => c.enforcedConstraintCount > 0)
+              .map(c => c.name)}
+          />
+        )}
+
+        {tab === 'used-by' && (
+          <DatasetUsedByTab
+            load={usageQuery.data ? { status: 'ready', usage: usageQuery.data } : { status: 'loading' }}
+            onRetry={() => void usageQuery.refetch()}
+          />
+        )}
+
+        {tab === 'history' && (
+          <DatasetHistoryTab
+            jobs={jobList
+              .filter((j) => isDatasetJob(j, selectedDataset.id) || isProfilingJob(j, selectedDataset.id))
+              .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))}
+            jobsRead={jobsRead}
+            refreshPolicy={refreshPolicyState?.datasetId === selectedDataset.id ? refreshPolicyState.policy : null}
+          />
+        )}
+    </>
+  );
+
+  /** The dataset page's tabs, in the object-page anatomy's order (lib/objectAnatomy.ts). */
+  const datasetTabs = (ds: AggregatedDataset): ObjectTab[] =>
+    DETAIL_TAB_META.map((t) => ({ ...t, render: () => renderDetailTab(ds, t.id) }));
+
   return (
-    <div className="flex-grow flex flex-col p-6 gap-6 min-h-0 relative select-none">
+    <div className="flex-grow flex flex-col p-4 sm:p-6 gap-6 min-h-0 relative">
       {/* Toast popup */}
-      <Toast toast={toast} onDismiss={() => setToast(null)} testId="datasets-toast" />
+      <Toast toast={toast} onDismiss={dismissToast} testId="datasets-toast" />
 
       {/* List (toolbar + grid) — hidden while a dataset detail route is open: the
-          detail is a page now, not an overlay on top of the list. */}
+          detail is a page now, not an overlay on top of the list. Names are selectable text
+          (J2-F28 — the page was select-none). */}
       {!routeDatasetId && (<>
       {/* Toolbar */}
       <div className="flex flex-col md:flex-row items-stretch md:items-center justify-between gap-4 shrink-0">
-        <div className="relative flex-1 max-w-sm">
-          <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
-          <input
-            type="text"
-            placeholder="Search datasets..."
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            className="w-full h-8 rounded-md border border-border bg-card pl-9 pr-16 font-mono text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-primary focus:border-primary transition-all"
-          />
-          <span className="absolute right-3 top-1/2 -translate-y-1/2 font-mono text-[10px] text-muted-foreground/70 tabular-nums select-none">
-            {filteredDatasets.length}/{datasets.length}
-          </span>
-        </div>
+        <ListSearchBox
+          label="Search datasets"
+          testId="datasets-search"
+          placeholder="Search datasets..."
+          value={search}
+          onChange={setSearch}
+          shown={filteredDatasets.length}
+          total={datasets.length}
+        />
 
         <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10.5px]">
-          {typeOptions.map((opt) => (
-            <button
-              key={opt.value}
-              onClick={() => setFilterType(opt.value)}
-              className={`h-8 px-3 rounded-md uppercase tracking-wider font-semibold border transition-all ${
-                filterType === opt.value
-                  ? 'border-primary/50 bg-primary/10 text-primary'
-                  : 'border-border/60 bg-muted/10 text-muted-foreground hover:text-foreground'
-              }`}
-            >
-              {opt.label}
-            </button>
-          ))}
+          <KindFilter value={filterType} onChange={setFilterType} noun="datasets" testIdPrefix="datasets" />
 
           {/* Why Register is disabled, tied to the button and announced when it changes. */}
           <BlockedReason id="datasets-register-reason" reason={registerBlockedReason} />
@@ -1119,15 +1338,18 @@ export const DatasetsListView: React.FC = () => {
             id="tour-datasets-new"
             data-testid="datasets-register-button"
             onClick={handleRegisterClick}
-            disabled={registerBlockedReason !== null}
-            aria-describedby={registerBlockedReason ? 'datasets-register-reason' : undefined}
+            disabled={registerBlockedReason !== null || readOnlyProjectId !== null}
+            aria-describedby={registerBlockedReason ? 'datasets-register-reason'
+              : readOnlyProjectId ? readOnlyNoteId('datasets', readOnlyProjectId) : undefined}
             className="ml-1 inline-flex items-center gap-1.5 h-8 px-4 rounded-md bg-primary font-semibold text-primary-foreground hover:bg-primary/90 transition-colors text-[12.5px] disabled:opacity-50 disabled:cursor-not-allowed"
           >
             {loading ? <Loader2 size={12} className="animate-spin" aria-hidden="true" /> : <Plus size={12} aria-hidden="true" />}
-            Register dataset
+            <span>Add datasets</span>
           </button>
         </div>
       </div>
+
+      <ReadOnlyProjectsNote idPrefix="datasets" projectIds={datasets.map((d) => d.projectId).concat(readOnlyProjectId ?? [])} className="shrink-0" />
 
       {registerNotice === 'no-project' && projects.length === 0 && (
         <div role="status" data-testid="datasets-no-project" className="flex flex-wrap items-center gap-3 rounded-md border border-border bg-muted/20 px-4 py-2.5 text-xs shrink-0">
@@ -1138,15 +1360,34 @@ export const DatasetsListView: React.FC = () => {
         </div>
       )}
 
-      {!error && (
-        <LoadFailures
-          failures={loadFailures}
-          total={sourceCount}
-          sourceNoun="source"
-          onRetry={() => void fetchAllDatasetsAndRepos()}
-          retrying={loading}
-          testId="datasets-partial-error"
-        />
+      {registerNotice === 'repository-not-found' && (
+        <div role="status" data-testid="datasets-add-repository-missing" className="flex flex-wrap items-center gap-3 rounded-md border border-warning/40 bg-warning/10 px-4 py-2.5 text-xs shrink-0">
+          <span className="text-foreground">
+            The repository this link adds datasets to was not found
+            {error ? ' among the repositories that could be read' : ''} — it may
+            have been deleted, or it is in a project you are not a member of.
+          </span>
+          <button type="button" onClick={handleRegisterClick} disabled={registerBlockedReason !== null || readOnlyProjectId !== null}
+            className="font-semibold text-primary underline underline-offset-2 disabled:opacity-50">
+            Choose a repository
+          </button>
+          <button type="button" onClick={() => setRegisterNotice(null)} aria-label="Dismiss this notice"
+            className="ml-auto text-muted-foreground hover:text-foreground">
+            <X size={14} aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
+      {addRefused && (
+        <div role="status" data-testid="datasets-add-read-only" className="flex flex-wrap items-center gap-3 rounded-md border border-border bg-muted/20 px-4 py-2.5 text-xs shrink-0">
+          <span className="text-foreground">
+            Datasets cannot be added to {addRefused.repository} here. {addRefused.reason}
+          </span>
+          <button type="button" onClick={() => setAddRefused(null)} aria-label="Dismiss this notice"
+            className="ml-auto text-muted-foreground hover:text-foreground">
+            <X size={14} aria-hidden="true" />
+          </button>
+        </div>
       )}
 
       {/* Grid Content */}
@@ -1158,126 +1399,52 @@ export const DatasetsListView: React.FC = () => {
           rows={filteredDatasets}
           onRowClick={handleRowClick}
           getRowTestId={(row) => `datasets-row-${row.name}`}
+          sort={sort}
+          onSortChange={(next) => setSortParam(formatSort(next) ?? '')}
           emptyMessage={
             <ListEmptyBody
-              claim={emptyListClaim({ loading, error, failures: loadFailures, loaded: datasets.length })}
+              claim={emptyListClaim({ loading, error, loaded: datasets.length })}
               noun="datasets"
               loadingLabel="Aggregating schemas..."
               errorTitle="Couldn't load your datasets"
               error={error}
-              onRetry={() => void fetchAllDatasetsAndRepos()}
+              onRetry={retryList}
               errorTestId="datasets-load-error"
-              incompleteTestId="datasets-incomplete-empty"
             >
-              <div className="flex flex-col items-center gap-4 py-8">
-                <div className="w-16 h-16 rounded-full bg-muted/50 border border-border flex items-center justify-center mb-2">
-                  <Table className="w-8 h-8 text-muted-foreground/60" />
-                </div>
-                <div className="text-center space-y-1.5">
-                  <h3 className="text-base font-semibold text-foreground tracking-tight">No datasets found</h3>
-                  <p className="text-xs text-muted-foreground max-w-sm">
-                    Register datasets from your connected repositories to preview data, profile columns, and discover constraints.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={handleRegisterClick}
-                  className="mt-4 inline-flex items-center gap-2 h-9 px-5 rounded-md bg-primary font-semibold text-primary-foreground hover:bg-primary/90 transition-colors uppercase tracking-wider text-[11px] shadow-sm"
-                >
-                  <Plus size={14} />
-                  Register Dataset
-                </button>
-              </div>
+              <ListOnboarding
+                icon={Table}
+                title="No datasets found"
+                body="Add datasets from your connected repositories to preview data, profile columns, and discover constraints."
+                actionLabel="Add datasets"
+                onAction={handleRegisterClick}
+              />
             </ListEmptyBody>
           }
           renderCell={{
+            // One line, cut with an ellipsis and the whole text on hover: a description is the one
+            // free-text column and used to set the table's width (D1).
+            description: (row) => (
+              <span className="block max-w-[22rem] truncate" title={row.description || undefined}>
+                {row.description || '—'}
+              </span>
+            ),
             name: (row) => {
-              const parts = row.name.split('.');
-              const ext = parts.length > 1 ? parts[parts.length - 1].toLowerCase() : '';
-              const isFile = ['csv', 'json', 'tsv', 'parquet', 'avro'].includes(ext);
-              // The row's own status, corrected by its latest job (register F5, J2-F5): a PENDING
-              // row whose job failed is Failed, and a Failed row carries the job's reason.
               const rowJob = datasetJob(row.id);
-              const shown = resolveDatasetStatus(row.bootstrapStatus, rowJob);
-              const rowRetry = shown.status === 'FAILED' ? datasetRetry(row, rowJob) : null;
-              const rowDuration = shown.live && rowJob ? jobDurationMs(rowJob) : null;
               return (
-                <span className="font-mono text-xs text-foreground flex items-center gap-1.5">
-                  {isFile ? (
-                    <FileText size={12} className="text-sky-400 shrink-0" />
-                  ) : (
-                    <Table size={12} className="text-primary shrink-0" />
-                  )}
-                  {row.name}
-                  {isFile && (
-                    <span className="font-mono text-[8px] uppercase tracking-wider font-extrabold px-1.5 rounded-sm bg-sky-500/10 text-sky-400 border border-sky-500/20">
-                      {ext}
-                    </span>
-                  )}
-                  {shown.status === 'PENDING' && (
-                    <span data-testid={`datasets-status-${row.name}`} className="font-mono text-[8px] uppercase tracking-wider font-extrabold px-1.5 rounded-sm bg-amber-500/10 text-amber-400 border border-amber-500/20 animate-pulse" title="Bootstrapping in progress...">
-                      Bootstrapping…
-                    </span>
-                  )}
-                  {shown.status === 'FAILED' && (
-                    <span data-testid={`datasets-status-${row.name}`} className="font-mono text-[8px] uppercase tracking-wider font-extrabold px-1.5 rounded-sm bg-rose-500/10 text-rose-400 border border-rose-500/20" title={shown.reason ? `Failed: ${shown.reason}` : 'Failed. Open the dataset for the last job’s details.'}>
-                      Failed
-                    </span>
-                  )}
-                  {/* What a live job is doing, and for how long — beside the badge, never inside
-                      it: the badge's literal text is an e2e contract. */}
-                  {shown.live && rowJob && (
-                    <span data-testid={`datasets-stage-${row.name}`} className="font-mono text-[9.5px] text-muted-foreground truncate max-w-[220px]">
-                      {rowJob.progressStage ?? (rowJob.status === 'PENDING' ? 'queued' : 'running')}
-                      {rowDuration != null ? ` · ${formatDuration(rowDuration)}` : ''}
-                    </span>
-                  )}
-                  {shown.status === 'FAILED' && (
-                    <DatasetFailureNote
-                      name={row.name}
-                      reason={shown.reason}
-                      retryLabel={rowRetry?.label}
-                      onRetry={rowRetry ? () => void runDatasetRetry(row, rowRetry) : undefined}
-                    />
-                  )}
-                  {shown.status === 'READY' && (
-                    <span data-testid={`datasets-status-${row.name}`} className="font-mono text-[8px] uppercase tracking-wider font-extrabold px-1.5 rounded-sm bg-emerald-500/10 text-emerald-400 border border-emerald-500/20" title="Source graph ready">
-                      Ready
-                    </span>
-                  )}
-                  {shown.status === 'DRIFTED' && (
-                    // Not a failure: the dataset is serving its previous schema perfectly well.
-                    // The new one was withheld because applying it would break something mapped.
-                    <span
-                      data-testid={`datasets-status-${row.name}`}
-                      className="font-mono text-[8px] uppercase tracking-wider font-extrabold px-1.5 rounded-sm bg-orange-500/10 text-orange-400 border border-orange-500/20"
-                      title="The source has changed shape in a way that breaks existing mappings. The previous schema is still live until you decide."
-                    >
-                      SCHEMA DRIFT
-                    </span>
-                  )}
-                  {row.bootstrapStatus === 'DRIFTED' && (
-                    // The badge's only instruction used to be its hover title, and the review sat
-                    // behind a Network icon scrolled out of view — absent altogether for a live
-                    // dataset (J2-F16). A sibling of the badge, so its testid still reads only
-                    // "SCHEMA DRIFT" (d1-schema-drift).
-                    <button
-                      type="button"
-                      data-testid={`datasets-review-drift-${row.name}`}
-                      disabled={driftChecking}
-                      onClick={(e) => { e.stopPropagation(); void reviewDrift(row); }}
-                      // The warning token, not orange-400: it has a light-theme value that keeps
-                      // this, the row's only instruction, at AA on a white card.
-                      className="font-mono text-[9px] uppercase tracking-wider font-semibold px-1.5 py-0.5 rounded-sm border border-warning/40 text-warning hover:bg-warning/10 disabled:opacity-50"
-                    >
-                      Review changes
-                    </button>
-                  )}
-                </span>
+                <DatasetNameCell
+                  row={row}
+                  job={rowJob}
+                  retry={datasetRetry(row, rowJob)}
+                  onRetry={(retry) => void runDatasetRetry(row, retry)}
+                  retryReadOnly={rowReadOnly(row.projectId)}
+                  reviewing={driftChecking}
+                  onReviewDrift={() => void reviewDrift(row)}
+                />
               );
             },
-            repoType: (row) => <OChip label={row.repoType.replace('_', ' ')} type="class" sm />,
+            repoType: (row) => <OChip label={REPOSITORY_KIND_SHORT[row.repoType]} type="class" />,
             accessMode: (row) => <AccessBadge mode={row.accessMode} testId={`datasets-access-${row.name}`} />,
+            freshness: (row) => <DatasetFreshnessCell row={row} />,
             projectName: (row) => (
               <span className="font-mono text-xs text-foreground/90 flex items-center gap-1.5 max-w-[120px] truncate">
                 <span
@@ -1292,6 +1459,7 @@ export const DatasetsListView: React.FC = () => {
                 <button
                   type="button"
                   title="Preview data"
+                  aria-label={`Preview the data of ${datasetShownName(row)}`}
                   onClick={(e) => { e.stopPropagation(); openDataset(row, 'preview'); }}
                   className="w-[26px] h-[26px] rounded-md border border-border/80 bg-muted/10 text-primary hover:bg-primary/10 transition-colors flex items-center justify-center"
                 >
@@ -1302,10 +1470,11 @@ export const DatasetsListView: React.FC = () => {
                     <button
                       type="button"
                       data-testid={`datasets-graph-${row.name}`}
+                      aria-label={`Local graph of ${datasetShownName(row)}`}
                       title="Local Graph — view bootstrapped source schema"
                       disabled={bootstrapLoading === row.id || graphLoading}
                       onClick={(e) => openLocalGraph(e, row)}
-                      className="w-[26px] h-[26px] rounded-md border border-violet-500/40 bg-violet-500/10 text-violet-400 hover:bg-violet-500/20 transition-colors disabled:opacity-40 flex items-center justify-center"
+                      className="w-[26px] h-[26px] rounded-md border border-primary/40 bg-primary/10 text-primary hover:bg-primary/20 transition-colors disabled:opacity-40 flex items-center justify-center"
                     >
                       {bootstrapLoading === row.id ? (
                         <Loader2 size={12} className="animate-spin" />
@@ -1319,7 +1488,7 @@ export const DatasetsListView: React.FC = () => {
                     <button
                       type="button"
                       title="Open column profile"
-                      aria-label={`Open the column profile of ${row.name}`}
+                      aria-label={`Open the column profile of ${datasetShownName(row)}`}
                       onClick={(e) => { e.stopPropagation(); openDataset(row, 'profile'); }}
                       className="w-[26px] h-[26px] rounded-md border border-border/80 bg-muted/10 text-primary hover:bg-primary/10 transition-colors flex items-center justify-center"
                     >
@@ -1330,18 +1499,23 @@ export const DatasetsListView: React.FC = () => {
                 <button
                   type="button"
                   data-testid={`datasets-edit-${row.name}`}
+                  aria-label={`Edit ${datasetShownName(row)}`}
                   title="Edit Metadata"
+                  {...rowReadOnly(row.projectId)}
                   onClick={(e) => handleEditClick(e, row)}
-                  className="w-[26px] h-[26px] rounded-md border border-border/80 bg-muted/10 text-muted-foreground hover:text-foreground transition-colors flex items-center justify-center"
+                  className="w-[26px] h-[26px] rounded-md border border-border/80 bg-muted/10 text-muted-foreground hover:text-foreground transition-colors disabled:opacity-40 flex items-center justify-center"
                 >
                   <Pencil size={12} />
                 </button>
                 <button
                   type="button"
                   title="Remove Dataset"
+                  aria-label={`Remove dataset ${datasetShownName(row)}`}
+                  data-testid={`datasets-delete-${row.name}`}
                   disabled={deletingDatasetId !== null}
+                  {...rowReadOnly(row.projectId)}
                   onClick={(e) => deleteDatasetDirect(e, row)}
-                  className="w-[26px] h-[26px] rounded-md border border-border/80 bg-muted/10 text-rose-400 hover:bg-rose-500/10 transition-colors disabled:opacity-40 flex items-center justify-center"
+                  className="w-[26px] h-[26px] rounded-md border border-border/80 bg-muted/10 text-error hover:bg-error/10 transition-colors disabled:opacity-40 flex items-center justify-center"
                 >
                   {deletingDatasetId === row.id ? (
                     <Loader2 size={12} className="animate-spin" />
@@ -1356,13 +1530,25 @@ export const DatasetsListView: React.FC = () => {
       </div>
       </>)}
 
-      {/* Deep link, but part of the list could not be read: the dataset may be in it. */}
+      {/* Deep link the list has not answered yet: neither "not found" nor a blank page. */}
+      {routeDatasetSeeking && !selectedDataset && (
+        <div
+          role="status"
+          data-testid="dataset-detail-seeking"
+          className="flex items-center justify-center gap-2 py-16 font-mono text-xs text-muted-foreground"
+        >
+          <Loader2 size={14} className="animate-spin" aria-hidden="true" />
+          Looking for this dataset…
+        </div>
+      )}
+
+      {/* Deep link, but the list could not be read: the dataset may be in it. */}
       {routeDatasetUnknown && !selectedDataset && (
         <ErrorNotice
           testId="dataset-detail-load-error"
           title="Couldn't load this dataset"
-          error={error ?? loadFailures[0]?.error}
-          onRetry={() => void fetchAllDatasetsAndRepos()}
+          error={error}
+          onRetry={retryList}
         >
           <button type="button" onClick={closeDataset} className="text-xs text-primary underline underline-offset-2">
             ← back to datasets
@@ -1374,7 +1560,7 @@ export const DatasetsListView: React.FC = () => {
       {routeDatasetMissing && !selectedDataset && (
         <div className="flex flex-col items-center justify-center gap-3 py-16 font-mono">
           <span className="text-sm text-foreground font-semibold">Dataset not found</span>
-          <span className="text-xs text-muted-foreground">It may have been removed, or the link belongs to another workspace.</span>
+          <span className="text-xs text-muted-foreground">It may have been removed, or it is in a project you cannot open.</span>
           <button
             type="button"
             onClick={closeDataset}
@@ -1385,461 +1571,157 @@ export const DatasetsListView: React.FC = () => {
         </div>
       )}
 
-      {/* Dataset flow steps selector dialog */}
-      {/* J2-F26: on the shared Dialog — Escape, focus trap, a name — instead of a role="button"
-          backdrop. */}
-      {isRegisterSelectOpen && (
-        <Dialog
-          open
-          onClose={() => setIsRegisterSelectOpen(false)}
-          label={`Register dataset — step ${registerStep} of 2`}
-          maxWidth="max-w-sm"
-          className="mx-4 rounded"
-        >
-            <div className="flex items-center justify-between border-b border-border bg-muted/20 px-5 py-3">
-              <h2 className="font-mono text-xs uppercase tracking-widest text-foreground font-semibold">
-                Register Dataset — Step {registerStep} of 2
-              </h2>
-              <button
-                type="button"
-                onClick={() => setIsRegisterSelectOpen(false)}
-                aria-label="Close"
-                className="text-muted-foreground hover:text-foreground transition-colors"
-              >
-                <X size={16} />
-              </button>
-            </div>
-
-            <div className="px-5 py-4 space-y-2">
-              {registerStep === 1 ? (
-                <>
-                  <p className="font-mono text-[10px] uppercase tracking-widest text-muted-foreground">
-                    Select target project
-                  </p>
-                  {registerNotice === 'no-repository' && (
-                    <div role="status" data-testid="datasets-no-repository" className="rounded-md border border-border bg-muted/20 px-3 py-2 text-xs space-y-1">
-                      <p className="text-foreground">
-                        {projects.find((p) => p.id === activeProjectId)?.name ?? 'This project'} has no repository yet.
-                      </p>
-                      {/* Makes it the working project first, so the Repositories chooser preselects
-                          it rather than whatever was active before (J1-F9: no misfiling). */}
-                      <Link
-                        to="/repositories"
-                        onClick={() => setStoreActiveProject(activeProjectId)}
-                        className="font-semibold text-primary underline underline-offset-2"
-                      >
-                        Register a repository in it first
-                      </Link>
-                    </div>
-                  )}
-                  {registerNotice === 'repositories-unread' && (
-                    <ErrorNotice
-                      compact
-                      testId="datasets-project-repositories-unread"
-                      title={`${projects.find((p) => p.id === activeProjectId)?.name ?? 'This project'}'s repositories could not be read.`}
-                      error={loadFailures.find((f) => f.name === projects.find((p) => p.id === activeProjectId)?.name)?.error}
-                      onRetry={() => { setRegisterNotice(null); void fetchAllDatasetsAndRepos(); }}
-                      retrying={loading}
-                    />
-                  )}
-                  <div className="space-y-1.5 max-h-52 overflow-y-auto">
-                    {projects.map((p) => (
-                      <button
-                        key={p.id}
-                        type="button"
-                        data-testid={`datasets-project-${p.name}`}
-                        onClick={() => { setActiveProjectId(p.id); setRegisterNotice(null); }}
-                        className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-md border text-left transition-all ${
-                          activeProjectId === p.id
-                            ? 'border-primary/50 bg-primary/10 text-primary'
-                            : 'border-border/60 bg-muted/5 text-foreground hover:bg-muted/20'
-                        }`}
-                      >
-                        <span
-                          className="w-2.5 h-2.5 rounded-full shrink-0"
-                          style={{ backgroundColor: p.color || '#8B5CF6' }}
-                        />
-                        <span className="font-mono text-xs font-medium truncate flex-1">{p.name}</span>
-                        {p.description && (
-                          <span className="text-[10px] text-muted-foreground truncate max-w-[100px]">
-                            {p.description}
-                          </span>
-                        )}
-                      </button>
-                    ))}
-                  </div>
-                </>
-              ) : (
-                <>
-                  <p className="font-mono text-[10px] uppercase tracking-widest text-muted-foreground">
-                    Select source connection
-                  </p>
-                  <div className="space-y-1.5 max-h-52 overflow-y-auto">
-                    {projectRepos.map((r) => (
-                      <button
-                        key={r.id}
-                        type="button"
-                        data-testid={`datasets-repo-${r.name}`}
-                        onClick={() => setActiveRepoId(r.id)}
-                        className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-md border text-left transition-all ${
-                          activeRepoId === r.id
-                            ? 'border-primary/50 bg-primary/10 text-primary'
-                            : 'border-border/60 bg-muted/5 text-foreground hover:bg-muted/20'
-                        }`}
-                      >
-                        <span className="font-mono text-xs font-medium truncate flex-1">{r.name}</span>
-                        <span className="font-mono text-[9px] uppercase tracking-wider text-muted-foreground shrink-0">
-                          {r.type.replace('_', ' ')}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                </>
-              )}
-            </div>
-
-            <div className="flex items-center justify-end gap-2 border-t border-border px-5 py-3 bg-muted/5">
-              <button
-                type="button"
-                onClick={() => setIsRegisterSelectOpen(false)}
-                className="rounded border border-border px-4 py-1.5 font-mono text-xs uppercase tracking-widest text-muted-foreground hover:text-foreground transition-colors"
-              >
-                cancel
-              </button>
-              {registerStep === 1 ? (
-                <button
-                  type="button"
-                  data-testid="datasets-project-confirm"
-                  onClick={handleProjectConfirm}
-                  className="rounded bg-primary px-4 py-1.5 font-mono text-xs uppercase tracking-widest text-primary-foreground hover:bg-primary/90 transition-colors"
-                >
-                  next step
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  data-testid="datasets-repo-confirm"
-                  onClick={handleRepoConfirm}
-                  className="rounded bg-primary px-4 py-1.5 font-mono text-xs uppercase tracking-widest text-primary-foreground hover:bg-primary/90 transition-colors"
-                >
-                  confirm
-                </button>
-              )}
-            </div>
-        </Dialog>
-      )}
-
-
-      {/* Unified Dataset Detail — a routed page (/datasets/:datasetId), not a modal:
-          linkable, refreshable, browser back works, and wrapper SQL gets real height
-          instead of a textarea three layers deep (redesign brief, datasets HIGH #2). */}
+      {/* The dataset's object page (UI Tier C1) — a routed page (/datasets/:datasetId), not a modal:
+          linkable, refreshable, browser back works, and wrapper SQL gets real height (redesign
+          brief, datasets HIGH #2). The header carries what can be done to the dataset — Refresh,
+          Edit, Delete — which the page used not to offer at all (J2-F14). */}
       {selectedDataset && (
-          <div
-            data-testid="dataset-detail"
-            className="w-full rounded border border-border bg-card shadow-2xl overflow-hidden flex flex-col flex-grow min-h-0 text-foreground font-mono"
-          >
-            {/* Header */}
-            <div className="flex items-center justify-between border-b border-border bg-muted/20 px-5 py-3 shrink-0">
-              <h2 className="text-[13px] text-primary font-semibold flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={closeDataset}
-                  title="Back to datasets"
-                  className="text-muted-foreground hover:text-foreground transition-colors text-[13px]"
-                >
-                  ← Datasets
-                </button>
-                <span className="text-muted-foreground/40">/</span>
-                <Table size={14} className="text-primary" />
-                <span className="font-mono text-[14px]" data-testid="dataset-detail-name">{selectedDataset.name}</span>
-              </h2>
-              <div className="flex-1" />
-              {(selectedDataset.bootstrapStatus === 'READY' || selectedDataset.bootstrapStatus === 'DRIFTED') && (
+        <ObjectPage
+          testId="dataset-detail"
+          idPrefix="dataset"
+          kind="Dataset"
+          // The label over the identifier (C3, UI-OD8): DatasetTitle carries `dataset-detail-name`
+          // on the identifier and `dataset-detail-label` on a label, so the page sets no name test id.
+          name={<DatasetTitle dataset={selectedDataset} />}
+          icon={<Table size={14} className="text-primary" aria-hidden="true" />}
+          back={{ label: 'Datasets', onClick: closeDataset }}
+          onClose={closeDataset}
+          closeTestId="dataset-close"
+          subtitle={
+            <span data-testid="dataset-where">
+              in{' '}
+              <Link className="text-foreground hover:underline underline-offset-2" to={repositoryPath(selectedDataset.repositoryId)}>
+                {selectedDataset.repoName}
+              </Link>
+              {' · project '}
+              <Link className="text-foreground hover:underline underline-offset-2" to={projectPath(selectedDataset.projectId)}>
+                {selectedDataset.projectName}
+              </Link>
+            </span>
+          }
+          status={
+            <>
+              <DatasetStatusChip resolved={resolveDatasetStatus(selectedDataset.bootstrapStatus, selectedDatasetJob)} />
+              <AccessBadge mode={selectedDataset.accessMode} testId="dataset-header-access" />
+            </>
+          }
+          actions={
+            <>
+              {/* An upload has no source to change, so its check could only answer "not changed";
+                  it is offered once the policy read says there is an upstream, or a review waits. */}
+              {(selectedDataset.bootstrapStatus === 'READY' || selectedDataset.bootstrapStatus === 'DRIFTED')
+                && (awaitsReview(selectedDataset) || !(selectedDataset.accessMode !== 'LIVE'
+                  && refreshPolicyState?.datasetId === selectedDataset.id && refreshPolicyState.policy === null)) && (
                 <button
                   type="button"
                   data-testid="dataset-review-drift"
                   disabled={driftChecking}
                   onClick={() => void reviewDrift(selectedDataset)}
                   title="Read the source's schema now and show what it would change, before anything is applied"
-                  className={`mr-3 rounded border px-3 py-1 font-mono text-[10px] uppercase tracking-wider transition-colors disabled:opacity-50 ${
-                    selectedDataset.bootstrapStatus === 'DRIFTED'
+                  className={`rounded border px-3 py-1 font-mono text-[10px] uppercase tracking-wider transition-colors disabled:opacity-50 ${
+                    awaitsReview(selectedDataset)
                       ? 'border-warning/40 text-warning hover:bg-warning/10'
                       : 'border-border text-muted-foreground hover:text-foreground'
                   }`}
                 >
-                  {driftChecking ? 'Checking the source…' : selectedDataset.bootstrapStatus === 'DRIFTED' ? 'Review changes' : 'Check for schema changes'}
+                  {driftChecking ? 'Checking the source…' : awaitsReview(selectedDataset) ? 'Review changes' : 'Check for schema changes'}
+                </button>
+              )}
+              {/* Only a dataset with an upstream to read again has a refresh (its policy says so);
+                  disabled with its reason while one of its jobs runs. */}
+              {refreshPolicyState?.datasetId === selectedDataset.id && refreshPolicyState.policy && (
+                <button
+                  type="button"
+                  data-testid="dataset-header-refresh"
+                  disabled={datasetBusyLabel(selectedDatasetJob) !== null || headerRefreshing}
+                  title={datasetBusyLabel(selectedDatasetJob) ?? 'Read the source again now; the dataset keeps serving its current copy meanwhile'}
+                  {...readOnlyProps(permissionsOf(selectedDataset.projectId).readOnlyReason, DATASET_READ_ONLY_NOTE)}
+                  onClick={() => void refreshFromHeader(selectedDataset)}
+                  className="inline-flex items-center gap-1.5 rounded border border-border px-3 py-1 font-mono text-[10px] uppercase tracking-wider text-muted-foreground hover:text-foreground disabled:opacity-50"
+                >
+                  <RefreshCw size={11} aria-hidden="true" />
+                  {datasetBusyLabel(selectedDatasetJob) ?? (headerRefreshing ? 'Starting…' : 'Refresh')}
                 </button>
               )}
               <button
                 type="button"
-                data-testid="dataset-close"
-                onClick={closeDataset}
-                className="text-muted-foreground hover:text-foreground transition-colors"
+                data-testid="dataset-header-edit"
+                {...readOnlyProps(permissionsOf(selectedDataset.projectId).readOnlyReason, DATASET_READ_ONLY_NOTE)}
+                onClick={(e) => handleEditClick(e, selectedDataset)}
+                className="inline-flex items-center gap-1.5 rounded border border-border px-3 py-1 font-mono text-[10px] uppercase tracking-wider text-muted-foreground hover:text-foreground disabled:opacity-50"
               >
-                <X size={16} />
+                <Pencil size={11} aria-hidden="true" />
+                Edit
               </button>
-            </div>
-
+              <button
+                type="button"
+                data-testid="dataset-header-delete"
+                disabled={deletingDatasetId !== null}
+                {...readOnlyProps(permissionsOf(selectedDataset.projectId).readOnlyReason, DATASET_READ_ONLY_NOTE)}
+                onClick={() => void deleteFromPage(selectedDataset)}
+                className="inline-flex items-center gap-1.5 rounded border border-error/40 px-3 py-1 font-mono text-[10px] uppercase tracking-wider text-error hover:bg-error/10 disabled:opacity-50"
+              >
+                {deletingDatasetId === selectedDataset.id
+                  ? <Loader2 size={11} className="animate-spin" aria-hidden="true" />
+                  : <Trash2 size={11} aria-hidden="true" />}
+                Delete…
+              </button>
+            </>
+          }
+          notice={<>
+            <ReadOnlyNote id={DATASET_READ_ONLY_NOTE} reason={permissionsOf(selectedDataset.projectId).readOnlyReason} className="mx-5 mt-3" />
             {/* The dataset's latest bootstrap, import or refresh: running, or failed and not yet
-                dismissed — the job, not a guess about it. Found in the jobs store by dataset id,
-                so it is still here after a navigation or reload (J2-F5, J2-F11, J2-F24). */}
+                dismissed — the job, not a guess about it. Found in the jobs store by dataset id, so
+                it is still here after a navigation or reload (J2-F5, J2-F11, J2-F24). */}
             {detailJob && (
               <div className="px-5 py-3 border-b border-border bg-muted/10 shrink-0" data-testid="dataset-job">
                 <JobCard
                   jobId={detailJob.id}
                   onRetried={() => void refreshDataset(selectedDataset)}
+                  retryReadOnly={readOnlyProps(permissionsOf(selectedDataset.projectId).readOnlyReason, DATASET_READ_ONLY_NOTE)}
                   onDismiss={() => useJobsStore.getState().dismiss(detailJob.id)}
+                  onReview={() => void reviewDrift(selectedDataset)}
                 />
               </div>
             )}
-
-            {/* Tabs Selector */}
-            <div className="flex border-b border-border bg-muted/10 shrink-0 overflow-x-auto">
-              <button
-                type="button"
-                onClick={() => setActiveDetailTab('metadata')}
-                className={`px-5 py-3 text-xs font-semibold uppercase tracking-wider border-r border-border transition-all whitespace-nowrap ${
-                  activeDetailTab === 'metadata'
-                    ? 'bg-card text-primary border-b-2 border-b-primary -mb-[1px]'
-                    : 'text-muted-foreground hover:text-foreground'
-                }`}
-              >
-                Overview
-              </button>
-              <button
-                type="button"
-                data-testid="dataset-tab-preview"
-                onClick={() => setActiveDetailTab('preview')}
-                className={`px-5 py-3 text-xs font-semibold uppercase tracking-wider border-r border-border transition-all whitespace-nowrap ${
-                  activeDetailTab === 'preview'
-                    ? 'bg-card text-primary border-b-2 border-b-primary -mb-[1px]'
-                    : 'text-muted-foreground hover:text-foreground'
-                }`}
-              >
-                Preview
-              </button>
-              <button
-                type="button"
-                data-testid="dataset-tab-profile"
-                onClick={() => setActiveDetailTab('profile')}
-                className={`px-5 py-3 text-xs font-semibold uppercase tracking-wider border-r border-border transition-all whitespace-nowrap ${
-                  activeDetailTab === 'profile'
-                    ? 'bg-card text-primary border-b-2 border-b-primary -mb-[1px]'
-                    : 'text-muted-foreground hover:text-foreground'
-                }`}
-              >
-                Profile
-              </button>
-              <button
-                type="button"
-                data-testid="dataset-tab-constraints"
-                onClick={() => setActiveDetailTab('constraints')}
-                className={`px-5 py-3 text-xs font-semibold uppercase tracking-wider border-r border-border transition-all whitespace-nowrap ${
-                  activeDetailTab === 'constraints'
-                    ? 'bg-card text-primary border-b-2 border-b-primary -mb-[1px]'
-                    : 'text-muted-foreground hover:text-foreground'
-                }`}
-              >
-                Constraints
-              </button>
-              <button
-                type="button"
-                data-testid="dataset-tab-wrapper"
-                onClick={() => setActiveDetailTab('wrapper')}
-                className={`px-5 py-3 text-xs font-semibold uppercase tracking-wider border-r border-border transition-all whitespace-nowrap ${
-                  activeDetailTab === 'wrapper'
-                    ? 'bg-card text-primary border-b-2 border-b-primary -mb-[1px]'
-                    : 'text-muted-foreground hover:text-foreground'
-                }`}
-              >
-                Wrapper
-              </button>
-            </div>
-
-            {/* Tab Body */}
-            <div className="flex-1 overflow-y-auto p-6 bg-card flex flex-col min-h-0">
-              {activeDetailTab === 'metadata' && (
-                <DatasetOverviewTab
-                  dataset={selectedDataset}
-                  schema={sourceSchema}
-                  onRetrySchema={() => void loadSourceSchema(selectedDataset)}
-                  refreshPolicy={refreshPolicyState?.policy ?? null}
-                  // Withheld until the answer for THIS dataset has arrived, so the panel never
-                  // shows another dataset's policy or claims "no upstream" while still loading.
-                  refreshReady={refreshPolicyState?.datasetId === selectedDataset.id}
-                  refreshBusyLabel={datasetBusyLabel(selectedDatasetJob)}
-                  onRefreshNow={async () => {
-                    // The job is kept, not discarded (J2-F11): the dataset stays READY and keeps
-                    // serving its previous copy while the refresh runs, so nothing on the row
-                    // would change for minutes. Its card appears above the tabs, with stages, and
-                    // re-reads the row and the freshness when the job ends.
-                    const refreshed = selectedDataset;
-                    const { jobId } = await api.refreshDataset(
-                      refreshed.projectId, refreshed.repositoryId, refreshed.id);
-                    // Awaited: the button stays busy until the job is in the store, where
-                    // datasetBusyLabel keeps it disabled ("Refreshing…") until the job ends.
-                    await useJobsStore.getState().started(jobId, () => {
-                      void refreshDataset(refreshed);
-                      void loadRefreshPolicy(refreshed);
-                    });
-                    await loadRefreshPolicy(refreshed);
-                  }}
-                  onSetRefreshPolicy={async (policy, intervalSeconds) => {
-                    const seq = ++refreshPolicySeqRef.current;
-                    const saved = await api.setRefreshPolicy(
-                      selectedDataset.projectId, selectedDataset.repositoryId,
-                      selectedDataset.id, policy, intervalSeconds);
-                    if (seq !== refreshPolicySeqRef.current) return;
-                    setRefreshPolicyState({ datasetId: selectedDataset.id, policy: saved });
-                  }}
-                />
-              )}
-
-              {activeDetailTab === 'preview' && (
-                <DatasetPreviewTab
-                  datasetName={selectedDataset.name}
-                  loading={detailPreviewLoading}
-                  data={detailPreviewData}
-                  error={detailPreviewError}
-                  onRetry={() => loadDetailPreview(selectedDataset, true)}
-                />
-              )}
-
-              {activeDetailTab === 'profile' && (
-                <DatasetProfileTab
-                  // Keyed by dataset: the tab's own selection (which generation, which column)
-                  // belongs to one dataset and must not carry over to the next (J3-F8).
-                  key={selectedDataset.id}
-                  datasetId={selectedDataset.id}
-                  load={profileLoad}
-                  running={!!profilingRuns[selectedDataset.id] || (!!profileJob && isLive(profileJob))}
-                  runErrors={profileRunErrors[selectedDataset.id] ?? null}
-                  hasSnapshot={!!selectedDataset.snapshotId}
-                  onRunProfiling={() => void runDetailProfiling(selectedDataset)}
-                  onRetry={() => void loadProfiles(selectedDataset, true)}
-                  activity={profileJob && (
-                    <JobCard
-                      jobId={profileJob.id}
-                      onRetried={() => undefined}
-                      onDismiss={() => useJobsStore.getState().dismiss(profileJob.id)}
-                    />
-                  )}
-                />
-              )}
-
-              {activeDetailTab === 'constraints' && (
-                <DatasetConstraintsTab
-                  modelLoading={modelLoading}
-                  modelError={modelError ?? catalogError}
-                  onRetryModel={() => void session.getState().reload()}
-                  datasetClasses={datasetClasses}
-                  selectedConstraintClass={selectedConstraintClass}
-                  setSelectedConstraintClass={(iri) => session.getState().selectConstraintClass(iri)}
-                  modelConstraints={modelConstraints}
-                  orphanedConstraints={orphanedConstraints}
-                  constraintExpr={constraintExpr}
-                  setConstraintExpr={setConstraintExpr}
-                  savingConstraint={savingConstraint}
-                  onAddConstraint={() => void handleAddConstraint()}
-                  onToggleEnforced={handleToggleConstraintEnforced}
-                  onDeleteConstraint={handleDeleteConstraint}
-                  discoveringClasses={discoveringClasses}
-                  discoverJobs={discoverJobs}
-                  discoveryNotes={discoveryNotes}
-                  onDiscoverConstraints={(classIri) => void handleDiscoverConstraints(classIri)}
-                  onDiscoverJobDone={handleDiscoverJobDone}
-                  isDark={isDark}
-                />
-              )}
-
-              {activeDetailTab === 'wrapper' && (
-                <DatasetWrapperTab
-                  modelLoading={modelLoading}
-                  modelError={modelError}
-                  onRetryModel={() => void session.getState().reload()}
-                  modelSources={modelSources}
-                  onEnrollDataset={handleEnrollDataset}
-                  enrolling={selectedDataset.id in enrollingDatasets}
-                  enrolCheck={enrolChecks[selectedDataset.id] ?? null}
-                  checkingEnrol={selectedDataset.id in checkingEnrols}
-                  onCheckEnrol={() => void session.getState().recheckEnrol()}
-                  savingWrapper={wrapperSelection !== null && wrapperSelection in savingWrappers}
-                  saveCheck={wrapperSelection === null ? null : (saveChecks[wrapperSelection]?.check ?? null)}
-                  checkingSave={wrapperSelection !== null && wrapperSelection in checkingSaves}
-                  onCheckSave={() => void session.getState().recheckWrapperSave()}
-                  selectedWrapperClass={selectedWrapperClass}
-                  setSelectedWrapperClass={(iri) => session.getState().selectWrapperClass(iri)}
-                  wrapperText={wrapperText}
-                  // Keyed off the dataset the ROUTE has open, not the session's: for the one render
-                  // between a route change and the effect that opens it, the editor stays read-only.
-                  wrapperSeeded={seededSelection !== null && seededSelection === wrapperSelection}
-                  setWrapperText={(sql) => session.getState().setWrapperText(sql)}
-                  wrapperPreviewLoading={wrapperSelection !== null && previewingSelection === wrapperSelection}
-                  wrapperPreviewData={wrapperPreview !== null && wrapperPreview.selection === wrapperSelection && wrapperPreview.sql === wrapperText ? wrapperPreview.data : null}
-                  onPreviewWrapper={handlePreviewWrapper}
-                  onSaveWrapper={handleSaveWrapper}
-                  enforcedConstraintClasses={datasetClasses
-                    .filter(c => c.enforcedConstraintCount > 0)
-                    .map(c => c.name)}
-                />
-              )}
-            </div>
-
-            {/* Footer */}
-            <div className="flex items-center justify-end border-t border-border px-5 py-3 bg-muted/5 shrink-0">
-              <button
-                type="button"
-                onClick={closeDataset}
-                className="rounded border border-border px-4 py-1.5 font-mono text-xs uppercase tracking-widest text-muted-foreground hover:text-foreground hover:border-foreground transition-colors"
-              >
-                ← Back to datasets
-              </button>
-            </div>
-          </div>
+          </>}
+          tabs={datasetTabs(selectedDataset)}
+          activeTab={activeDetailTab}
+          onSelectTab={(id) => selectTab(detailTabOf(id))}
+        />
       )}
 
-      {confirmDialog}
+      {/* Add datasets (C3, J2-F8/J2-F9): one sheet, the project and repository chosen in place. */}
+      {addSheet && (
+        <RegisterDatasetDialog
+          projects={changeableProjects}
+          repositories={repositories}
+          registeredIn={(repositoryId) => new Map(datasets
+            .filter((d) => d.repositoryId === repositoryId)
+            .map((d) => [d.name, d.id] as const))}
+          initialProjectId={addSheet.projectId}
+          initialRepositoryId={addSheet.repositoryId}
+          onClose={() => setAddSheet(null)}
+          onStarted={handleDatasetsStarted}
+          onChooseProject={setStoreActiveProject}
+        />
+      )}
 
-      {/* Main Register Dataset Dialog */}
-      <RegisterDatasetDialog
-        ref={registerDialogRef}
-        projectId={activeProjectId}
-        repositoryId={activeRepoId}
-        repository={repositories.find((r) => r.id === activeRepoId)}
-        registeredNames={datasets.filter((d) => d.repositoryId === activeRepoId).map((d) => d.name)}
-        onSave={(created) => {
-          // Remember the bootstrap job before the list refreshes: it is what turns the
-          // new PENDING row into a live one instead of one that never moves.
-          if (created?.bootstrapJobId) {
-            useJobsStore.getState().started(created.bootstrapJobId);
-            setBootstrapJobs((prev) => ({ ...prev, [created.id]: created.bootstrapJobId! }));
-          }
-          // An edit passes no `created`; "registered, bootstrapping" was false for a rename.
-          showToast(created ? 'Dataset registered. Bootstrapping its schema…' : 'Dataset updated.');
-          fetchAllDatasetsAndRepos();
-        }}
-      />
-
-      {/* ─── Bootstrapping Overlay — the job's own stages, nothing invented ───── */}
-      {bootstrapLoading && !graphData && overlayTarget && (
-        <div className="fixed inset-0 z-[60] flex flex-col items-center justify-center bg-black/80 backdrop-blur-md text-foreground select-none">
-          <div className="max-w-sm w-full p-6 border border-violet-500/30 bg-card rounded shadow-2xl space-y-5">
-            <div className="flex justify-center">
-              <Network size={36} className="text-violet-400 animate-pulse" />
-            </div>
-            {bootstrapJobs[bootstrapLoading] ? (
-              <JobCard
-                jobId={bootstrapJobs[bootstrapLoading]}
-                title={`aran bootstrap ${overlayTarget.name}`}
-                onDone={(job) => void handleBootstrapJobDone(overlayTarget, job)}
-              />
-            ) : (
-              <p className="font-mono text-xs text-muted-foreground text-center">
-                Submitting the bootstrap job…
-              </p>
-            )}
-          </div>
-        </div>
+      {/* Label and description over the immutable identifier (UI-OD8). */}
+      {editingDataset && (
+        <EditDatasetDialog
+          dataset={editingDataset}
+          onClose={() => setEditingDataset(null)}
+          onSaved={(updated) => {
+            setEditingDataset(null);
+            // Only what the edit changed: a single-dataset answer carries no list facts (its
+            // held version and freshness are null there), and spreading it would wipe them.
+            const edited = { displayLabel: updated.displayLabel ?? null, description: updated.description };
+            setDatasets((prev) => prev.map((d) => (d.id === updated.id ? { ...d, ...edited } : d)));
+            setSelectedDataset((prev) => (prev && prev.id === updated.id ? { ...prev, ...edited } : prev));
+            showToast(`Dataset ${datasetShownName(updated)} updated.`);
+          }}
+        />
       )}
 
       {/* ─── Local Graph Modal ──────────────────────────────────────────────── */}
@@ -1853,57 +1735,37 @@ export const DatasetsListView: React.FC = () => {
           graphLoading={graphLoading}
           bootstrapLoading={!!bootstrapLoading || driftChecking}
           onReBootstrap={reBootstrapGraph}
+          readOnlyReason={permissionsOf(graphDataset.projectId).readOnlyReason}
           onClose={() => { setGraphDataset(null); setGraphData(null); graphInstanceRef.current?.destroy(); graphInstanceRef.current = null; }}
           isDark={isDark}
         />
       )}
 
-      {/* ─── Schema Drift Review ────────────────────────────────────────────
-          Sits above the graph modal: the re-bootstrap that triggered it started there, and
-          closing this must return to it rather than to the list. */}
-      {driftReview && (
-        <div
-          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/85 backdrop-blur-sm p-4"
-          role="presentation"
-        >
-          <div
-            className={`w-full max-w-3xl max-h-[85vh] rounded border shadow-2xl flex flex-col overflow-hidden ${
-              isDark ? 'border-orange-500/30 bg-[#0F0F16]' : 'border-border bg-card'
-            }`}
-          >
-            <div className={`flex items-center justify-between border-b px-5 py-3 shrink-0 ${
-              isDark ? 'border-orange-500/20 bg-orange-500/5' : 'border-border bg-muted/25'
-            }`}>
-              <h2 className="font-mono text-xs uppercase tracking-widest font-semibold flex items-center gap-2">
-                <ShieldAlert size={14} className="text-orange-400" />
-                schema drift — {driftReview.dataset.name}
-              </h2>
-              <button
-                type="button"
-                data-testid="drift-close"
-                onClick={() => setDriftReview(null)}
-                className="text-muted-foreground hover:text-foreground transition-colors"
-              >
-                <X size={16} />
-              </button>
-            </div>
-            <div className="p-5 overflow-y-auto min-h-0">
-              <SchemaDriftPanel
-                report={driftReview.report}
-                selectedRenames={selectedRenames}
-                onToggleRename={(fromIri) => setSelectedRenames((prev) =>
-                  prev.includes(fromIri) ? prev.filter((i) => i !== fromIri) : [...prev, fromIri])}
-                onApplyAnyway={() => void applyDriftAnyway()}
-                onRepairAndApply={() => void repairDriftAndApply()}
-                onCancel={() => setDriftReview(null)}
-                busy={driftBusy}
-              />
-            </div>
-          </div>
-        </div>
-      )}
+      {/* The bootstrap overlay, then the drift review. After the graph in the DOM: every dialog
+          shares one layer, so document order is what puts them on top of the graph a re-bootstrap
+          starts from, and the review must close back onto it rather than onto the list. */}
+      <DriftReviewDialogs
+        overlay={bootstrapLoading && !graphData && overlayTarget
+          ? { target: overlayTarget, jobId: bootstrapJobs[bootstrapLoading] }
+          : null}
+        onBootstrapDone={(target, job) => void handleBootstrapJobDone(target, job)}
+        review={driftReview}
+        isDark={isDark}
+        selectedRenames={selectedRenames}
+        onToggleRename={(fromIri) => setSelectedRenames((prev) =>
+          prev.includes(fromIri) ? prev.filter((i) => i !== fromIri) : [...prev, fromIri])}
+        onApplyAnyway={() => void applyDriftAnyway()}
+        onRepairAndApply={() => void repairDriftAndApply()}
+        onDiscardVersion={() => void discardPendingVersion()}
+        onClose={() => setDriftReview(null)}
+        busy={driftBusy}
+        readOnlyReason={driftReview ? permissionsOf(driftReview.dataset.projectId).readOnlyReason : null}
+      />
+
+      {/* Last: every dialog shares one layer, so document order is what stacks them, and a
+          confirmation is asked from inside another dialog (discarding a held version from the
+          drift review) — it must sit above whatever asked it. */}
+      {confirmDialog}
     </div>
   );
 };
-
-export default DatasetsListView;

@@ -1,9 +1,14 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Link, Navigate, useLocation } from 'react-router-dom';
-import { isAuthenticated, keycloakInitFailed, login, logout, onSessionEnded } from '../services/keycloak';
+import { isAuthenticated, keycloakInitFailed, logout, onSessionEnded } from '../services/keycloak';
 import { useAuthStore } from '../stores/authStore';
 import { ErrorNotice } from './ErrorNotice';
 import { Dialog } from './ui/Dialog';
+import { LAYER } from './ui/layers';
+import { NoOrganization } from './frontdoor/NoOrganization';
+import { SignInFailureNotice } from './frontdoor/SignInFailureNotice';
+import { useSignIn } from '../hooks/useSignIn';
+import { errorKind } from '../lib/errors';
 import { SESSION_RETRY_BACKOFF, isTransient, pathOf, sessionGate } from './sessionGate';
 
 interface RequireAuthProps {
@@ -28,23 +33,22 @@ const Frame: React.FC<{ children: React.ReactNode; testId: string }> = ({ childr
 export const SessionProblem: React.FC<{
   error: unknown;
   onRetry: () => void;
-  retrying: boolean;
   autoRetryInSeconds: number | null;
   from?: string;
-}> = ({ error, onRetry, retrying, autoRetryInSeconds, from }) => {
+}> = ({ error, onRetry, autoRetryInSeconds, from }) => {
   const [left, setLeft] = useState(autoRetryInSeconds);
 
   useEffect(() => {
-    if (left === null || retrying) return;
+    if (left === null) return;
     if (left <= 0) {
       onRetry();
       return;
     }
     const t = setTimeout(() => setLeft(left - 1), 1000);
     return () => clearTimeout(t);
-  }, [left, retrying, onRetry]);
+  }, [left, onRetry]);
 
-  const kind = (error as { kind?: string } | null)?.kind;
+  const kind = errorKind(error);
   const refused = kind === 'unauthenticated' || kind === 'forbidden';
 
   return (
@@ -55,13 +59,12 @@ export const SessionProblem: React.FC<{
         // A refusal is answered the same way however often it is asked (second review of UA2):
         // its way on is signing out and in, below, not a Retry that repeats the 401.
         onRetry={refused ? undefined : onRetry}
-        retrying={retrying}
         retryLabel="Retry now"
       >
         {/* The notice is role="alert", which is atomic: a counter ticking inside it re-announced
             the whole alert every second. Screen readers get one static sentence; the ticking
             number is for the eye only. */}
-        {!refused && left !== null && left > 0 && !retrying && (
+        {!refused && left !== null && left > 0 && (
           <p className="text-xs text-muted-foreground" data-testid="session-auto-retry">
             <span aria-hidden="true">Retrying in {left} s…</span>
             <span className="sr-only">Aran will retry on its own in a few seconds.</span>
@@ -104,30 +107,6 @@ export const SessionProblem: React.FC<{
   );
 };
 
-/** Signed in, but a member of no organization — every workspace call would 403 (J1-F8). */
-export const NoOrganization: React.FC<{ email: string; displayName: string }> = ({ email, displayName }) => (
-  <Frame testId="no-organization">
-    <div className="space-y-3 text-center">
-      <h1 className="text-lg font-semibold tracking-tight">No organization yet</h1>
-      <p className="text-sm text-muted-foreground">
-        You are signed in as <span className="font-semibold text-foreground select-text">{displayName}</span>{' '}
-        (<span className="font-mono select-text">{email}</span>), but this account does not belong to
-        an organization in Aran yet.
-      </p>
-      <p className="text-sm text-muted-foreground">
-        Ask an owner of your organization to add you from Administration › Users, then sign in again.
-      </p>
-      <button
-        type="button"
-        onClick={() => logout()}
-        className="h-8 px-4 rounded-md border border-border text-[12px] font-semibold hover:border-primary hover:text-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
-      >
-        Sign out
-      </button>
-    </div>
-  </Frame>
-);
-
 /**
  * The token could not be refreshed (the realm's one-hour idle or two-hour absolute limit). This
  * used to be an immediate redirect that lost the page and anything unsaved on it (J7-F6, J8-F5).
@@ -136,59 +115,79 @@ export const NoOrganization: React.FC<{ email: string; displayName: string }> = 
  */
 export const SessionEndedDialog: React.FC<{ open: boolean; onStay: () => void; returnTo?: string }> = ({
   open, onStay, returnTo,
-}) => (
-  <Dialog open={open} onClose={onStay} label="Your session has ended" testId="session-ended-dialog">
-    <div className="p-5 space-y-3">
-      <h2 className="text-base font-semibold tracking-tight">Your session has ended</h2>
-      <p className="text-sm text-muted-foreground">
-        Aran signs you out after an hour without activity, or after two hours in any case. Sign in
-        again to continue — you will come back to this page.
-      </p>
-      <p className="text-sm text-muted-foreground">
-        Anything on this page that is not saved yet is lost when you sign in. To keep it, stay on
-        the page and copy it first.
-      </p>
-      <div className="flex justify-end gap-2 pt-2">
-        <button
-          type="button"
-          onClick={onStay}
-          className="h-8 px-4 rounded-md border border-border text-[12px] font-semibold hover:border-primary hover:text-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
-        >
-          Stay on this page
-        </button>
-        <button
-          type="button"
-          onClick={() => login(returnTo)}
-          className="h-8 px-4 rounded-md bg-primary text-primary-foreground text-[12px] font-semibold hover:bg-primary/90 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
-        >
-          Sign in again
-        </button>
+}) => {
+  // The rejection of `login()` is said here, in the dialog — not dropped: on a plain-http LAN page
+  // "Sign in again" used to do nothing at all, and the only explanation lived on /login (C6 review).
+  const { busy, failure, signIn } = useSignIn(returnTo);
+  return (
+    <Dialog open={open} onClose={onStay} label="Your session has ended" testId="session-ended-dialog">
+      <div className="p-5 space-y-3">
+        <h2 className="text-base font-semibold tracking-tight">Your session has ended</h2>
+        <p className="text-sm text-muted-foreground">
+          Aran signs you out after an hour without activity, or after two hours in any case. Sign in
+          again to continue — you will come back to this page.
+        </p>
+        <p className="text-sm text-muted-foreground">
+          Anything on this page that is not saved yet is lost when you sign in. To keep it, stay on
+          the page and copy it first.
+        </p>
+        {failure && <SignInFailureNotice failure={failure} servicesLink={false} testId="session-ended-failure" />}
+        <div className="flex justify-end gap-2 pt-2">
+          <button
+            type="button"
+            onClick={onStay}
+            className="h-8 px-4 rounded-md border border-border text-[12px] font-semibold hover:border-primary hover:text-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
+          >
+            Stay on this page
+          </button>
+          <button
+            type="button"
+            data-testid="session-ended-signin"
+            onClick={signIn}
+            aria-disabled={busy}
+            className="h-8 px-4 rounded-md bg-primary text-primary-foreground text-[12px] font-semibold hover:bg-primary/90 aria-disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
+          >
+            {busy ? 'Redirecting…' : 'Sign in again'}
+          </button>
+        </div>
       </div>
-    </div>
-  </Dialog>
-);
+    </Dialog>
+  );
+};
 
 /**
  * What "Stay on this page" leaves behind: a strip that keeps saying so, with the way on. The
  * dialog is not reopened — background requests (a job poll every 1.5 s) keep failing while the
  * user copies their work, and a modal that came back on each would make staying impossible.
  */
-export const SessionEndedBanner: React.FC<{ returnTo?: string }> = ({ returnTo }) => (
-  <div
-    role="alert"
-    data-testid="session-ended-banner"
-    className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 flex items-center gap-3 rounded-md border border-error/40 bg-card px-4 py-2.5 text-xs shadow-lg"
-  >
-    <span className="text-foreground">Your session has ended — nothing more can be saved until you sign in.</span>
-    <button
-      type="button"
-      onClick={() => login(returnTo)}
-      className="h-7 px-3 rounded-md bg-primary text-primary-foreground text-[12px] font-semibold hover:bg-primary/90 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
+export const SessionEndedBanner: React.FC<{ returnTo?: string }> = ({ returnTo }) => {
+  const { busy, failure, signIn } = useSignIn(returnTo);
+  return (
+    // A labelled region, not itself an alert: role="alert" is atomic, so an alert that holds the
+    // failure's own alert re-reads the whole strip with it, and the failure twice on some readers.
+    // The sentence and the failure are siblings, each announced once when it appears (C6 round 2).
+    <div
+      role="region"
+      aria-label="Session ended"
+      data-testid="session-ended-banner"
+      className={`fixed bottom-4 left-1/2 -translate-x-1/2 ${LAYER.notice} max-w-[calc(100vw-2rem)] space-y-2 rounded-md border border-error/40 bg-card px-4 py-2.5 text-xs shadow-lg`}
     >
-      Sign in again
-    </button>
-  </div>
-);
+      <div className="flex items-center gap-3">
+        <span role="alert" className="text-foreground">Your session has ended — nothing more can be saved until you sign in.</span>
+        <button
+          type="button"
+          data-testid="session-ended-signin"
+          onClick={signIn}
+          aria-disabled={busy}
+          className="h-7 px-3 shrink-0 rounded-md bg-primary text-primary-foreground text-[12px] font-semibold hover:bg-primary/90 aria-disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
+        >
+          {busy ? 'Redirecting…' : 'Sign in again'}
+        </button>
+      </div>
+      {failure && <SignInFailureNotice failure={failure} servicesLink={false} testId="session-ended-failure" />}
+    </div>
+  );
+};
 
 export const RequireAuth: React.FC<RequireAuthProps> = ({ children }) => {
   // Selected field by field: this component wraps every protected route, so a
@@ -235,7 +234,6 @@ export const RequireAuth: React.FC<RequireAuthProps> = ({ children }) => {
         key={retries}
         error={sessionError}
         onRetry={retry}
-        retrying={false}
         autoRetryInSeconds={auto}
         from={here}
       />
@@ -252,7 +250,7 @@ export const RequireAuth: React.FC<RequireAuthProps> = ({ children }) => {
     );
   }
   if (gate === 'no-organization' && me) {
-    return <NoOrganization email={me.email} displayName={me.displayName} />;
+    return <NoOrganization email={me.email} displayName={me.displayName} subject={me.subject} />;
   }
 
   return (
@@ -263,5 +261,3 @@ export const RequireAuth: React.FC<RequireAuthProps> = ({ children }) => {
     </>
   );
 };
-
-export default RequireAuth;

@@ -68,9 +68,40 @@ public class UsageService {
     public void record(UUID tenantId, @Nullable UUID userId, UsageKind kind,
                        @Nullable Long durationMs, @Nullable Long rowCount,
                        @Nullable Long byteCount) {
+        save(tenantId, userId, kind, durationMs, rowCount, byteCount, null);
+    }
+
+    /**
+     * Record an action that read or built one data product (V49, UI Tier C1): the row carries the
+     * product, so its page can say who reads it and how (J6-F9). Same contract as
+     * {@link #record}: its own transaction, and a failure never fails the work.
+     */
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void recordForProduct(UUID tenantId, @Nullable UUID userId, UsageKind kind, UUID productId,
+                                 @Nullable Long durationMs, @Nullable Long rowCount,
+                                 @Nullable Long byteCount) {
+        save(tenantId, userId, kind, durationMs, rowCount, byteCount, productId);
+    }
+
+    /** {@link #recordForProduct} for a known caller. */
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void recordForProduct(AuthenticatedUser actor, UsageKind kind, UUID productId,
+                                 @Nullable Long durationMs, @Nullable Long rowCount,
+                                 @Nullable Long byteCount) {
+        save(actor.tenantId(), actor.userId(), kind, durationMs, rowCount, byteCount, productId);
+    }
+
+    /** One product's reads and builds over the last {@code days} days, for its page. */
+    @Transactional(readOnly = true)
+    public UsageEventRepository.ProductUsage productUsage(UUID tenantId, UUID productId, int days) {
+        return events.productUsage(tenantId, productId, Instant.now().minus(java.time.Duration.ofDays(days)));
+    }
+
+    private void save(UUID tenantId, @Nullable UUID userId, UsageKind kind, @Nullable Long durationMs,
+                      @Nullable Long rowCount, @Nullable Long byteCount, @Nullable UUID productId) {
         try {
             events.save(new UsageEvent(UUID.randomUUID(), tenantId, userId, kind, Instant.now(),
-                    durationMs, rowCount, byteCount, Map.of()));
+                    durationMs, rowCount, byteCount, Map.of(), productId));
         } catch (Exception e) {
             log.warn("could not record {} usage for tenant {} — the work itself was unaffected",
                     kind, tenantId, e);

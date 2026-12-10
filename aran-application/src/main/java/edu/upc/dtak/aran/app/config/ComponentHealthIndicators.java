@@ -29,10 +29,14 @@ import org.springframework.context.annotation.Configuration;
  * degraded sidecar into a crash loop of the whole application. They exist to be <em>read</em>, by
  * an operator deciding which of six containers to restart.
  *
- * <p>Each check is a plain GET with a short timeout, deliberately not authenticated. The question
- * is "is this process answering", and a 401 answers it: something is listening and speaking HTTP.
- * Using the real credential would turn a health check into a second place credentials can be
- * wrong, and a rotation mistake would look like an outage.
+ * <p>Each check is a plain GET with a short timeout, deliberately not authenticated, and every
+ * target is a route its component serves to anyone: Fuseki's {@code /$/ping}, the lake's
+ * {@code /health}, freyja's {@code /healthz} and Keycloak's JWK set (or, without one, its
+ * discovery document). So the rule is the same for all four: UP only on a 2xx answer. A 401 or a
+ * 404 from one of these routes means Aran is asking the wrong address, and a 5xx is the component
+ * reporting itself unfit; counting either as UP once showed the lake healthy while Aran probed a
+ * route the lake does not serve. Using the real credential would turn a health check into a second
+ * place credentials can be wrong, and a rotation mistake would look like an outage.
  */
 @Configuration
 @NullMarked
@@ -53,60 +57,70 @@ public class ComponentHealthIndicators {
     HealthIndicator fusekiHealthIndicator(
             @Value("${aran.fuseki.base-url:http://localhost:3030}") String baseUrl) {
         // Fuseki's ping endpoint is unauthenticated by design and returns 200 with a timestamp.
-        return () -> probe("fuseki", baseUrl + "/$/ping", baseUrl, false);
+        return () -> probe("fuseki", withoutTrailingSlash(baseUrl) + "/$/ping", baseUrl);
     }
 
     @Bean
     HealthIndicator lakeHealthIndicator(
             @Value("${aran.lake.url:http://localhost:8085}") String baseUrl) {
-        return () -> probe("aran-lake", baseUrl + "/api/health", baseUrl, false);
+        // The lake answers 503 here when its catalog database does not answer.
+        return () -> probe("aran-lake", withoutTrailingSlash(baseUrl) + "/health", baseUrl);
     }
 
     @Bean
     HealthIndicator freyjaHealthIndicator(
             @Value("${aran.freyja.url:http://localhost:8086}") String baseUrl) {
         // /healthz is FREYJA's only health route, and it answers 503 when the join-ranking model
-        // failed to load. Probing /health got a 404, which counted as UP, so a sidecar that
-        // could not rank a single join still looked healthy.
-        return () -> probe("freyja", baseUrl + "/healthz", baseUrl, true);
+        // failed to load.
+        return () -> probe("freyja", withoutTrailingSlash(baseUrl) + "/healthz", baseUrl);
     }
 
     @Bean
     HealthIndicator keycloakHealthIndicator(
-            @Value("${spring.security.oauth2.resourceserver.jwt.issuer-uri:}") String issuerUri) {
+            @Value("${spring.security.oauth2.resourceserver.jwt.issuer-uri:}") String issuerUri,
+            @Value("${spring.security.oauth2.resourceserver.jwt.jwk-set-uri:}") String jwkSetUri) {
+        if (!jwkSetUri.isBlank()) {
+            // The address the resource server fetches its keys from. In the standalone stack the
+            // issuer is the public address, which nothing answers inside the container, while
+            // this one is Keycloak's container-network address: probing the issuer reported
+            // Keycloak DOWN on every healthy install.
+            return () -> probe("keycloak", jwkSetUri, jwkSetUri);
+        }
         if (issuerUri.isBlank()) {
             // No issuer configured means no OIDC in this profile — reporting DOWN would be
             // announcing the absence of something nobody asked for.
             return () -> Health.up().withDetail("configured", false).build();
         }
-        return () -> probe("keycloak", issuerUri + "/.well-known/openid-configuration", issuerUri, false);
+        return () -> probe(
+                "keycloak", withoutTrailingSlash(issuerUri) + "/.well-known/openid-configuration", issuerUri);
     }
 
     /**
-     * One GET, and a status code is enough.
-     *
-     * <p>Any HTTP response means the process is alive and listening, including 401 and 404 — the
-     * component is up, Aran simply asked it something it did not want to answer. Only a transport
-     * failure or a timeout is DOWN, which is the distinction an operator needs: "restart this
-     * container" versus "this is fine, look elsewhere".
-     *
-     * <p>{@code serverErrorIsDown} is for a route that is a real health endpoint: its 5xx is the
-     * component reporting itself unfit, not a question it declined.
+     * The clients that call these services strip a configured trailing slash, so the service works
+     * with one; a probe that kept it would ask {@code //health}, which the lake answers 404 and
+     * Fuseki 400, and show a working service DOWN.
      */
-    Health probe(String component, String url, String reportedUrl, boolean serverErrorIsDown) {
+    private static String withoutTrailingSlash(String baseUrl) {
+        return baseUrl.replaceAll("/+$", "");
+    }
+
+    /**
+     * One GET; UP only on a 2xx. Every other answer is DOWN with its status code in the details,
+     * and a transport failure or a timeout is DOWN with the exception's class name.
+     */
+    Health probe(String component, String url, String reportedUrl) {
         try {
             HttpRequest request = HttpRequest.newBuilder(URI.create(url))
                     .timeout(PROBE_TIMEOUT)
                     .GET()
                     .build();
             HttpResponse<Void> response = http.send(request, HttpResponse.BodyHandlers.discarding());
-            Health.Builder health = serverErrorIsDown && response.statusCode() >= 500
-                    ? Health.down()
-                    : Health.up();
+            int status = response.statusCode();
+            Health.Builder health = status >= 200 && status < 300 ? Health.up() : Health.down();
             return health
                     .withDetail("component", component)
                     .withDetail("url", reportedUrl)
-                    .withDetail("status", response.statusCode())
+                    .withDetail("status", status)
                     .build();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();

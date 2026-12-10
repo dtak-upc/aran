@@ -123,6 +123,23 @@ class WrapperOutputCacheTest {
     }
 
     @Test
+    @DisplayName("the file an executor binds, filled or hit, is leased to its query until the query ends")
+    void boundFileIsLeasedToTheQuery() throws Exception {
+        WrapperOutputCache cache = new WrapperOutputCache(cacheDir.toString(), 64L * 1024 * 1024);
+        for (int query = 0; query < 2; query++) {   // the first fills, the second hits
+            CacheLeases leases = new CacheLeases();
+            try (DuckDbExecutor exec = new DuckDbExecutor(catalog(), localResolver())) {
+                exec.withWrapperOutputCache(cache, specs(List.of("author_id")))
+                        .withCacheLeases(leases)
+                        .prepare();
+                assertThat(cache.stats().get("leased")).isEqualTo(1L);
+            }
+            leases.close();
+            assertThat(cache.stats().get("leased")).isZero();
+        }
+    }
+
+    @Test
     @DisplayName("the cached Parquet is physically sorted by the class's join key")
     void cachedParquetIsSortedByJoinKey() throws Exception {
         WrapperOutputCache cache = new WrapperOutputCache(cacheDir.toString(), 64L * 1024 * 1024);
@@ -243,7 +260,7 @@ class WrapperOutputCacheTest {
     @DisplayName("a disabled cache is inert")
     void disabledCacheIsInert() throws Exception {
         WrapperOutputCache cache = WrapperOutputCache.disabled();
-        assertThat(cache.root()).isEmpty();
+        assertThat(cache.tenantRoot(UUID.randomUUID())).isEmpty();
         try (DuckDbExecutor exec = new DuckDbExecutor(catalog(), localResolver())) {
             exec.withWrapperOutputCache(cache, specs(List.of("author_id"))).prepare();
             assertThat(rows(exec)).hasSize(3);
@@ -261,19 +278,19 @@ class WrapperOutputCacheTest {
     @Test
     @DisplayName("spec builder: EXPANDED, snapshot-less and identity-no-key classes are skipped; keys bind snapshot + wrapper + sort")
     void specBuilderSkipRules() {
-        Map<String, QueryEngineOperator.Snapshot> snaps = Map.of(
-                "researchers", new QueryEngineOperator.Snapshot("snap-1", "JSON", "researchers.json"));
+        Map<String, SourceResolver.Snapshot> snaps = Map.of(
+                "researchers", new SourceResolver.Snapshot("snap-1", "JSON", "researchers.json"));
 
         MappingCatalog withJoin = catalog();
         Map<String, WrapperOutputCache.Spec> normal =
-                QueryEngineOperator.wrapperCacheSpecs(TENANT, withJoin, snaps);
+                SourceResolver.wrapperCacheSpecs(TENANT, withJoin, snaps);
         assertThat(normal).containsKey(W_VIEW);
         assertThat(normal.get(W_VIEW).sortColumns()).containsExactly("author_id");
 
         // A placement override excludes the dataset: a forced-MATERIALIZED leaf serves the row
         // snapshot while this spec's key names the graph pin — filing those rows under the graph
         // key would be cache poisoning, not a miss.
-        assertThat(QueryEngineOperator.wrapperCacheSpecs(TENANT, withJoin, snaps,
+        assertThat(SourceResolver.wrapperCacheSpecs(TENANT, withJoin, snaps,
                 Map.of("researchers", "MATERIALIZED"))).isEmpty();
 
         // EXPANDED: the planner reads src_ directly, a cached w_ would sit unread on the fast path.
@@ -281,10 +298,10 @@ class WrapperOutputCacheTest {
                 new MappingCatalog.IntegratedClass(CLASS_IRI,
                         List.of(sourceView(WRAPPER, "EXPANDED")))),
                 withJoin.joinProperties(), List.of(), "v1");
-        assertThat(QueryEngineOperator.wrapperCacheSpecs(TENANT, expanded, snaps)).isEmpty();
+        assertThat(SourceResolver.wrapperCacheSpecs(TENANT, expanded, snaps)).isEmpty();
 
         // No snapshot in the graph → nothing content-addressed to key on.
-        assertThat(QueryEngineOperator.wrapperCacheSpecs(TENANT, withJoin, Map.of())).isEmpty();
+        assertThat(SourceResolver.wrapperCacheSpecs(TENANT, withJoin, Map.of())).isEmpty();
 
         // Identity wrapper with no join keys: a byte-for-byte duplicate of the snapshot cache.
         MappingCatalog identityNoJoin = new MappingCatalog(Map.of(CLASS_IRI,
@@ -293,7 +310,7 @@ class WrapperOutputCacheTest {
                                 "SELECT * FROM ${SNAPSHOT}",
                                 Map.of(NAME, "uname", AUTHOR, "author_id"))))),
                 List.of(), List.of(), "v1");
-        assertThat(QueryEngineOperator.wrapperCacheSpecs(TENANT, identityNoJoin, snaps)).isEmpty();
+        assertThat(SourceResolver.wrapperCacheSpecs(TENANT, identityNoJoin, snaps)).isEmpty();
 
         // The identity wrapper WITH a join key is cached — the sort is the value.
         MappingCatalog identityWithJoin = new MappingCatalog(Map.of(CLASS_IRI,
@@ -302,18 +319,18 @@ class WrapperOutputCacheTest {
                                 "SELECT * FROM ${SNAPSHOT}",
                                 Map.of(NAME, "uname", AUTHOR, "author_id"))))),
                 withJoin.joinProperties(), List.of(), "v1");
-        assertThat(QueryEngineOperator.wrapperCacheSpecs(TENANT, identityWithJoin, snaps))
+        assertThat(SourceResolver.wrapperCacheSpecs(TENANT, identityWithJoin, snaps))
                 .containsKey(W_VIEW);
 
         // A wrapper edit changes the key — the cache's whole invalidation story.
-        Map<String, QueryEngineOperator.Snapshot> sameSnaps = snaps;
+        Map<String, SourceResolver.Snapshot> sameSnaps = snaps;
         MappingCatalog edited = new MappingCatalog(Map.of(CLASS_IRI,
                 new MappingCatalog.IntegratedClass(CLASS_IRI,
                         List.of(new MappingCatalog.SourceView("researchers",
                                 WRAPPER + " AND h_index < 100",
                                 Map.of(NAME, "uname", AUTHOR, "author_id"))))),
                 withJoin.joinProperties(), List.of(), "v1");
-        assertThat(QueryEngineOperator.wrapperCacheSpecs(TENANT, edited, sameSnaps)
+        assertThat(SourceResolver.wrapperCacheSpecs(TENANT, edited, sameSnaps)
                 .get(W_VIEW).key())
                 .isNotEqualTo(normal.get(W_VIEW).key());
     }

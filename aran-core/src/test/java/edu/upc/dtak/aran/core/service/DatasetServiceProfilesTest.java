@@ -1,14 +1,13 @@
 package edu.upc.dtak.aran.core.service;
 
 import edu.upc.dtak.aran.core.domain.ColumnProfile;
+import edu.upc.dtak.aran.core.domain.ColumnProfiles;
 import edu.upc.dtak.aran.core.domain.Dataset;
 import edu.upc.dtak.aran.core.domain.DatasetRepository;
 import edu.upc.dtak.aran.core.domain.LakeClient;
+import edu.upc.dtak.aran.core.domain.ProfileRun;
 import edu.upc.dtak.aran.core.domain.TenantRole;
-import edu.upc.dtak.aran.core.fake.RecordingUsageEventRepository;
-import edu.upc.dtak.aran.core.fake.UncappedLicenses;
 import edu.upc.dtak.aran.core.identity.AuthenticatedUser;
-import edu.upc.dtak.aran.core.operator.OperatorOrchestrator;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
 import java.util.List;
 import java.util.Optional;
@@ -41,27 +40,11 @@ class DatasetServiceProfilesTest {
             new AuthenticatedUser(UUID.randomUUID(), "subject", tenantId, TenantRole.MEMBER);
 
     private DatasetService service() {
-        return new DatasetService(
-                datasetRepository, repositoryService, mock(LakeClient.class),
-                new OperatorOrchestrator(List.of()), mock(JobService.class),
-                new UsageService(new RecordingUsageEventRepository()),
-                UncappedLicenses.create(),
-                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(),
-                mock(IntegrationModelService.class), Optional.empty());
+        return DatasetServiceFixture.over(datasetRepository, repositoryService, mock(LakeClient.class)).build();
     }
 
     private static ColumnProfile profile(String column, String subject) {
-        return new ColumnProfile(
-                UUID.randomUUID(), UUID.randomUUID(), column, 0, "VARCHAR",
-                10L, null, 1.0, 0.0,
-                0.0, 0L, 0L, 0.0, 0.0,
-                0.0, 0.0, 0.0, 0.0,
-                0, 0, 0.0,
-                0L, 0, 0, 0.0, 0.0,
-                null, null,
-                false, false,
-                List.of(), List.of(),
-                subject, null);
+        return ColumnProfiles.column(column).cardinality(10L).uniqueness(1.0).subject(subject).build();
     }
 
     @Test
@@ -73,10 +56,42 @@ class DatasetServiceProfilesTest {
         when(datasetRepository.findById(any(TenantContext.class), eq(datasetId))).thenReturn(Optional.of(
                 new Dataset(datasetId, repositoryId, "orders", "", "snap-1", stored)));
 
-        assertThat(service().listColumnProfiles(caller, projectId, repositoryId, datasetId))
+        assertThat(service().storedProfiles(caller, projectId, repositoryId, datasetId).columns())
                 .extracting(ColumnProfile::subject)
                 .containsExactly(ColumnProfile.SUBJECT_SNAPSHOT, ColumnProfile.SUBJECT_HARVESTED);
-        verify(repositoryService).getRepository(caller, projectId, repositoryId);
+        verify(repositoryService).getRepository(caller, projectId, repositoryId,
+                edu.upc.dtak.aran.core.identity.ProjectAccess.Need.READ);
+    }
+
+    @Test
+    @DisplayName("stored profiles come with the runs that made them, read for the dataset the path names (J3-F10)")
+    void returnsTheRunsBesideTheProfiles() {
+        List<ColumnProfile> stored = List.of(profile("id", ColumnProfile.SUBJECT_SNAPSHOT));
+        ProfileRun run = new ProfileRun(datasetId, ColumnProfile.SUBJECT_SNAPSHOT, null, 40, 1200,
+                java.time.Instant.parse("2026-10-01T10:00:00Z"),
+                List.of(new ProfileRun.ColumnNote("fax", "every value is NULL")), List.of());
+        when(datasetRepository.findById(any(TenantContext.class), eq(datasetId))).thenReturn(Optional.of(
+                new Dataset(datasetId, repositoryId, "orders", "", "snap-1", stored)));
+        when(datasetRepository.findProfileRuns(any(TenantContext.class), eq(datasetId))).thenReturn(List.of(run));
+
+        DatasetService.StoredProfiles profiles = service().storedProfiles(caller, projectId, repositoryId, datasetId);
+
+        assertThat(profiles.columns()).extracting(ColumnProfile::columnName).containsExactly("id");
+        assertThat(profiles.runs()).containsExactly(run);
+        verify(repositoryService).getRepository(caller, projectId, repositoryId,
+                edu.upc.dtak.aran.core.identity.ProjectAccess.Need.READ);
+    }
+
+    @Test
+    @DisplayName("another repository's dataset has no runs to read either")
+    void aDatasetOfAnotherRepositoryHasNoRunsToRead() {
+        when(datasetRepository.findById(any(TenantContext.class), eq(datasetId))).thenReturn(Optional.of(
+                new Dataset(datasetId, UUID.randomUUID(), "orders", "", "snap-1", List.of())));
+
+        assertThatThrownBy(() -> service().storedProfiles(caller, projectId, repositoryId, datasetId))
+                .isInstanceOf(ResourceNotFoundException.class);
+        org.mockito.Mockito.verify(datasetRepository, org.mockito.Mockito.never())
+                .findProfileRuns(any(TenantContext.class), any());
     }
 
     @Test
@@ -86,7 +101,7 @@ class DatasetServiceProfilesTest {
                 new Dataset(datasetId, UUID.randomUUID(), "orders", "", "snap-1",
                         List.of(profile("id", ColumnProfile.SUBJECT_SNAPSHOT)))));
 
-        assertThatThrownBy(() -> service().listColumnProfiles(caller, projectId, repositoryId, datasetId))
+        assertThatThrownBy(() -> service().storedProfiles(caller, projectId, repositoryId, datasetId))
                 .isInstanceOf(ResourceNotFoundException.class);
     }
 
@@ -95,7 +110,7 @@ class DatasetServiceProfilesTest {
     void refusesAnUnknownDataset() {
         when(datasetRepository.findById(any(TenantContext.class), eq(datasetId))).thenReturn(Optional.empty());
 
-        assertThatThrownBy(() -> service().listColumnProfiles(caller, projectId, repositoryId, datasetId))
+        assertThatThrownBy(() -> service().storedProfiles(caller, projectId, repositoryId, datasetId))
                 .isInstanceOf(ResourceNotFoundException.class);
     }
 }

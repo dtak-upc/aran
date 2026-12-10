@@ -98,18 +98,4 @@ public final class SourceAccess {
         }
         return AccessMode.MATERIALIZED;
     }
-
-    /**
-     * Whether this repository <em>could</em> serve any dataset federated — i.e. whether its engine
-     * has a scanner at all, independent of what any repository has asked for.
-     *
-     * <p>This is the capability question, as opposed to {@link #resolve}'s configuration question.
-     * A registration form needs this one: it is what separates "you have not turned federation on"
-     * from "this engine cannot do it", and telling a user the first when the second is true is the
-     * honesty gap that ran one level below Gate 0's fix.
-     */
-    public static boolean supportsFederation(DataRepository repository) {
-        return repository instanceof RelationalDatabaseRepository relational
-                && FederatedScanExpression.extensionFor(relational.engine()) != null;
-    }
 }

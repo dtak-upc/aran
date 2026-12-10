@@ -13,6 +13,8 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
@@ -58,7 +60,8 @@ class BootstrappingOperatorTest {
         operator = new BootstrappingOperator(lakeClient, graphStore, datasetRepository, connectors,
                 dataRepositoryRepository, driftService, integrationModels,
                 new com.fasterxml.jackson.databind.ObjectMapper(),
-                new edu.upc.dtak.aran.core.net.OutboundAddressGuard(false));
+                new edu.upc.dtak.aran.core.net.OutboundAddressGuard(false),
+                org.mockito.Mockito.mock(edu.upc.dtak.aran.core.domain.PendingDatasetVersionRepository.class));
 
         // These tests are about the operator's dispatch and write path, not about drift. Default
         // the check to "no baseline recorded", which is what a first bootstrap actually sees and
@@ -125,16 +128,25 @@ class BootstrappingOperatorTest {
         }
 
         @Test
-        @DisplayName("fails with LAKE_DOWNLOAD_FAILED when lake throws")
+        @DisplayName("fails with LAKE_DOWNLOAD_FAILED when lake throws, and removes the half-written scratch file")
         void lake_download_fails() {
             Dataset ds = new Dataset(DATASET_ID, UUID.randomUUID(), "orders", "", SNAPSHOT_ID);
             when(datasetRepository.findById(any(), eq(DATASET_ID))).thenReturn(Optional.of(ds));
-            when(lakeClient.downloadSnapshot(any(), eq(SNAPSHOT_ID)))
-                    .thenThrow(new RuntimeException("lake unreachable"));
+            // Half a snapshot reaches the scratch file before the lake fails: that file must not
+            // outlive the job, or a failed large import leaves gigabytes on disk until restart.
+            java.util.concurrent.atomic.AtomicReference<java.nio.file.Path> target =
+                    new java.util.concurrent.atomic.AtomicReference<>();
+            when(lakeClient.downloadSnapshotTo(any(), eq(SNAPSHOT_ID), any(java.nio.file.Path.class)))
+                    .thenAnswer(call -> {
+                        target.set(call.getArgument(2));
+                        java.nio.file.Files.write(target.get(), new byte[1024]);
+                        throw new RuntimeException("lake unreachable");
+                    });
             OperatorResult result = operator.execute(req("bootstrap",
                     Map.of("datasetId", DATASET_ID.toString())));
             assertThat(result.success()).isFalse();
             assertThat(result.errorCode()).isEqualTo("LAKE_DOWNLOAD_FAILED");
+            assertThat(target.get()).isNotNull().doesNotExist();
         }
 
         @Test
@@ -142,10 +154,8 @@ class BootstrappingOperatorTest {
         void unknown_format() {
             Dataset ds = new Dataset(DATASET_ID, UUID.randomUUID(), "archive", "", SNAPSHOT_ID);
             when(datasetRepository.findById(any(), eq(DATASET_ID))).thenReturn(Optional.of(ds));
-            when(lakeClient.downloadSnapshot(any(), eq(SNAPSHOT_ID)))
-                    .thenReturn(new LakeClient.SnapshotBytes(
-                            "a,b\n1,2\n".getBytes(StandardCharsets.UTF_8),
-                            "application/octet-stream"));
+            LakeStubs.servesOnlyAsAFile(lakeClient, SNAPSHOT_ID,
+                    "a,b\n1,2\n".getBytes(StandardCharsets.UTF_8), "application/octet-stream");
             OperatorResult result = operator.execute(req("bootstrap",
                     Map.of("datasetId", DATASET_ID.toString())));
             assertThat(result.success()).isFalse();
@@ -157,10 +167,8 @@ class BootstrappingOperatorTest {
         void bootstrap_csv_success() {
             Dataset ds = new Dataset(DATASET_ID, UUID.randomUUID(), "orders.csv", "", SNAPSHOT_ID);
             when(datasetRepository.findById(any(), eq(DATASET_ID))).thenReturn(Optional.of(ds));
-            when(lakeClient.downloadSnapshot(any(), eq(SNAPSHOT_ID)))
-                    .thenReturn(new LakeClient.SnapshotBytes(
-                            "id,amount\n1,99.50\n".getBytes(StandardCharsets.UTF_8),
-                            "text/csv"));
+            LakeStubs.servesOnlyAsAFile(lakeClient, SNAPSHOT_ID,
+                    "id,amount\n1,99.50\n".getBytes(StandardCharsets.UTF_8), "text/csv");
 
             OperatorResult result = operator.execute(req("bootstrap",
                     Map.of("datasetId", DATASET_ID.toString())));
@@ -174,13 +182,98 @@ class BootstrappingOperatorTest {
         }
 
         @Test
+        @DisplayName("a parquet snapshot bootstraps from the file it was streamed to, which is then deleted")
+        void bootstrap_parquet_from_a_file() throws Exception {
+            // An import's parquet can reach 10 GiB, past the heap and past what an array can hold.
+            // The lake fake refuses the array download, so this fails while bootstrap uses it.
+            java.nio.file.Path fixture = edu.upc.dtak.aran.core.testing.ParquetFiles.write(
+                    "aran-bootstrap-test-", "SELECT 1 AS id, 'ada' AS name, 4.5::DOUBLE AS score");
+            List<java.nio.file.Path> downloadedTo = new java.util.ArrayList<>();
+            try {
+                Dataset ds = new Dataset(DATASET_ID, UUID.randomUUID(), "people", "", SNAPSHOT_ID);
+                when(datasetRepository.findById(any(), eq(DATASET_ID))).thenReturn(Optional.of(ds));
+                org.mockito.Mockito.lenient().when(lakeClient.downloadSnapshot(any(), any()))
+                        .thenThrow(new AssertionError("bootstrap must not hold the snapshot as an array"));
+                when(lakeClient.downloadSnapshotTo(any(), eq(SNAPSHOT_ID), any(java.nio.file.Path.class)))
+                        .thenAnswer(call -> {
+                            java.nio.file.Path target = call.getArgument(2, java.nio.file.Path.class);
+                            downloadedTo.add(target);
+                            java.nio.file.Files.copy(fixture, target,
+                                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                            return "application/vnd.apache.parquet";
+                        });
+
+                OperatorResult result = operator.execute(req("bootstrap",
+                        Map.of("datasetId", DATASET_ID.toString())));
+
+                assertThat(result.success()).as(result.errorMessage()).isTrue();
+                assertThat(result.data().get("format")).isEqualTo("PARQUET");
+                org.mockito.ArgumentCaptor<org.apache.jena.rdf.model.Model> written =
+                        org.mockito.ArgumentCaptor.forClass(org.apache.jena.rdf.model.Model.class);
+                verify(graphStore).addTriples(any(), any(), written.capture());
+                assertThat(written.getValue().listObjectsOfProperty(WrapperVocab.SOURCE_REF).toList())
+                        .extracting(n -> n.asLiteral().getString())
+                        .containsExactlyInAnyOrder("id", "name", "score");
+                assertThat(downloadedTo).singleElement()
+                        .satisfies(file -> assertThat(file).as("the downloaded snapshot is deleted").doesNotExist());
+            } finally {
+                java.nio.file.Files.deleteIfExists(fixture);
+            }
+        }
+
+        @Test
+        @DisplayName("a class whose wrapper cannot be built fails the bootstrap and writes nothing")
+        void unbuildable_wrapper_fails_the_bootstrap() {
+            // A connector that hands back a class with two array-of-primitive properties, the one
+            // shape the wrapper builder refuses. The shipped JSON connector refuses it first; this
+            // is any connector that does not.
+            edu.upc.dtak.aran.core.source.SourceConnector twoArrays = new edu.upc.dtak.aran.core.source.SourceConnector() {
+                @Override public String sourceKind() { return "TWO_ARRAYS"; }
+                @Override public boolean supports(edu.upc.dtak.aran.core.source.SourceDescriptor source) { return true; }
+                @Override public edu.upc.dtak.aran.core.source.SourceSchema introspect(
+                        edu.upc.dtak.aran.core.source.SourceDescriptor source) {
+                    org.apache.jena.rdf.model.Model m = org.apache.jena.rdf.model.ModelFactory.createDefaultModel();
+                    org.apache.jena.rdf.model.Resource cls = m.createResource("http://ex/ds/Thing");
+                    m.add(cls, org.apache.jena.vocabulary.RDF.type, org.apache.jena.vocabulary.RDFS.Class);
+                    WrapperVocab.attachClassWrapper(m, cls, "ds", "snap", "JSON", "$[*]", WrapperVocab.Shape.DOCUMENT);
+                    for (String ref : List.of("tags[*]", "colors[*]")) {
+                        org.apache.jena.rdf.model.Resource p =
+                                m.createResource("http://ex/ds/Thing/" + ref.replace("[*]", ""));
+                        m.add(p, org.apache.jena.vocabulary.RDFS.domain, cls);
+                        m.add(p, org.apache.jena.vocabulary.RDFS.range, org.apache.jena.vocabulary.XSD.xstring);
+                        m.add(p, WrapperVocab.SOURCE_REF, ref);
+                    }
+                    return new edu.upc.dtak.aran.core.source.SourceSchema(m);
+                }
+            };
+            BootstrappingOperator withBadConnector = new BootstrappingOperator(lakeClient, graphStore,
+                    datasetRepository, new SourceConnectors(List.of(twoArrays)),
+                    dataRepositoryRepository, driftService, integrationModels,
+                    new com.fasterxml.jackson.databind.ObjectMapper(),
+                    new edu.upc.dtak.aran.core.net.OutboundAddressGuard(false),
+                    org.mockito.Mockito.mock(edu.upc.dtak.aran.core.domain.PendingDatasetVersionRepository.class));
+            Dataset ds = new Dataset(DATASET_ID, UUID.randomUUID(), "things", "", SNAPSHOT_ID);
+            when(datasetRepository.findById(any(), eq(DATASET_ID))).thenReturn(Optional.of(ds));
+            LakeStubs.servesOnlyAsAFile(lakeClient, SNAPSHOT_ID,
+                    "[]".getBytes(StandardCharsets.UTF_8), "application/json");
+
+            OperatorResult result = withBadConnector.execute(req("bootstrap",
+                    Map.of("datasetId", DATASET_ID.toString())));
+
+            assertThat(result.success()).isFalse();
+            assertThat(result.errorCode()).isEqualTo("BOOTSTRAP_FAILED");
+            assertThat(result.errorMessage()).contains("No wrapper could be built for class 'Thing'");
+            org.mockito.Mockito.verify(graphStore, org.mockito.Mockito.never()).addTriples(any(), any(), any());
+            org.mockito.Mockito.verify(datasetRepository, org.mockito.Mockito.never()).save(any(), any(Dataset.class));
+        }
+
+        @Test
         @DisplayName("explicit format=JSON parameter overrides content-type inference")
         void explicit_format_overrides_content_type() {
             byte[] json = "{\"id\":1}".getBytes(StandardCharsets.UTF_8);
             Dataset ds = new Dataset(DATASET_ID, UUID.randomUUID(), "file", "", SNAPSHOT_ID);
             when(datasetRepository.findById(any(), eq(DATASET_ID))).thenReturn(Optional.of(ds));
-            when(lakeClient.downloadSnapshot(any(), eq(SNAPSHOT_ID)))
-                    .thenReturn(new LakeClient.SnapshotBytes(json, "application/octet-stream"));
+            LakeStubs.servesOnlyAsAFile(lakeClient, SNAPSHOT_ID, json, "application/octet-stream");
 
             OperatorResult result = operator.execute(req("bootstrap",
                     Map.of("datasetId", DATASET_ID.toString(), "format", "JSON")));
@@ -188,6 +281,57 @@ class BootstrappingOperatorTest {
             assertThat(result.success()).isTrue();
             assertThat(result.data().get("format")).isEqualTo("JSON");
             verify(datasetRepository).save(any(), any(Dataset.class));
+        }
+    }
+
+    @Nested
+    @DisplayName("datasetId on every operation that reads a dataset")
+    class DatasetIdParameter {
+
+        // bootstrap and drift-check read the dataset through prepareCandidate, drift-probe on its
+        // own; all three answer a bad or unknown id in the same words.
+        @ParameterizedTest(name = "{0}")
+        @ValueSource(strings = {"bootstrap", "drift-check", "drift-probe"})
+        @DisplayName("absent, malformed and unknown ids fail with the same codes and messages")
+        void sameRefusals(String operation) {
+            assertThat(operator.execute(req(operation, Map.of())))
+                    .extracting(OperatorResult::errorCode, OperatorResult::errorMessage)
+                    .containsExactly("MISSING_PARAMETER", "datasetId is required");
+            assertThat(operator.execute(req(operation, Map.of("datasetId", " "))))
+                    .extracting(OperatorResult::errorCode, OperatorResult::errorMessage)
+                    .containsExactly("MISSING_PARAMETER", "datasetId is required");
+            assertThat(operator.execute(req(operation, Map.of("datasetId", "not-a-uuid"))))
+                    .extracting(OperatorResult::errorCode, OperatorResult::errorMessage)
+                    .containsExactly("INVALID_PARAMETER", "datasetId must be a UUID");
+
+            when(datasetRepository.findById(any(), eq(DATASET_ID))).thenReturn(Optional.empty());
+            assertThat(operator.execute(req(operation, Map.of("datasetId", DATASET_ID.toString()))))
+                    .extracting(OperatorResult::errorCode, OperatorResult::errorMessage)
+                    .containsExactly("DATASET_NOT_FOUND",
+                            "Dataset " + DATASET_ID + " not found in this organization");
+        }
+    }
+
+    @Nested
+    @DisplayName("drift-probe screens the stored target")
+    class DriftProbeScreen {
+        @Test
+        @DisplayName("a federated host that now resolves to a link-local address is refused, not probed")
+        void storedTargetScreenedAgain() {
+            UUID repoId = UUID.randomUUID();
+            when(datasetRepository.findById(any(), eq(DATASET_ID))).thenReturn(Optional.of(
+                    new edu.upc.dtak.aran.core.domain.Dataset(DATASET_ID, repoId, "people", "")));
+            when(dataRepositoryRepository.findById(any(), eq(repoId))).thenReturn(Optional.of(
+                    new edu.upc.dtak.aran.core.domain.RelationalDatabaseRepository(repoId,
+                            UUID.randomUUID(), UUID.randomUUID(), "pg", "", "POSTGRESQL",
+                            "169.254.169.254", 5432, "db", "u", "p", "public", true)));
+
+            OperatorResult result = operator.execute(
+                    req("drift-probe", Map.of("datasetId", DATASET_ID.toString())));
+
+            assertThat(result.success()).isFalse();
+            assertThat(result.errorCode()).isEqualTo("PROBE_UNAVAILABLE");
+            assertThat(result.errorMessage()).contains("link-local");
         }
     }
 

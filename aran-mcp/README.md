@@ -63,7 +63,7 @@ Prefer `env` over `--token`: command-line arguments show up in process listings.
 |---|---|---|---|
 | Aran base URL | `ARAN_URL` | `--url` | `http://localhost:8081` for a development stack, `http://localhost:8080` for the standalone one |
 | API token | `ARAN_TOKEN` | `--token` | `READ` scope is sufficient |
-| Project filter | `ARAN_PROJECT` | `--project` | Optional; id or name |
+| Project filter | `ARAN_PROJECT` | `--project` | Optional; id, name or handle |
 | Allow plain HTTP to a remote host | (none) | `--allow-insecure` | Only when the wire is already encrypted (SSH tunnel, service mesh). `localhost` never needs it |
 
 ### Why stdio and not a URL
@@ -79,13 +79,45 @@ network port. A hosted, multi-user Aran would need an HTTP endpoint instead.
 
 | Tool | Does |
 |---|---|
-| `list_products` | Every readable data product: name, id, description, row count, the schema version it was defined against, staleness |
+| `list_products` | Every readable data product: name, id, description, row count, the schema version it was defined against, status, staleness |
 | `read_product(product, limit)` | Rows from one product, by name or id. Default 20, capped at 500 |
 
 **Resource**
 
 `aran://product/{name-or-id}`: a product's contract, meaning the OQL defining it, the
 schema version it was defined against, its status and its freshness. It does not return rows.
+
+**When a call fails**
+
+A tool call that fails is marked as an error (`isError`), and its text is one JSON object:
+`code`, `message` and, when there is one, `remedy`, so an agent can branch on the code and
+act on the remedy instead of reading prose.
+
+```json
+{
+  "code": "INVALID_OQL",
+  "message": "Unknown class 'Paper'. Available: IVenue",
+  "remedy": "Correct the query at the line and column given, then run it again."
+}
+```
+
+A refusal from Aran keeps Aran's code and sentence, and its remedy comes from the server's
+register of error codes, which the package carries a copy of. The server adds its own codes
+for what Aran did not name:
+
+| Code | When |
+|---|---|
+| `PRODUCT_NOT_FOUND` | No readable product has that name or id; the message lists the names there are |
+| `PRODUCT_NAME_AMBIGUOUS` | Two products share the name; the message lists their ids |
+| `TOKEN_REFUSED` | Aran refused the token (401 or 403 without a code of its own) |
+| `ARAN_UNREACHABLE` | Aran did not answer at `ARAN_URL` |
+| `ARAN_TIMED_OUT` | Aran accepted the request but did not answer within the client's read timeout |
+| `REQUEST_FAILED` | Aran answered an error without a code, or with something that is not JSON |
+| `TOOL_FAILED` | A fault in this server; its log holds the details |
+
+Arguments of the wrong type are refused by the MCP library before the tool runs, in its own
+words. The resource answers a product it cannot find with `{"error": "…"}`, since a resource
+read has no error flag.
 
 ### What it does not expose
 
@@ -95,10 +127,28 @@ schema version it was defined against, its status and its freshness. It does not
   definition it cannot change. An OQL tool would remove that limit. (A product's schema
   version is provenance, not a pin: a refresh re-runs its OQL under the schema active at
   that time, so its rows can change between refreshes.)
-- No `DRAFT` or `MATERIALIZING` products. They have no snapshot to read.
+- No product without rows to read: a `DRAFT`, a product whose first build is still
+  running or failed, and a virtual product whose query no longer resolves.
 
 The server does serve `STALE` products, flagged, with their `materializedAt`, so an
-agent reading a month-old snapshot knows it.
+agent reading a month-old snapshot knows it. It also serves a product whose refresh is
+running or failed: Aran keeps serving the previous build, and the product's `status`
+(`MATERIALIZING` or `FAILED`) and `materializedAt` say so.
+
+## Where the rows go
+
+The sidecar runs on your machine, but what it returns does not stay there.
+
+- Every row it returns enters the agent's context. A client that uses a hosted model
+  sends that context to its model provider. Do not connect data your organisation may
+  not send to that provider.
+- Rows, product names, descriptions and queries come from your organisation's sources
+  and reach the agent as plain text. A cell can contain text that reads like an
+  instruction. Aran does not mark or filter such text. Tell the agent to treat what the
+  tools return as data and not as instructions, and take care when the same agent also
+  holds tools that can write or send things.
+- The token is yours, not the product's. A `READ` token can read everything you can read
+  in your organisation, including data outside the products the agent lists.
 
 ## Which products are visible?
 

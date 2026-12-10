@@ -1,7 +1,8 @@
 # FREYJA — the profiling and join-discovery sidecar, as an image.
 #
-#   docker build -t aran-freyja:dev freyja/
+#   docker build --build-context project=. -t aran-freyja:dev freyja/
 #
+# Run from the repository root: the `project` context supplies the root LICENSE and NOTICE.
 # The build context is this directory. freyja is not an installable package: it is imported as
 # `freyja.api.profile_api` from its PARENT directory (requirements.txt says why), so the tree is
 # copied to /app/freyja and uvicorn runs from /app — the same layout `make freyja-sidecar` gets
@@ -21,6 +22,20 @@ COPY requirements.txt /build/requirements.txt
 RUN python -m venv /opt/venv \
     && /opt/venv/bin/pip install -r /build/requirements.txt
 
+# The third-party notices for what the step above installed: each package's licence, and its
+# licence and NOTICE texts where it ships them. pip-licenses runs from a venv of its own, which
+# the runtime stage does not copy, so it is not part of the image it describes. It misses the
+# texts of wheels whose metadata does not point at them (duckdb, pyarrow), which
+# python-notices.py, run by the described environment's interpreter, reads from the installed
+# dist-info instead.
+COPY --from=project scripts/python-notices.py /build/python-notices.py
+RUN python -m venv /opt/notices \
+    && /opt/notices/bin/pip install pip-licenses==6.0.1 \
+    && /opt/notices/bin/pip-licenses --python /opt/venv/bin/python --from=mixed --with-urls \
+       --with-license-files --with-notice-files --with-legacy-files --format=json \
+       --output-file /build/licenses.json \
+    && /opt/venv/bin/python /build/python-notices.py /build/licenses.json > /build/THIRD-PARTY-NOTICES.txt
+
 # ---------- runtime ----------
 FROM python:3.12-slim AS runtime
 
@@ -39,6 +54,11 @@ COPY --from=builder /opt/venv /opt/venv
 # models/model.pkl comes with the tree; requirements.txt pins scikit-learn to the exact version
 # that pickled it, which is what lets /healthz report "loaded".
 COPY --chown=aran:aran . ./freyja/
+
+# What a redistributor of this image must pass on: the project's LICENSE and NOTICE (from the
+# `project` build context, the repository root) and the notices of every package installed above.
+COPY --from=project LICENSE NOTICE /licenses/
+COPY --from=builder /build/THIRD-PARTY-NOTICES.txt /licenses/
 
 USER aran
 

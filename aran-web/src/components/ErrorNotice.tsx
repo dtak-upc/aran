@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
+import React from 'react';
 import { AlertTriangle, Copy, Check, RotateCw } from 'lucide-react';
 import { errorDetail, errorReference } from '@/lib/errors';
+import { useCopyOutcome } from '@/hooks/useCopyOutcome';
 
 /**
  * One way to say "this failed" wherever a load or an action fails in place (UI audit J8-F2,
@@ -25,20 +26,18 @@ export interface ErrorNoticeProps {
 }
 
 export const ErrorReference: React.FC<{ reference: string }> = ({ reference }) => {
-  const [copied, setCopied] = useState(false);
-  const copy = () => {
-    void navigator.clipboard?.writeText(reference).then(() => setCopied(true), () => setCopied(false));
-  };
+  // The tick stays until the notice goes: a reference is copied once, to quote in a report.
+  const { outcome, copy } = useCopyOutcome(reference, { resetMs: null });
   return (
     <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-muted-foreground">
       Reference: <span className="select-text text-foreground" data-testid="error-reference">{reference}</span>
       <button
         type="button"
-        onClick={copy}
+        onClick={() => void copy()}
         aria-label="Copy the reference"
         className="inline-flex items-center justify-center w-6 h-6 rounded border border-border hover:border-primary hover:text-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary transition-colors"
       >
-        {copied ? <Check size={11} /> : <Copy size={11} />}
+        {outcome === 'copied' ? <Check size={11} /> : <Copy size={11} />}
       </button>
     </span>
   );
@@ -90,5 +89,3 @@ export const ErrorNotice: React.FC<ErrorNoticeProps> = ({
     </div>
   );
 };
-
-export default ErrorNotice;

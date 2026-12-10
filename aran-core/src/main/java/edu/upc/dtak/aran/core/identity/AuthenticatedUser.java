@@ -1,6 +1,7 @@
 package edu.upc.dtak.aran.core.identity;
 
 import edu.upc.dtak.aran.core.domain.TenantRole;
+import edu.upc.dtak.aran.core.tenant.TenantContext;
 import java.util.UUID;
 import org.jspecify.annotations.NullMarked;
 
@@ -36,5 +37,13 @@ public record AuthenticatedUser(
     /** @return whether the caller may administer the current tenant. */
     public boolean canAdministerTenant() {
         return tenantRole == TenantRole.OWNER;
+    }
+
+    /**
+     * Not {@code getTenant}: an accessor without a bean prefix is never a serialised property,
+     * and a record serialises its components only.
+     */
+    public TenantContext tenant() {
+        return TenantContext.of(tenantId);
     }
 }

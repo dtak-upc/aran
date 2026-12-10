@@ -8,21 +8,18 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.ARTWORKS;
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.HAS_ARTIST;
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.IARTIST;
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.NS;
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.P_AID;
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.P_ID;
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.P_NAME;
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.P_TITLE;
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.SRC;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class CorrectnessHarnessTest {
-
-    private static final String NS  = "http://www.essi.upc.edu/DTIM/NextiaDI/";
-    private static final String SRC = NS + "source/";
-
-    // Artworks / IArtist model
-    private static final String ARTWORKS   = NS + "integration/Artworks";
-    private static final String IARTIST    = NS + "integration/IArtist";
-    private static final String P_TITLE    = NS + "integration/title";   // localName "title"
-    private static final String P_NAME     = NS + "integration/name";    // localName "name"
-    private static final String P_AID      = SRC + "art/artist_id";      // localName "artist_id"
-    private static final String P_ID       = SRC + "artist/id";          // localName "id"
-    private static final String HAS_ARTIST = NS + "integration/hasArtist";
 
     // Customer / Order model (fan-out: one customer, many orders)
     private static final String CUSTOMER   = NS + "integration/Customer";

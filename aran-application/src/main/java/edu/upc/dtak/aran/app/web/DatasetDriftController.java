@@ -1,15 +1,21 @@
 package edu.upc.dtak.aran.app.web;
 
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
+import io.swagger.v3.oas.annotations.tags.Tag;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import edu.upc.dtak.aran.app.identity.CurrentUserResolver;
 import edu.upc.dtak.aran.core.domain.drift.DriftReport;
 import edu.upc.dtak.aran.core.identity.AuthenticatedUser;
+import edu.upc.dtak.aran.core.identity.ProjectAccess;
 import edu.upc.dtak.aran.core.operator.OperatorOrchestrator;
 import edu.upc.dtak.aran.core.operator.OperatorRequest;
 import edu.upc.dtak.aran.core.operator.OperatorResult;
 import edu.upc.dtak.aran.core.service.DataRepositoryService;
+import edu.upc.dtak.aran.core.service.DatasetService;
+import edu.upc.dtak.aran.core.service.DatasetVersionService;
+import edu.upc.dtak.aran.core.service.DependencyUnavailableException;
 import edu.upc.dtak.aran.core.service.SchemaDriftService;
-import edu.upc.dtak.aran.core.tenant.TenantContext;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotBlank;
 import java.time.Instant;
@@ -34,6 +40,7 @@ import org.springframework.web.server.ResponseStatusException;
  * the current snapshot and compares it against the recorded baseline <em>without writing
  * anything</em>. Safe to call from a list view.
  */
+@Tag(name = "Datasets")
 @RestController
 @RequestMapping("/api/projects/{projectId}/repositories/{repositoryId}/datasets/{datasetId}/drift")
 public class DatasetDriftController {
@@ -43,17 +50,23 @@ public class DatasetDriftController {
     private final OperatorOrchestrator orchestrator;
     private final CurrentUserResolver currentUser;
     private final ObjectMapper objectMapper;
+    private final DatasetVersionService versions;
+    private final DatasetService datasets;
 
     public DatasetDriftController(SchemaDriftService driftService,
                                   DataRepositoryService repositoryService,
                                   OperatorOrchestrator orchestrator,
                                   CurrentUserResolver currentUser,
-                                  ObjectMapper objectMapper) {
+                                  ObjectMapper objectMapper,
+                                  DatasetVersionService versions,
+                                  DatasetService datasets) {
         this.driftService = driftService;
         this.repositoryService = repositoryService;
         this.orchestrator = orchestrator;
         this.currentUser = currentUser;
         this.objectMapper = objectMapper;
+        this.versions = versions;
+        this.datasets = datasets;
     }
 
     /** One IRI that moved, as confirmed by the user. */
@@ -68,30 +81,46 @@ public class DatasetDriftController {
                                      String capturedVia, Instant capturedAt) {}
 
     /**
-     * Check the dataset's current snapshot against its recorded baseline.
+     * Check the dataset's current snapshot against its recorded baseline — or, when a new version
+     * is held for review (V50, J2-F23), that version: it is the change waiting on a decision, and
+     * the dataset's own copy is the baseline's source, so it has nothing to report.
      *
      * <p>Writes no graph and no fingerprint, but a BREAKING report marks the dataset
      * {@code DRIFTED} (the operator's {@code markDrifted}) — the UI folds that into the row it
      * shows. Costs a snapshot download and an introspection, so it is a request the UI makes on
      * demand rather than on every list render.
      */
+    @Operation(operationId = "checkDatasetDrift")
+    @ApiResponse(responseCode = "400", description = "The drift check could not run on this dataset; the detail says why.")
     @GetMapping
     public DriftReport check(@PathVariable UUID projectId,
                              @PathVariable UUID repositoryId,
                              @PathVariable UUID datasetId,
                              @RequestParam(required = false) String filenameHint) {
         AuthenticatedUser caller = currentUser.require();
-        repositoryService.getRepository(caller, projectId, repositoryId);
+        repositoryService.getRepository(caller, projectId, repositoryId, ProjectAccess.Need.READ);
 
-        Map<String, String> params = filenameHint == null || filenameHint.isBlank()
-                ? Map.of("datasetId", datasetId.toString())
-                : Map.of("datasetId", datasetId.toString(), "filenameHint", filenameHint);
+        Map<String, String> params = new java.util.HashMap<>();
+        params.put("datasetId", datasetId.toString());
+        if (filenameHint != null && !filenameHint.isBlank()) {
+            params.put("filenameHint", filenameHint);
+        }
+        versions.pendingVersion(caller, projectId, repositoryId, datasetId).ifPresent(held -> {
+            params.put(DatasetVersionService.CANDIDATE_SNAPSHOT_ID, held.snapshotId());
+            if (held.filename() != null && !params.containsKey("filenameHint")) {
+                params.put("filenameHint", held.filename());
+            }
+        });
         OperatorResult result = orchestrator.execute("bootstrapping", new OperatorRequest(
                 caller.tenantId().toString(), caller.userId(), "drift-check", params));
 
+        DependencyUnavailableException outage = DependencyUnavailableException.fromFailure(result);
+        if (outage != null) {
+            throw outage;
+        }
         if (!result.success()) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
-                    result.errorMessage() != null ? result.errorMessage() : "drift check failed");
+                    result.errorMessageOr("drift check failed"));
         }
         String reportJson = result.data().get("driftReport");
         if (reportJson == null) {
@@ -107,13 +136,14 @@ public class DatasetDriftController {
     }
 
     /** The dataset's recent fingerprint captures, newest first. */
+    @Operation(operationId = "listDatasetDriftHistory")
     @GetMapping("/history")
     public List<FingerprintCapture> history(@PathVariable UUID projectId,
                                             @PathVariable UUID repositoryId,
                                             @PathVariable UUID datasetId) {
         AuthenticatedUser caller = currentUser.require();
-        repositoryService.getRepository(caller, projectId, repositoryId);
-        return driftService.history(tenantOf(caller), datasetId).stream()
+        datasets.getDataset(caller, projectId, repositoryId, datasetId, ProjectAccess.Need.READ);
+        return driftService.history(caller.tenant(), datasetId).stream()
                 .map(f -> new FingerprintCapture(f.id(), f.hash(), f.snapshotId(),
                         f.capturedVia().name(), f.capturedAt()))
                 .toList();
@@ -126,6 +156,7 @@ public class DatasetDriftController {
      * them, a human confirms them. Repointing a mapping at the wrong column is worse than the
      * dangling reference it would be fixing, so this is never applied automatically.
      */
+    @Operation(operationId = "repairDatasetDrift")
     @PostMapping("/repair")
     @ResponseStatus(HttpStatus.OK)
     public RepairResponse repair(@PathVariable UUID projectId,
@@ -133,7 +164,7 @@ public class DatasetDriftController {
                                  @PathVariable UUID datasetId,
                                  @Valid @RequestBody RepairRequest request) {
         AuthenticatedUser caller = currentUser.require();
-        repositoryService.getRepository(caller, projectId, repositoryId);
+        datasets.getDataset(caller, projectId, repositoryId, datasetId, ProjectAccess.Need.CHANGE);
 
         if (request.renames() == null || request.renames().isEmpty()) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "no renames supplied");
@@ -143,11 +174,7 @@ public class DatasetDriftController {
                 .toList();
 
         SchemaDriftService.RepairResult result =
-                driftService.repairRenames(tenantOf(caller), renames);
+                driftService.repairRenames(caller.tenant(), projectId, datasetId, renames);
         return new RepairResponse(result.rewritten(), result.models());
-    }
-
-    private static TenantContext tenantOf(AuthenticatedUser caller) {
-        return new TenantContext(caller.tenantId().toString());
     }
 }

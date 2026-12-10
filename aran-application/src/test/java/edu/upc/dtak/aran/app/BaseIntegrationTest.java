@@ -6,8 +6,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import edu.upc.dtak.aran.core.domain.GraphVersion;
-import org.jspecify.annotations.Nullable;
+import edu.upc.dtak.aran.core.testing.InMemoryGraphStore;
 import org.mockito.Mockito;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -30,11 +29,11 @@ import org.testcontainers.junit.jupiter.Testcontainers;
  * migrations, including the dev-profile seed, so tests start with the same
  * baseline schema as a fresh local dev environment.
  *
- * <p>Keycloak is NOT started — tests that need JWT authentication use
- * Spring Security Test's {@code @WithMockUser} or provide a test JWT via
- * a mock server (see {@code JwtTestHelper} when you add one). The OIDC
- * issuer URL is set to a non-resolving test value; tests that need it must
- * configure a mock authorization server.
+ * <p>Keycloak is NOT started — tests authenticate with Spring Security Test's
+ * {@code @WithMockUser}, or with a JWT {@link JwtTestHelper} builds in-process
+ * (its realm roles run through the production {@code KeycloakRoleConverter}).
+ * The OIDC issuer URL is set to a non-resolving test value; tests that need it
+ * must configure a mock authorization server.
  *
  * <p>This class is annotated with {@code @AutoConfigureMockMvc} so subclasses
  * can inject {@code MockMvc} directly with {@code @Autowired}.
@@ -47,7 +46,14 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 @SpringBootTest(
         webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
         properties = {
-            "spring.autoconfigure.exclude=org.springframework.boot.security.oauth2.client.autoconfigure.OAuth2ClientAutoConfiguration"
+            "spring.autoconfigure.exclude=org.springframework.boot.security.oauth2.client.autoconfigure.OAuth2ClientAutoConfiguration",
+            // The startup sweep removes everything in the temporary directory older than this JVM,
+            // which on a developer's machine includes a running backend's or another test run's
+            // live query files.
+            "aran.query.sweep-temp-at-startup=false",
+            // The suite caches several application contexts against one Postgres in one JVM; with
+            // the lock on, the second would refuse to start. SingleInstanceLockIT proves the lock.
+            "aran.single-instance.enforce=false"
         }
 )
 @ActiveProfiles("dev")
@@ -151,6 +157,10 @@ public abstract class BaseIntegrationTest {
 
     @TestConfiguration
     public static class TestIdentityConfig {
+        /** The realm's seeded demonstration account, as Keycloak holds it: username demo. */
+        public static final String DEMO_EMAIL = "demo@example.com";
+        static final String DEMO_SUBJECT = "00000000-0000-0000-0000-0000000000de";
+
         @Bean
         @org.springframework.context.annotation.Primary
         edu.upc.dtak.aran.core.domain.IdentityProviderPort testIdentityProvider() {
@@ -160,7 +170,8 @@ public abstract class BaseIntegrationTest {
                  * finds the account the way Keycloak would (UI-OD9) instead of minting a second.
                  */
                 private final java.util.Map<String, String> byEmail =
-                        new java.util.concurrent.ConcurrentHashMap<>();
+                        new java.util.concurrent.ConcurrentHashMap<>(java.util.Map.of(
+                                DEMO_EMAIL, DEMO_SUBJECT));
 
                 @Override
                 public String createUser(String username, String email, String displayName) {
@@ -192,6 +203,9 @@ public abstract class BaseIntegrationTest {
                     if ("alice".equals(username)) {
                         return java.util.Optional.of("00000000-0000-0000-0000-000000000002");
                     }
+                    if ("demo".equals(username)) {
+                        return java.util.Optional.of(DEMO_SUBJECT);
+                    }
                     return java.util.Optional.empty();
                 }
             };
@@ -200,115 +214,17 @@ public abstract class BaseIntegrationTest {
 
     @TestConfiguration
     public static class TestGraphConfig {
+        /**
+         * Off when a test sets {@code aran.test.graph-store=fuseki}: such a test starts its own
+         * Fuseki and runs the production adapter, which is the only way to see the active graph
+         * and the Postgres version rows agree.
+         */
         @Bean
         @org.springframework.context.annotation.Primary
+        @org.springframework.boot.autoconfigure.condition.ConditionalOnProperty(
+                name = "aran.test.graph-store", havingValue = "in-memory", matchIfMissing = true)
         public InMemoryGraphStore inMemoryGraphStore() {
             return new InMemoryGraphStore();
-        }
-    }
-
-    public static class InMemoryGraphStore implements edu.upc.dtak.aran.core.domain.GraphStore {
-        private static final java.util.regex.Pattern GRAPH_URI = java.util.regex.Pattern.compile("GRAPH <([^>]+)>");
-        private static final java.util.regex.Pattern SOURCE_URI = java.util.regex.Pattern.compile("urn:aran:source:([0-9a-fA-F\\-]+)");
-        private static final String ACTIVE = "urn:aran:schema";
-
-        private final java.util.Map<String, org.apache.jena.rdf.model.Model> graphs = new java.util.concurrent.ConcurrentHashMap<>();
-        private final java.util.List<GraphVersion> versions = new java.util.concurrent.CopyOnWriteArrayList<>();
-        private final java.util.concurrent.atomic.AtomicReference<GraphVersion> lastDraft = new java.util.concurrent.atomic.AtomicReference<>();
-        private final java.util.concurrent.atomic.AtomicLong lastDraftSize = new java.util.concurrent.atomic.AtomicLong();
-
-        public void stage(java.util.UUID datasetId, org.apache.jena.rdf.model.Model model) {
-            graphs.put("urn:aran:source:" + datasetId, model);
-        }
-
-        public @Nullable GraphVersion lastDraft() {
-            return lastDraft.get();
-        }
-
-        public long lastDraftSize() {
-            return lastDraftSize.get();
-        }
-
-        @Override
-        public org.apache.jena.rdf.model.Model query(edu.upc.dtak.aran.core.tenant.TenantContext t, String sparql) {
-            java.util.regex.Matcher m = GRAPH_URI.matcher(sparql);
-            if (m.find()) {
-                org.apache.jena.rdf.model.Model stored = graphs.get(m.group(1));
-                if (stored != null) return stored;
-            }
-            java.util.regex.Matcher m2 = SOURCE_URI.matcher(sparql);
-            if (m2.find()) {
-                org.apache.jena.rdf.model.Model stored = graphs.get("urn:aran:source:" + m2.group(1));
-                if (stored != null) return stored;
-            }
-            return org.apache.jena.rdf.model.ModelFactory.createDefaultModel();
-        }
-
-        @Override
-        public org.apache.jena.rdf.model.Model readVersion(edu.upc.dtak.aran.core.tenant.TenantContext t, java.util.UUID versionId) {
-            return copy(graphs.getOrDefault("urn:aran:schema:version:" + versionId,
-                    org.apache.jena.rdf.model.ModelFactory.createDefaultModel()));
-        }
-
-        @Override
-        public GraphVersion replaceDraft(
-                edu.upc.dtak.aran.core.tenant.TenantContext t,
-                org.apache.jena.rdf.model.Model full,
-                edu.upc.dtak.aran.core.domain.AuditedActor actor) {
-            java.util.UUID id = java.util.UUID.randomUUID();
-            int next = versions.stream().mapToInt(GraphVersion::versionNumber).max().orElse(0) + 1;
-            graphs.put("urn:aran:schema:version:" + id, copy(full));
-            GraphVersion draft = new GraphVersion(
-                    id, java.util.UUID.fromString(t.value()), next, "DRAFT",
-                    java.time.Instant.now(), actor.userId(), null, "Draft " + next);
-            versions.add(draft);
-            lastDraft.set(draft);
-            lastDraftSize.set(full.size());
-            return draft;
-        }
-
-        @Override
-        public GraphVersion promote(
-                edu.upc.dtak.aran.core.tenant.TenantContext t,
-                java.util.UUID draftId,
-                edu.upc.dtak.aran.core.domain.AuditedActor actor) {
-            GraphVersion draft = versions.stream()
-                    .filter(v -> v.id().equals(draftId)).findFirst()
-                    .orElseThrow(() -> new IllegalArgumentException("draft not found: " + draftId));
-            graphs.put(ACTIVE, copy(graphs.getOrDefault("urn:aran:schema:version:" + draftId,
-                    org.apache.jena.rdf.model.ModelFactory.createDefaultModel())));
-            versions.replaceAll(v -> "ACTIVE".equals(v.status())
-                    ? new GraphVersion(v.id(), v.tenantId(), v.versionNumber(), "HISTORICAL",
-                            v.createdAt(), v.createdBy(), v.promotedAt(), v.notes())
-                    : v);
-            GraphVersion promoted = new GraphVersion(
-                    draft.id(), draft.tenantId(), draft.versionNumber(), "ACTIVE",
-                    draft.createdAt(), draft.createdBy(), java.time.Instant.now(), draft.notes());
-            versions.replaceAll(v -> v.id().equals(draft.id()) ? promoted : v);
-            return promoted;
-        }
-
-        @Override
-        public @Nullable GraphVersion currentVersion(edu.upc.dtak.aran.core.tenant.TenantContext t) {
-            return versions.stream().filter(v -> "ACTIVE".equals(v.status()))
-                    .reduce((a, b) -> b).orElse(null);
-        }
-
-        @Override
-        public void addTriples(edu.upc.dtak.aran.core.tenant.TenantContext t, String graphUri, org.apache.jena.rdf.model.Model triples) {
-            graphs.computeIfAbsent(graphUri, k -> org.apache.jena.rdf.model.ModelFactory.createDefaultModel()).add(triples);
-        }
-
-        @Override
-        public void clearGraph(edu.upc.dtak.aran.core.tenant.TenantContext t, String graphUri) {
-            graphs.remove(graphUri);
-        }
-
-        @Override
-        public void provision(edu.upc.dtak.aran.core.tenant.TenantContext t) { }
-
-        private static org.apache.jena.rdf.model.Model copy(org.apache.jena.rdf.model.Model m) {
-            return org.apache.jena.rdf.model.ModelFactory.createDefaultModel().add(m);
         }
     }
 }

@@ -22,6 +22,8 @@ export default defineConfig({
     ? { grep: /@stress/, workers: 1 }
     : { grepInvert: /@stress/ }),
   retries: process.env.CI ? 1 : 0,
+  // A stray test.only would otherwise pass CI by running that one test.
+  forbidOnly: !!process.env.CI,
   reporter: process.env.CI
     ? [['list'], ['html', { open: 'never' }], ['./e2e/stack/keepLogsReporter.ts']]
     : [['list'], ['./e2e/stack/keepLogsReporter.ts']],

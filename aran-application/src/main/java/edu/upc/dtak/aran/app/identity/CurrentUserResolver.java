@@ -5,6 +5,7 @@ import edu.upc.dtak.aran.core.domain.User;
 import edu.upc.dtak.aran.core.identity.AuthenticatedUser;
 import edu.upc.dtak.aran.core.service.AccessDeniedException;
 import edu.upc.dtak.aran.core.service.IdentityService;
+import java.util.UUID;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken;
@@ -31,8 +32,9 @@ import org.springframework.stereotype.Component;
  * a {@code tenant_id} claim backed by a user attribute — see {@code IdentityService.soleMembership}
  * for why that stopped.
  *
- * <p>Controllers call {@link #require()} to get the caller; they never read
- * the security context themselves.
+ * <p>Controllers call {@link #require()} to get the caller ({@code MeController}, the one caller
+ * that needs no membership, calls {@link #requireUser()}) and never read the security context
+ * themselves.
  */
 @Component
 public class CurrentUserResolver {
@@ -92,9 +94,39 @@ public class CurrentUserResolver {
         // No extra query: the membership lookup was already happening as step 3.
         Membership membership = identity.soleMembership(user.id())
                 .orElseThrow(() -> new AccessDeniedException(
-                        "this account does not belong to any tenant"));
+                        "this account does not belong to any organization"));
 
         return new AuthenticatedUser(
                 user.id(), user.subject(), membership.tenantId(), membership.role());
+    }
+
+    /**
+     * The caller's local {@link User}, with no membership required: {@code /api/me} also serves a
+     * signed-in person who belongs to no tenant yet, who should see an empty tenant list rather
+     * than a 403. Unlike {@link #require()}, missing profile claims are not refused here — the row
+     * is provisioned from whatever the token carries.
+     *
+     * @throws IllegalStateException if there is no authenticated JWT or API token on the request
+     * @throws AccessDeniedException if an API token's user no longer exists
+     */
+    public User requireUser() {
+        var authentication = SecurityContextHolder.getContext().getAuthentication();
+        // An API token already names its user — the filter resolved it and checked the membership —
+        // and carries no profile claims to provision from. Asking for a JWT here made every SDK
+        // "who am I" a 500.
+        if (authentication instanceof edu.upc.dtak.aran.app.security.ApiTokenAuthentication apiToken) {
+            UUID userId = apiToken.user().userId();
+            return identity.user(userId).orElseThrow(() ->
+                    new AccessDeniedException("the API token's user " + userId + " no longer exists"));
+        }
+        if (!(authentication instanceof JwtAuthenticationToken jwtAuth)) {
+            throw new IllegalStateException("no authenticated JWT on /api/me request");
+        }
+        Jwt jwt = jwtAuth.getToken();
+        // JIT provisioning — first login creates the local User row.
+        return identity.resolveFromClaims(
+                jwt.getSubject(),
+                jwt.getClaimAsString(EMAIL_CLAIM),
+                jwt.getClaimAsString(NAME_CLAIM));
     }
 }

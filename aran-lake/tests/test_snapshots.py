@@ -23,7 +23,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -540,3 +540,49 @@ def test_init_upload_commits_its_row_before_responding(http_client, tenant_id, c
         f"the upload id left the process before its row was committed: {commit_order}"
     )
 
+
+
+# --- X-Actor-Id: who created the snapshot ---
+#
+# Aran sends the acting user's id with every call a user (or a job a user
+# started) makes; a scheduled refresh has none. The lake records it as the
+# snapshot's created_by — attribution from an authenticated caller, nothing
+# more.
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_actor", [True, False])
+async def test_a_completed_upload_records_its_actor_as_created_by(
+    http_client, tenant_id, seed_session, fake_s3, with_actor,
+) -> None:
+    import hashlib
+
+    from aran_lake.catalog import repositories as repo
+    from aran_lake.storage.garage import upload_staging_key
+
+    actor = uuid4()
+    headers = {**auth_headers(tenant_id), **({"X-Actor-Id": str(actor)} if with_actor else {})}
+    dataset_id = uuid4()
+    init = http_client.post(
+        f"/api/datasets/{dataset_id}/snapshots/init",
+        json={"declared_size_bytes": 1024, "content_type": "text/csv"},
+        headers=headers,
+    )
+    assert init.status_code == 201, init.text
+    upload_id = init.json()["upload_id"]
+    payload = b"id,name\n1,ada\n"
+    fake_s3.objects[upload_staging_key(tenant_id, dataset_id, UUID(upload_id))] = payload
+
+    resp = http_client.post(
+        f"/api/snapshots/uploads/{upload_id}/complete",
+        json={"content_hash": hashlib.sha256(payload).hexdigest(),
+              "actual_size_bytes": len(payload), "row_count": 1},
+        headers=headers,
+    )
+    assert resp.status_code == 201, resp.text
+
+    row = await repo.get_snapshot(
+        seed_session, tenant_id=tenant_id, snapshot_id=UUID(resp.json()["id"]),
+    )
+    assert row is not None
+    assert row.created_by == (actor if with_actor else None)
+    assert row.created_by_caller == "aran"

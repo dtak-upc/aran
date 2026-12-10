@@ -8,6 +8,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Controller;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.util.UriUtils;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -16,8 +17,11 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Enumeration;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 
@@ -34,6 +38,9 @@ import java.util.Set;
  * URI crosses unchanged and nothing here rewrites HTML, redirects or cookie paths. The pinned
  * {@code KC_HOSTNAME} on the Keycloak side is what makes issued tokens carry the proxied URL as
  * their issuer, whichever path a request arrived by.
+ *
+ * <p>Only sign-in crosses: see {@link #forwardable}. Everything else under {@code /auth} answers
+ * 404 and never reaches Keycloak.
  */
 @Controller
 @NullMarked
@@ -78,13 +85,22 @@ public class KeycloakProxyController {
             .build();
 
     private final String target;
+    private final String realm;
 
-    public KeycloakProxyController(@Value("${aran.auth-proxy.target}") String target) {
+    public KeycloakProxyController(@Value("${aran.auth-proxy.target}") String target,
+                                   @Value("${aran.identity.keycloak.realm:aran}") String realm) {
         this.target = target.endsWith("/") ? target.substring(0, target.length() - 1) : target;
+        this.realm = realm;
     }
 
     @RequestMapping("/auth/**")
     public void proxy(HttpServletRequest request, HttpServletResponse response) throws IOException {
+        if (!forwardable(request.getRequestURI(), realm)) {
+            // setStatus, not sendError: the error dispatch would answer with whatever the
+            // catch-all chain renders, and a refusal here must look like a path that is not there.
+            response.setStatus(HttpServletResponse.SC_NOT_FOUND);
+            return;
+        }
         byte[] body = readBounded(request);
         if (body == null) {
             response.sendError(HttpServletResponse.SC_REQUEST_ENTITY_TOO_LARGE,
@@ -137,6 +153,56 @@ public class KeycloakProxyController {
         try (InputStream in = answer.body(); OutputStream out = response.getOutputStream()) {
             in.transferTo(out);
         }
+    }
+
+    /**
+     * Whether {@code rawUri} is one of the two things sign-in needs: the configured realm's own
+     * endpoints ({@code /auth/realms/<realm>/…} — login, token, logout, the required-action pages,
+     * the account console) and Keycloak's static {@code /auth/resources/…}.
+     *
+     * <p>An allowlist, because Keycloak serves far more under {@code /auth} than sign-in: the admin
+     * console and its Admin REST API, the {@code master} realm, every other realm, health and
+     * metrics. Forwarded, those put user management on Aran's port for anyone who can reach it,
+     * whatever {@code /api} authorises.
+     *
+     * <p>Judged on the decoded segments, and refused outright when one could mean something else to
+     * Keycloak than it does here: an empty segment (a double slash), a dot segment, or a segment
+     * that still holds {@code /}, {@code \}, {@code ;}, {@code %}, a control character or anything
+     * outside ASCII after one decode (an overlong encoding or a fullwidth dot is a dot segment to
+     * some decoders; no sign-in path needs either). Spring
+     * Security's firewall rejects most of these before this method runs; this check does not rely
+     * on it, so a path forwarded as-is decodes upstream to exactly the segments approved here.
+     */
+    static boolean forwardable(String rawUri, String realm) {
+        String[] raw = rawUri.split("/", -1);
+        List<String> segments = new ArrayList<>(raw.length);
+        for (int i = 1; i < raw.length; i++) {
+            String segment;
+            try {
+                segment = UriUtils.decode(raw[i], StandardCharsets.UTF_8);
+            } catch (IllegalArgumentException e) {
+                return false;
+            }
+            boolean trailingSlash = i == raw.length - 1 && segment.isEmpty();
+            if (trailingSlash) {
+                continue;
+            }
+            if (segment.isEmpty() || segment.equals(".") || segment.equals("..")
+                    || segment.chars().anyMatch(c -> c == '/' || c == '\\' || c == ';' || c == '%'
+                            || c < 0x20 || c > 0x7e)) {
+                return false;
+            }
+            segments.add(segment);
+        }
+        if (raw.length == 0 || !raw[0].isEmpty() || segments.size() < 2
+                || !segments.get(0).equals("auth")) {
+            return false;
+        }
+        return switch (segments.get(1)) {
+            case "realms" -> segments.size() >= 3 && segments.get(2).equals(realm);
+            case "resources" -> segments.size() >= 3;
+            default -> false;
+        };
     }
 
     /**

@@ -2,8 +2,9 @@ package edu.upc.dtak.aran.app.web;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import ch.qos.logback.classic.Level;
+import edu.upc.dtak.aran.core.testing.LogCapture;
 import edu.upc.dtak.aran.core.service.PromoteConflictException;
-import edu.upc.dtak.aran.core.service.StateConflictException;
 import edu.upc.dtak.aran.core.domain.IdentityProviderPort;
 import edu.upc.dtak.aran.core.service.ConflictException;
 import org.junit.jupiter.api.DisplayName;
@@ -46,6 +47,46 @@ class ApiExceptionHandlerTest {
 
         assertThat(annotation).isNotNull();
         assertThat(annotation.value()).containsExactly(NoResourceFoundException.class);
+    }
+
+    @Test
+    @DisplayName("J7-F12: each licence refusal names itself with an errorCode a client can branch on")
+    void licenceRefusalsCarryAnErrorCode() {
+        ProblemDetail required = handler.handleLicenseRequired(
+                new edu.upc.dtak.aran.core.licensing.LicenseRequiredException("no license on file"));
+        ProblemDetail limit = handler.handleLicenseLimit(
+                new edu.upc.dtak.aran.core.licensing.LicenseLimitExceededException("maxUsers", 5, 5));
+
+        assertThat(required.getStatus()).isEqualTo(402);
+        assertThat(required.getProperties()).containsEntry("errorCode", "LICENSE_REQUIRED");
+        assertThat(limit.getProperties())
+                .containsEntry("errorCode", "LICENSE_LIMIT_EXCEEDED")
+                .containsEntry("limit", "maxUsers")
+                .containsEntry("currentUsage", 5L)
+                .containsEntry("maxAllowed", 5L);
+    }
+
+    @Test
+    @DisplayName("J7-F12: a read-only refusal says whether the licence expired (and when) or was suspended")
+    void readOnlyRefusalSaysWhy() {
+        java.time.Instant lapsed = java.time.Instant.parse("2026-09-30T00:00:00Z");
+        ProblemDetail expired = handler.handleLicenseExpired(new edu.upc.dtak.aran.core.licensing.LicenseExpiredException(
+                "the organization's license is ACTIVE (expired at 2026-09-30T00:00:00Z); mutations not allowed",
+                edu.upc.dtak.aran.core.domain.LicenseStatus.ACTIVE, lapsed));
+        ProblemDetail suspended = handler.handleLicenseExpired(new edu.upc.dtak.aran.core.licensing.LicenseExpiredException(
+                "the organization's license is SUSPENDED; mutations not allowed",
+                edu.upc.dtak.aran.core.domain.LicenseStatus.SUSPENDED, null));
+
+        assertThat(expired.getStatus()).isEqualTo(402);
+        assertThat(expired.getTitle()).isEqualTo("License expired");
+        assertThat(expired.getProperties())
+                .containsEntry("errorCode", "LICENSE_EXPIRED")
+                .containsEntry("licenseStatus", "EXPIRED")
+                .containsEntry("expiresAt", "2026-09-30T00:00:00Z");
+        assertThat(suspended.getProperties())
+                .containsEntry("errorCode", "LICENSE_EXPIRED")
+                .containsEntry("licenseStatus", "SUSPENDED")
+                .doesNotContainKey("expiresAt");
     }
 
     @Test
@@ -99,30 +140,70 @@ class ApiExceptionHandlerTest {
     }
 
     @Test
-    @DisplayName("a promote refusal is 409 with its code, the classes and the owning projects the caller may see (UI-OD2)")
-    void promoteRefusalCarriesClassesAndProjects() {
-        ProblemDetail pd = handler.handleStateConflict(new PromoteConflictException(
-                PromoteConflictException.REMOVES_OTHER_MODELS_CLASSES, "would remove Author",
-                java.util.List.of("http://ex/Author"), java.util.List.of("Bibliography")));
+    @DisplayName("a promote refusal is 409 carrying only its code")
+    void promoteRefusalCarriesOnlyItsCode() {
+        ProblemDetail pd = handler.handleConflict(new PromoteConflictException(
+                PromoteConflictException.DRAFT_SUPERSEDED, "superseded"));
 
         assertThat(pd.getStatus()).isEqualTo(409);
-        assertThat(pd.getProperties())
-                .containsEntry("errorCode", PromoteConflictException.REMOVES_OTHER_MODELS_CLASSES)
-                .containsEntry("classes", java.util.List.of("http://ex/Author"))
-                .containsEntry("projects", java.util.List.of("Bibliography"));
+        assertThat(pd.getProperties()).containsOnlyKeys("errorCode")
+                .containsEntry("errorCode", PromoteConflictException.DRAFT_SUPERSEDED);
     }
 
     @Test
-    @DisplayName("any other state conflict is 409 with its code and none of the promote-only properties")
-    void otherStateConflictsCarryOnlyTheirCode() {
-        ProblemDetail pd = handler.handleStateConflict(
-                new StateConflictException("LIVE_DATASET_RENAME", "'authors' is read live"));
+    @DisplayName("a compile refused because one is running is 409 with its code and the running job's id")
+    void compileAlreadyRunningCarriesTheJobId() {
+        java.util.UUID jobId = java.util.UUID.randomUUID();
+        ProblemDetail pd = handler.handleConflict(new CompileAlreadyRunningException(jobId));
 
         assertThat(pd.getStatus()).isEqualTo(409);
+        assertThat(pd.getProperties()).containsOnlyKeys("errorCode", "jobId")
+                .containsEntry("errorCode", "COMPILE_ALREADY_RUNNING")
+                .containsEntry("jobId", jobId.toString());
+    }
+
+    @Test
+    @DisplayName("any other conflict is 409 with its code alone")
+    void otherConflictsCarryOnlyTheirCode() {
+        ProblemDetail pd = handler.handleConflict(
+                new ConflictException("LIVE_DATASET_RENAME", "'authors' is read live"));
+
+        assertThat(pd.getStatus()).isEqualTo(409);
+        assertThat(pd.getTitle()).isEqualTo("Conflict");
         assertThat(pd.getDetail()).isEqualTo("'authors' is read live");
         assertThat(pd.getProperties())
-                .containsEntry("errorCode", "LIVE_DATASET_RENAME")
-                .doesNotContainKeys("classes", "projects");
+                .containsOnlyKeys("errorCode")
+                .containsEntry("errorCode", "LIVE_DATASET_RENAME");
+    }
+
+    @Test
+    @DisplayName("J6-25: one handler answers every conflict — none is bound to a ConflictException subtype")
+    void oneHandlerForEveryConflict() {
+        var bound = java.util.Arrays.stream(ApiExceptionHandler.class.getDeclaredMethods())
+                .map(m -> m.getAnnotation(ExceptionHandler.class))
+                .filter(java.util.Objects::nonNull)
+                .flatMap(a -> java.util.Arrays.stream(a.value()))
+                .filter(ConflictException.class::isAssignableFrom)
+                .toList();
+
+        assertThat(bound).containsExactly(ConflictException.class);
+    }
+
+    @Test
+    @DisplayName("J6-25: every conflict, a promote refusal included, logs one DEBUG line with its code and sentence")
+    void everyConflictLogsOneDebugLine() {
+        for (ConflictException ex : java.util.List.of(
+                new ConflictException("NO_PENDING_VERSION", "'authors' has no version waiting"),
+                new PromoteConflictException(PromoteConflictException.DRAFT_SUPERSEDED,
+                        "superseded by a newer compile"))) {
+            var events = LogCapture.capture(ApiExceptionHandler.class, Level.DEBUG,
+                    () -> handler.handleConflict(ex));
+
+            assertThat(events).as(ex.errorCode()).singleElement().satisfies(event -> {
+                assertThat(event.getLevel()).isEqualTo(Level.DEBUG);
+                assertThat(event.getFormattedMessage()).contains(ex.errorCode(), ex.getMessage());
+            });
+        }
     }
 
     @Test
@@ -209,5 +290,52 @@ class ApiExceptionHandlerTest {
                         org.springframework.http.HttpMethod.GET, "nope", "/nope"));
 
         assertThat(pd.getStatus()).isEqualTo(404);
+    }
+
+    @Test
+    @DisplayName("a neighbour that is down is a 503 naming the component, with no address in the body and one WARN line")
+    void unavailableDependencyIs503() {
+        var ex = new edu.upc.dtak.aran.core.service.DependencyUnavailableException(
+                edu.upc.dtak.aran.core.service.DependencyUnavailableException.Component.GRAPH_STORE,
+                "Fuseki request to http://fuseki.internal:3030 failed",
+                new java.net.ConnectException("Connection refused"));
+
+        var events = LogCapture.capture(ApiExceptionHandler.class, Level.DEBUG,
+                () -> assertThat(handler.handleDependencyUnavailable(ex)).satisfies(pd -> {
+                    assertThat(pd.getStatus()).isEqualTo(503);
+                    assertThat(pd.getDetail())
+                            .startsWith("The graph store is not reachable right now. Try again shortly")
+                            .doesNotContain("fuseki.internal").doesNotContain("3030");
+                    assertThat(pd.getProperties())
+                            .containsOnlyKeys("errorCode", "component")
+                            .containsEntry("errorCode", "DEPENDENCY_UNAVAILABLE")
+                            .containsEntry("component", "GRAPH_STORE");
+                }));
+
+        assertThat(events).singleElement().satisfies(event -> {
+            assertThat(event.getLevel()).isEqualTo(Level.WARN);
+            assertThat(event.getFormattedMessage()).contains("GRAPH_STORE", "Connection refused");
+            assertThat(event.getThrowableProxy()).isNull();
+        });
+    }
+
+    @Test
+    @DisplayName("a database that hands out no connection is the same 503, component DATABASE")
+    void lostDatabaseIs503() {
+        var refused = new java.sql.SQLTransientConnectionException(
+                "HikariPool-1 - Connection is not available, request timed out after 30000ms", "08001");
+        for (RuntimeException ex : java.util.List.<RuntimeException>of(
+                new org.springframework.transaction.CannotCreateTransactionException(
+                        "Could not open JPA EntityManager for transaction", refused),
+                new org.springframework.jdbc.CannotGetJdbcConnectionException("Failed to obtain JDBC Connection", refused),
+                new org.springframework.dao.DataAccessResourceFailureException("Unable to acquire JDBC Connection", refused))) {
+            ProblemDetail pd = handler.handleDatabaseUnavailable(ex);
+
+            assertThat(pd.getStatus()).as(ex.getClass().getSimpleName()).isEqualTo(503);
+            assertThat(pd.getDetail()).startsWith("The database is not reachable right now.");
+            assertThat(pd.getProperties())
+                    .containsEntry("errorCode", "DEPENDENCY_UNAVAILABLE")
+                    .containsEntry("component", "DATABASE");
+        }
     }
 }

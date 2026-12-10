@@ -26,6 +26,8 @@ import type {
   CubeEvidenceClass,
 } from '@/services/types';
 
+import { formatCount, formatPercent } from '@/lib/format';
+import { Chip, type ChipTone } from '@/components/ui/Chip';
 /**
  * "Shape as cube" — the four-step dimensional-modelling wizard.
  *
@@ -36,49 +38,42 @@ import type {
  * themselves live in `lib/cubeSuggest.ts` and are unit-tested there; this file is the shell.
  *
  * The step bodies are exported as their own presentational components for the same reason
- * `SaveAsProductDialog` was extracted from `OqlPlanView`: the container fetches on open, and
- * this project has no jsdom to click through four steps — `renderToStaticMarkup` can only
- * reach a step's output if the step takes its state as props.
+ * `SaveAsProductDialog` was extracted from `OqlPlanView`: the container fetches on open, so a
+ * test renders one step in the state it wants (`renderToStaticMarkup`, state as props) instead
+ * of clicking through the steps before it.
  *
  * Nothing persists until step 4's single act, and the footer says so on every step.
  */
 
 const STEPS = ['fact', 'measures & dimensions', 'hierarchies', 'review & create'];
 
-const TIER_STYLES: Record<CubeEdgeTier, string> = {
-  VERIFIED: 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30',
-  DECLARED: 'bg-sky-500/15 text-sky-400 border-sky-500/30',
-  HYPOTHESIS: 'bg-amber-500/15 text-amber-400 border-amber-500/30',
+const TIER_TONES: Record<CubeEdgeTier, ChipTone> = {
+  VERIFIED: 'success',
+  DECLARED: 'info',
+  HYPOTHESIS: 'warning',
 };
 
-const ADDITIVITY_STYLES: Record<Additivity, string> = {
-  ADDITIVE: 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30',
-  SEMI_ADDITIVE: 'bg-sky-500/15 text-sky-400 border-sky-500/30',
-  NON_ADDITIVE: 'bg-amber-500/15 text-amber-400 border-amber-500/30',
-  RATIO: 'bg-violet-500/15 text-violet-400 border-violet-500/30',
+const ADDITIVITY_TONES: Record<Additivity, ChipTone> = {
+  ADDITIVE: 'success',
+  SEMI_ADDITIVE: 'info',
+  NON_ADDITIVE: 'warning',
+  RATIO: 'primary',
 };
 
 /** Tier order for the dimension groups: the trusted ones first, the caveated one last. */
 const TIER_ORDER: CubeEdgeTier[] = ['VERIFIED', 'DECLARED', 'HYPOTHESIS'];
 
-const chip = 'inline-flex items-center font-semibold uppercase tracking-wider border rounded-sm text-[9px] px-1.5 py-[2px] leading-tight select-none';
-
-// Pinned to 'en-US' for the same reason resultPaging.ts pins it: the UI is English with comma
-// thousands separators wherever it runs, and an unpinned toLocaleString() renders '2.100.000'
-// instead of '2,100,000' on a non-English OS locale.
-const num = (n: number | null) => (n == null ? '—' : n.toLocaleString('en-US'));
-
 /** A percentage with one decimal, for a null fraction that is usually a fraction of a percent. */
-const pct = (fraction: number) => `${(fraction * 100).toFixed(fraction < 0.01 ? 2 : 1)}%`;
+const pct = (fraction: number) => formatPercent(fraction, fraction < 0.01 ? 2 : 1);
 
 export const TierChip: React.FC<{ tier: CubeEdgeTier }> = ({ tier }) => (
-  <span className={`${chip} ${TIER_STYLES[tier]}`}>{tier}</span>
+  <Chip tone={TIER_TONES[tier]}>{tier}</Chip>
 );
 
 export const AdditivityChip: React.FC<{ additivity: Additivity }> = ({ additivity }) => (
-  <span className={`${chip} ${ADDITIVITY_STYLES[additivity]}`}>
+  <Chip tone={ADDITIVITY_TONES[additivity]}>
     {additivity.toLowerCase().replace('_', '-')}
-  </span>
+  </Chip>
 );
 
 /** The vertical stepper rail: done / current / todo, each with its one-line running summary
@@ -93,7 +88,7 @@ export const StepRail: React.FC<{ step: number; summaries: (string | null)[] }> 
         <span
           className={`mt-[1px] w-4 h-4 shrink-0 rounded-full border flex items-center justify-center text-[9px] ${
             i < step
-              ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-400'
+              ? 'border-success/40 bg-success/15 text-success'
               : i === step
                 ? 'border-primary text-primary'
                 : 'border-border text-muted-foreground'
@@ -104,7 +99,7 @@ export const StepRail: React.FC<{ step: number; summaries: (string | null)[] }> 
         <span className="min-w-0">
           <span className={i === step ? 'text-foreground' : 'text-muted-foreground'}>{label}</span>
           {summaries[i] && (
-            <span className="block text-muted-foreground/70 truncate">{summaries[i]}</span>
+            <span className="block text-muted-foreground truncate">{summaries[i]}</span>
           )}
         </span>
       </li>
@@ -164,12 +159,12 @@ export const FactStep: React.FC<FactStepProps> = ({ candidates, selectedIri, onS
               </span>
             </span>
             <span className="block text-[10px] text-muted-foreground">
-              {num(c.rowCount)} rows · {c.numericCount} numeric column
+              {formatCount(c.rowCount)} rows · {c.numericCount} numeric column
               {c.numericCount === 1 ? '' : 's'} · {c.edgesOut} join
               {c.edgesOut === 1 ? '' : 's'} out
             </span>
             {c.demotedReason && (
-              <span className="block text-[10px] text-amber-400">{c.demotedReason}</span>
+              <span className="block text-[10px] text-warning">{c.demotedReason}</span>
             )}
           </span>
         </label>
@@ -310,7 +305,7 @@ export const MeasuresStep: React.FC<MeasuresStepProps> = ({
                     {d.reason}
                   </span>
                   {d.unknownMember && d.nullFraction != null && (
-                    <span className="block text-[10px] text-sky-400">
+                    <span className="block text-[10px] text-info">
                       + &apos;unknown&apos; member ({pct(d.nullFraction)} of fact rows have no
                       match) — recorded in the definition; v1 does not materialize the member yet
                     </span>
@@ -411,7 +406,7 @@ export const HierarchiesStep: React.FC<HierarchiesStepProps> = ({ dimensions, on
                       {i + 1}. {level.name}
                     </span>
                   </label>
-                  <span className="text-muted-foreground/70">{num(level.ndv)} distinct</span>
+                  <span className="text-muted-foreground">{formatCount(level.ndv)} distinct</span>
                 </li>
               );
             })}
@@ -457,7 +452,7 @@ export const ReviewStep: React.FC<ReviewStepProps> = ({
   if (created) {
     return (
       <div className="space-y-3 text-[12px]" data-testid="cube-created">
-        <div className="text-emerald-400">✓ cube created</div>
+        <div className="text-success">✓ cube created</div>
         <div className="text-[10px] text-muted-foreground">
           {created.products.length} product{created.products.length === 1 ? '' : 's'} written
           {created.jobIds.length > 0 && ` · ${created.jobIds.length} job(s) running`}
@@ -489,7 +484,7 @@ export const ReviewStep: React.FC<ReviewStepProps> = ({
           placeholder="orders_cube"
         />
         {!nameOk && (
-          <div className="text-[10px] text-amber-400 mt-1">
+          <div className="text-[10px] text-warning mt-1">
             Lowercase letters, digits and underscores, starting with a letter (max 63) — the
             server&apos;s rule, checked here so it fails before the write, not during it.
           </div>
@@ -511,7 +506,7 @@ export const ReviewStep: React.FC<ReviewStepProps> = ({
         source refresh.
       </div>
       {error && (
-        <div className="border border-rose-500/40 bg-rose-500/10 rounded p-2 text-[11px] text-rose-300">
+        <div className="border border-error/40 bg-error/10 rounded p-2 text-[11px] text-error">
           {error}
         </div>
       )}
@@ -608,7 +603,7 @@ export const ShapeAsCubeDialog: React.FC<ShapeAsCubeDialogProps> = ({
   const keptMeasures = measures.filter((m) => m.selected);
 
   const summaries: (string | null)[] = [
-    factClass ? `${factClass.name} · ${num(factClass.rowCount)} rows` : null,
+    factClass ? `${factClass.name} · ${formatCount(factClass.rowCount)} rows` : null,
     factIri ? `${keptMeasures.length} measures · ${accepted.length} dims` : null,
     factIri ? `${accepted.filter((d) => d.hierarchy.length > 0).length} with levels` : null,
     name || null,
@@ -684,7 +679,7 @@ export const ShapeAsCubeDialog: React.FC<ShapeAsCubeDialogProps> = ({
           {loading ? (
             <div className="text-[11px] text-muted-foreground">loading evidence…</div>
           ) : loadError ? (
-            <div className="border border-rose-500/40 bg-rose-500/10 rounded p-2 text-[11px] text-rose-300">
+            <div className="border border-error/40 bg-error/10 rounded p-2 text-[11px] text-error">
               {loadError}
             </div>
           ) : step === 0 ? (
@@ -772,5 +767,3 @@ export const ShapeAsCubeDialog: React.FC<ShapeAsCubeDialogProps> = ({
     </Dialog>
   );
 };
-
-export default ShapeAsCubeDialog;

@@ -3,7 +3,7 @@ import { describeVersionActionTimeout } from './versionActionOutcome'
 import type { SchemaVersion } from '@/services/types'
 
 const version = (versionNumber: number, status: string): SchemaVersion => ({
-  id: `id-${versionNumber}`, versionNumber, status, createdAt: '', createdBy: null, promotedAt: null, notes: null,
+  id: `id-${versionNumber}`, projectId: 'pr1', versionNumber, status, createdAt: '', createdBy: null, promotedAt: null, notes: null, canRollBack: false,
 })
 
 /**

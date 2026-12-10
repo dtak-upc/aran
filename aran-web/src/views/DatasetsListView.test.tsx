@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeAll } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import type { ReactNode } from 'react'
 import type { AggregatedDataset } from '@/components/datasets/types'
+import { withQueryClient } from '@/test/withQueryClient'
 
 /**
  * One discover-constraints entry point. The legacy row-level LIMA modal wrote
@@ -27,7 +28,7 @@ const ROW: AggregatedDataset = {
   projectName: 'ACM',
   projectColor: '#8b5cf6',
   repoName: 'local',
-  repoType: 'LOCAL_FILE',
+  repoType: 'FILE_SYSTEM',
   projectId: 'proj-1',
 }
 
@@ -60,11 +61,9 @@ describe('DatasetsListView row actions', () => {
     // The view is routed now (/datasets/:datasetId drives the detail), so it reads
     // router hooks and must render inside a router.
     const { MemoryRouter } = await import('react-router-dom')
-    const html = renderToStaticMarkup(
-      <MemoryRouter initialEntries={['/datasets']}>
+    const html = renderToStaticMarkup(withQueryClient(<MemoryRouter initialEntries={['/datasets']}>
         <DatasetsListView />
-      </MemoryRouter>,
-    )
+      </MemoryRouter>))
 
     // The surviving row actions still render, so an empty/blank render cannot fake this pass.
     expect(html).toContain('datasets-graph-papers.csv')
@@ -80,11 +79,9 @@ describe('DatasetsListView row actions', () => {
   it('says per row how the dataset is read (J2-F3)', async () => {
     const { DatasetsListView } = await import('./DatasetsListView')
     const { MemoryRouter } = await import('react-router-dom')
-    const html = renderToStaticMarkup(
-      <MemoryRouter initialEntries={['/datasets']}>
+    const html = renderToStaticMarkup(withQueryClient(<MemoryRouter initialEntries={['/datasets']}>
         <DatasetsListView />
-      </MemoryRouter>,
-    )
+      </MemoryRouter>))
     expect(html).toContain('data-testid="datasets-access-papers.csv"')
     expect(html).toContain('Snapshot')
   })
@@ -94,14 +91,12 @@ describe('DatasetsListView row actions', () => {
     const { MemoryRouter } = await import('react-router-dom')
     rowUnderTest = { ...ROW, bootstrapStatus: 'DRIFTED' }
     try {
-      const html = renderToStaticMarkup(
-        <MemoryRouter initialEntries={['/datasets']}>
+      const html = renderToStaticMarkup(withQueryClient(<MemoryRouter initialEntries={['/datasets']}>
           <DatasetsListView />
-        </MemoryRouter>,
-      )
+        </MemoryRouter>))
       expect(html).toContain('data-testid="datasets-review-drift-papers.csv"')
       expect(html).toContain('Review changes')
-      // The theme's warning token (#B45309 on light), not orange-400 (~2.2:1 on white).
+      // The theme's warning token, not orange-400 (~2.2:1 on white).
       expect(html).toMatch(/data-testid="datasets-review-drift-papers\.csv"[^>]*class="[^"]*\btext-warning\b/)
       expect(html).not.toMatch(/data-testid="datasets-review-drift-papers\.csv"[^>]*text-orange-400/)
       // The badge keeps its own text: d1-schema-drift reads it by testid.
@@ -114,11 +109,9 @@ describe('DatasetsListView row actions', () => {
   it('offers no review on a row that has not drifted', async () => {
     const { DatasetsListView } = await import('./DatasetsListView')
     const { MemoryRouter } = await import('react-router-dom')
-    const html = renderToStaticMarkup(
-      <MemoryRouter initialEntries={['/datasets']}>
+    const html = renderToStaticMarkup(withQueryClient(<MemoryRouter initialEntries={['/datasets']}>
         <DatasetsListView />
-      </MemoryRouter>,
-    )
+      </MemoryRouter>))
     expect(html).not.toContain('datasets-review-drift-')
   })
 })

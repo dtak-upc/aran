@@ -2,7 +2,6 @@ package edu.upc.dtak.aran.operators.queryengine.plan;
 
 import edu.upc.dtak.aran.operators.queryengine.DuckDbExecutor;
 import edu.upc.dtak.aran.operators.queryengine.MappingCatalog;
-import edu.upc.dtak.aran.operators.queryengine.oql.OqlParser;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.Filter;
 import org.apache.calcite.rex.RexCall;
@@ -19,11 +18,13 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 
+import static edu.upc.dtak.aran.operators.queryengine.plan.PlannerTestSupport.firstFilter;
+import static edu.upc.dtak.aran.operators.queryengine.plan.PlannerTestSupport.lower;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * V38: {@code OqlPlanner.literal} used to type every single-quoted WHERE literal as an untyped
+ * V38: {@code OqlLiterals.literal} used to type every single-quoted WHERE literal as an untyped
  * CHAR, with no coercion against the target field's type. That survives fine on its own — DuckDB
  * coerces {@code WHERE year = '30'} against a numeric column — but once a denial constraint is
  * enforced on the same class, {@code RexSimplify.simplifyUsingPredicates} tries to merge the
@@ -95,24 +96,6 @@ class OqlPlannerLiteralCoercionTest {
                     "]");
         }
         return snapshot;
-    }
-
-    private static RelNode lower(MappingCatalog catalog, Map<String, List<String>> enforced, String oql) {
-        return new OqlPlanner(catalog, enforced).lower(OqlParser.parse(oql));
-    }
-
-    /** First {@link Filter} in {@code rel}, depth-first — where the coerced literal lives. */
-    private static Filter firstFilter(RelNode rel) {
-        if (rel instanceof Filter f) {
-            return f;
-        }
-        for (RelNode input : rel.getInputs()) {
-            Filter found = firstFilter(input);
-            if (found != null) {
-                return found;
-            }
-        }
-        return null;
     }
 
     /** The literal operand of the WHERE clause's single comparison — the node {@code literal()}
@@ -263,11 +246,12 @@ class OqlPlannerLiteralCoercionTest {
     // ── DATE/TIMESTAMP proven to EXECUTION, not just plan time ─────────────────
     //
     // makeDateLiteral/makeTimestampLiteral are genuinely new code, and this exact engine has a
-    // documented precedent (query-processing.md §7 / pushExpandedMember) where a cast's rendering
-    // diverged between the Calcite optimizer and DuckDbExecutor's own DDL. The plan-only tests
-    // above prove the RexLiteral Calcite builds is correctly typed; these prove that literal
-    // still means the same thing once RelToSqlConverter unparses it and DuckDB actually runs it —
-    // same shape as Test 1's BIGINT repro (real snapshot, real DuckDbExecutor, real row content).
+    // precedent (WrapperExpansion.pushExpandedMember's DECIMAL/TIMESTAMP gate) where a cast's
+    // rendering diverged between the Calcite optimizer and DuckDbExecutor's own DDL. The
+    // plan-only tests above prove the RexLiteral Calcite builds is correctly typed; these prove
+    // that literal still means the same thing once RelToSqlConverter unparses it and DuckDB
+    // actually runs it — same shape as Test 1's BIGINT repro (real snapshot, real DuckDbExecutor,
+    // real row content).
 
     @Test
     @DisplayName("a DATE column literal comparison executes correctly against a real snapshot")
@@ -303,6 +287,71 @@ class OqlPlannerLiteralCoercionTest {
             assertThat(result.rows()).hasSize(1);
             assertThat(result.rows().get(0)).containsExactly("A");
         }
+    }
+
+    @Test
+    @DisplayName("a TIMESTAMP literal keeps its fraction of a second, so millisecond rows compare right")
+    void timestampFractionIsNotDropped() throws Exception {
+        Path dir = Files.createTempDirectory("aran-timestamp-fraction");
+        File snapshot = dir.resolve("events.json").toFile();
+        Files.writeString(snapshot.toPath(), "["
+                + "{\"title\":\"early\",\"released\":\"2024-01-01\",\"featured\":true,"
+                + "\"loggedAt\":\"2024-01-01 10:00:00.200\"},"
+                + "{\"title\":\"late\",\"released\":\"2024-01-01\",\"featured\":true,"
+                + "\"loggedAt\":\"2024-01-01 10:00:00.900\"}]");
+        MappingCatalog catalog = catalogWithTemporalColumns();
+        DuckDbExecutor.SnapshotResolver resolver = ds -> "read_json_auto('" + snapshot.getAbsolutePath() + "')";
+
+        // Cut to whole seconds, the first literal matched both rows and the second none.
+        assertThat(titles(catalog, resolver, "SELECT Artworks.title FROM Artworks "
+                + "WHERE Artworks.loggedAt > '2024-01-01 10:00:00.500'")).containsExactly("late");
+        assertThat(titles(catalog, resolver, "SELECT Artworks.title FROM Artworks "
+                + "WHERE Artworks.loggedAt = '2024-01-01 10:00:00.900'")).containsExactly("late");
+        assertThat(titles(catalog, resolver, "SELECT Artworks.title FROM Artworks "
+                + "WHERE Artworks.loggedAt < '2024-01-01 10:00:01'")).containsExactlyInAnyOrder("early", "late");
+    }
+
+    @Test
+    @DisplayName("a TIMESTAMP literal may end its fraction in zeros: '.000' is the whole second, '.2000000' is '.2'")
+    void timestampTrailingFractionZerosAreNotAnError() throws Exception {
+        Path dir = Files.createTempDirectory("aran-timestamp-zeros");
+        File snapshot = dir.resolve("events.json").toFile();
+        Files.writeString(snapshot.toPath(), "["
+                + "{\"title\":\"whole\",\"released\":\"2024-01-01\",\"featured\":true,"
+                + "\"loggedAt\":\"2024-01-01 10:00:00\"},"
+                + "{\"title\":\"fifth\",\"released\":\"2024-01-01\",\"featured\":true,"
+                + "\"loggedAt\":\"2024-01-01 10:00:00.200\"}]");
+        MappingCatalog catalog = catalogWithTemporalColumns();
+        DuckDbExecutor.SnapshotResolver resolver = ds -> "read_json_auto('" + snapshot.getAbsolutePath() + "')";
+
+        assertThat(titles(catalog, resolver, "SELECT Artworks.title FROM Artworks "
+                + "WHERE Artworks.loggedAt = '2024-01-01 10:00:00.000'")).containsExactly("whole");
+        assertThat(titles(catalog, resolver, "SELECT Artworks.title FROM Artworks "
+                + "WHERE Artworks.loggedAt = '2024-01-01 10:00:00.2000000'")).containsExactly("fifth");
+    }
+
+    @Test
+    @DisplayName("a malformed TIMESTAMP literal is called malformed, however many digits follow its last dot")
+    void malformedTimestampIsNotCalledTooFine() {
+        MappingCatalog catalog = catalogWithTemporalColumns();
+        String oql = "SELECT Artworks.title FROM Artworks WHERE Artworks.loggedAt = '1.2345678'";
+
+        assertThatThrownBy(() -> lower(catalog, Map.of(), oql))
+                .isInstanceOf(OqlPlanner.OqlPlanException.class)
+                .hasMessageContaining("is not a valid TIMESTAMP value");
+    }
+
+    @Test
+    @DisplayName("a TIMESTAMP literal finer than a microsecond is refused: the engine cannot hold it")
+    void timestampFinerThanMicrosecondsIsRefused() {
+        MappingCatalog catalog = catalogWithTemporalColumns();
+        String oql = "SELECT Artworks.title FROM Artworks "
+                + "WHERE Artworks.loggedAt = '2024-01-01 10:00:00.1234567'";
+
+        assertThatThrownBy(() -> lower(catalog, Map.of(), oql))
+                .isInstanceOf(OqlPlanner.OqlPlanException.class)
+                .hasMessageContaining("loggedAt")
+                .hasMessageContaining("microsecond");
     }
 
     // ── HAVING shares literal() with WHERE, so cover it directly ───────────────

@@ -1,8 +1,10 @@
 import React, { useState } from 'react';
 import { AlertTriangle, RefreshCw } from 'lucide-react';
 import { MIN_REFRESH_INTERVAL_SECONDS } from '@/services/types';
-import type { DatasetAccessMode, DatasetRefreshPolicy } from '@/services/types';
+import type { DatasetAccessMode, DatasetRefreshPolicy, PendingVersionSummary } from '@/services/types';
+import { humanizeSeconds, INTERVALS, PLACEMENT_NOTE, pendingVersionNote } from '@/lib/freshness';
 
+import { formatDateTime } from '@/lib/format';
 interface DatasetFreshnessProps {
   /** The dataset's policy, or null when it has no upstream to refresh from. */
   policy: DatasetRefreshPolicy | null;
@@ -14,37 +16,21 @@ interface DatasetFreshnessProps {
   onRefreshNow: () => Promise<void>;
   onSetPolicy: (policy: 'MANUAL' | 'EVERY', intervalSeconds?: number) => Promise<void>;
   disabled?: boolean;
+  /** The note that says why `disabled` is set, named by both controls as their description. */
+  disabledNoteId?: string;
   /**
    * What the dataset's live job is doing ("Refreshing…"), or null when none runs. While set,
    * "Refresh now" is disabled and says so: a second click used to start a second concurrent
    * refresh of the same dataset (J2-F11).
    */
   busyLabel?: string | null;
-}
-
-/** The intervals offered. Anything shorter than the floor the backend enforces is not offered. */
-const INTERVALS: { label: string; seconds: number }[] = [
-  { label: 'every 15 minutes', seconds: 900 },
-  { label: 'every hour', seconds: 3_600 },
-  { label: 'every 6 hours', seconds: 21_600 },
-  { label: 'daily', seconds: 86_400 },
-  { label: 'weekly', seconds: 604_800 },
-];
-
-/** "3 days", "4 hours", "12 minutes" — coarse on purpose; nobody needs seconds of staleness. */
-function humanizeSeconds(seconds: number): string {
-  const units: [number, string][] = [
-    [86_400, 'day'],
-    [3_600, 'hour'],
-    [60, 'minute'],
-  ];
-  for (const [size, name] of units) {
-    if (seconds >= size) {
-      const n = Math.floor(seconds / size);
-      return `${n} ${name}${n === 1 ? '' : 's'}`;
-    }
-  }
-  return 'less than a minute';
+  /**
+   * The control that uploads a new version of an uploaded dataset (J2-F23), shown where an upload
+   * explains it has no upstream — the one way its data changes.
+   */
+  uploadVersion?: React.ReactNode;
+  /** A new version held for review (J2-F23), said where its freshness is; null when none waits. */
+  pendingVersion?: PendingVersionSummary | null;
 }
 
 /**
@@ -60,7 +46,10 @@ export const DatasetFreshness: React.FC<DatasetFreshnessProps> = ({
   onRefreshNow,
   onSetPolicy,
   disabled = false,
+  disabledNoteId,
   busyLabel = null,
+  uploadVersion = null,
+  pendingVersion = null,
 }) => {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -89,8 +78,16 @@ export const DatasetFreshness: React.FC<DatasetFreshnessProps> = ({
           data-testid="dataset-freshness-no-upstream"
         >
           No upstream — this dataset&apos;s data was uploaded, so the file it was created from is
-          the source. Import from a repository table to make it refreshable.
+          the source. Upload a new version of the file to replace it.
         </div>
+        {pendingVersion && (
+          <div role="status" data-testid="dataset-pending-version"
+            className="flex items-start gap-1.5 text-[10px] text-warning font-mono leading-relaxed">
+            <AlertTriangle size={11} className="mt-0.5 shrink-0" aria-hidden="true" />
+            <span>{pendingVersionNote(pendingVersion)}</span>
+          </div>
+        )}
+        {uploadVersion && <div className="pt-1">{uploadVersion}</div>}
       </div>
     );
   }
@@ -129,6 +126,7 @@ export const DatasetFreshness: React.FC<DatasetFreshnessProps> = ({
         <select
           value={selectValue}
           disabled={disabled || busy}
+          aria-describedby={disabled ? disabledNoteId : undefined}
           data-testid="dataset-refresh-policy-select"
           onChange={(e) =>
             run(() =>
@@ -150,6 +148,7 @@ export const DatasetFreshness: React.FC<DatasetFreshnessProps> = ({
         <button
           type="button"
           disabled={disabled || busy || !!busyLabel}
+          aria-describedby={disabled ? disabledNoteId : undefined}
           data-testid="dataset-refresh-now"
           onClick={() => run(onRefreshNow)}
           title={busyLabel ? 'This dataset’s job is still running — its card above says how far it got.' : undefined}
@@ -160,9 +159,15 @@ export const DatasetFreshness: React.FC<DatasetFreshnessProps> = ({
         </button>
       </div>
 
+      {accessMode === 'LIVE_WITH_COPY' && (
+        <div className="text-[10px] text-muted-foreground font-mono leading-relaxed" data-testid="dataset-placement-note">
+          {PLACEMENT_NOTE}
+        </div>
+      )}
+
       {policy.nextRunAt && (
         <div className="text-[10px] text-muted-foreground font-mono" data-testid="dataset-refresh-next">
-          next run {new Date(policy.nextRunAt).toLocaleString()}
+          next run {formatDateTime(policy.nextRunAt)}
         </div>
       )}
 
@@ -170,7 +175,7 @@ export const DatasetFreshness: React.FC<DatasetFreshnessProps> = ({
           thing a user most needs to see, and it is not visible anywhere else. */}
       {policy.lastError && (
         <div
-          className="flex items-start gap-1.5 text-[10px] text-amber-400 font-mono leading-relaxed"
+          className="flex items-start gap-1.5 text-[10px] text-warning font-mono leading-relaxed"
           data-testid="dataset-refresh-error"
         >
           <AlertTriangle size={11} className="mt-0.5 shrink-0" />
@@ -179,12 +184,10 @@ export const DatasetFreshness: React.FC<DatasetFreshnessProps> = ({
       )}
 
       {error && (
-        <div className="text-[10px] text-red-400 font-mono" data-testid="dataset-refresh-action-error">
+        <div className="text-[10px] text-error font-mono" data-testid="dataset-refresh-action-error">
           {error}
         </div>
       )}
     </div>
   );
 };
-
-export default DatasetFreshness;

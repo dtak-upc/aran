@@ -2,6 +2,7 @@ package edu.upc.dtak.aran.core.domain.drift;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import edu.upc.dtak.aran.core.domain.NxVocab;
 import org.apache.jena.rdf.model.Model;
 import org.apache.jena.rdf.model.ModelFactory;
 import org.apache.jena.rdf.model.Resource;
@@ -14,7 +15,7 @@ import org.junit.jupiter.api.Test;
 /** Reading a comparable shape out of a bootstrapped source graph. */
 class SourceGraphFingerprinterTest {
 
-    private static final String NS = SourceGraphFingerprinter.NX_NS;
+    private static final String NS = NxVocab.NS;
     private static final String DS = "11111111-1111-1111-1111-111111111111";
     private static final String CLS = "http://www.essi.upc.edu/DTIM/NextiaDI/source/" + DS + "/papers";
 

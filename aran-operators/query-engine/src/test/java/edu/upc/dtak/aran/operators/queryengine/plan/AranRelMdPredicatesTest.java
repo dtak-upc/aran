@@ -1,10 +1,8 @@
 package edu.upc.dtak.aran.operators.queryengine.plan;
 
-import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.spi.ILoggingEvent;
-import ch.qos.logback.core.read.ListAppender;
+import edu.upc.dtak.aran.core.testing.LogCapture;
 import edu.upc.dtak.aran.operators.queryengine.MappingCatalog;
-import edu.upc.dtak.aran.operators.queryengine.oql.OqlParser;
 import org.apache.calcite.plan.RelOptPredicateList;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.TableScan;
@@ -14,11 +12,11 @@ import org.apache.calcite.rel.metadata.RelMetadataQuery;
 import org.apache.calcite.sql.SqlKind;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
-import org.slf4j.LoggerFactory;
 
 import java.util.List;
 import java.util.Map;
 
+import static edu.upc.dtak.aran.operators.queryengine.plan.PlannerTestSupport.lower;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -69,10 +67,6 @@ class AranRelMdPredicatesTest {
             Map.of(ARTWORKS, List.of("year > 0"));
 
     // ── Helpers ───────────────────────────────────────────────────────────────
-
-    private static RelNode lower(MappingCatalog catalog, Map<String, List<String>> enforced, String oql) {
-        return new OqlPlanner(catalog, enforced).lower(OqlParser.parse(oql));
-    }
 
     /** The compact plan shape after the real VolcanoPlanner pass — what the corpus goldens pin. */
     private static String optimizedShape(MappingCatalog catalog,
@@ -203,30 +197,18 @@ class AranRelMdPredicatesTest {
                                                  String... messageFragments) {
         String oql = "SELECT Artworks.title FROM Artworks WHERE Artworks.year < 0";
 
-        ch.qos.logback.classic.Logger logger =
-                (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(OqlPlanner.class);
-        ListAppender<ILoggingEvent> captured = new ListAppender<>();
-        captured.start();
-        logger.addAppender(captured);
-        String shape;
-        RelOptPredicateList predicates;
-        try {
-            shape = optimizedShape(singleSource(), badConstraint, oql);
-            predicates = pulledUpOnFirstScan(singleSource(), badConstraint);
-        } finally {
-            logger.detachAppender(captured);
-            captured.stop();
-        }
+        String[] shape = new String[1];
+        RelOptPredicateList[] predicates = new RelOptPredicateList[1];
+        List<ILoggingEvent> events = LogCapture.capture(EnforcedConstraints.class, () -> {
+            shape[0] = optimizedShape(singleSource(), badConstraint, oql);
+            predicates[0] = pulledUpOnFirstScan(singleSource(), badConstraint);
+        });
 
-        assertThat(predicates).isSameAs(RelOptPredicateList.EMPTY);
-        assertThat(shape)
+        assertThat(predicates[0]).isSameAs(RelOptPredicateList.EMPTY);
+        assertThat(shape[0])
                 .as("a constraint the planner cannot use must not change what the query does")
                 .isEqualTo(optimizedShape(singleSource(), Map.of(), oql));
-        assertThat(captured.list)
-                .anySatisfy(event -> {
-                    assertThat(event.getLevel()).isEqualTo(Level.WARN);
-                    assertThat(event.getFormattedMessage()).contains(messageFragments);
-                });
+        LogCapture.assertWarned(events, messageFragments);
     }
 
     @Test

@@ -12,9 +12,8 @@ import org.jspecify.annotations.Nullable;
  * Persistence <em>port</em> for the integration model and its children.
  *
  * <p>Tenant-scoped exactly like {@link JobRepository} and {@link DatasetRepository}:
- * every call takes the {@link TenantContext} explicitly, and the adapter both names
- * the tenant in its predicates and leaves the shared Hibernate tenant filter in
- * place as defence in depth.
+ * every call takes the {@link TenantContext} explicitly, and the adapter names the
+ * tenant in its predicates.
  *
  * <p>There is at most one model per {@code (tenant, project)}; {@link #getOrCreate}
  * makes the read-or-insert atomic from the caller's point of view.
@@ -52,20 +51,6 @@ public interface IntegrationModelRepository {
     int removeSource(TenantContext tenant, UUID modelId, UUID datasetId);
 
     /**
-     * Set the editable wrapper SQL of one source class (M6), together with the compile-time
-     * verify-wrapper verdict computed for it (Phase 3A) — one write, so the sql and the verdict
-     * describing it can never land in two different transactions and drift apart. {@code status}/
-     * {@code reason} are {@code null} together exactly when {@code sql} was cleared or has never
-     * been verified.
-     *
-     * <p><b>This is the user-edit path, and it marks the row {@code wrapper_edited} (V47).</b> It
-     * backs {@code PUT /model/sources/{datasetId}/wrappers} and nothing else; the enrolment seed
-     * goes through {@link #addSource} and a drift re-seed through
-     * {@link #reseedUneditedWrappers}, neither of which sets the flag. If a second caller ever
-     * needs to write a wrapper without claiming a person wrote it, it needs its own method rather
-     * than this one — the flag is only worth anything while exactly one path sets it.
-     */
-    /**
      * T2: downgrade every {@code EXPANDED} expansion verdict a dataset's enrolments carry —
      * across all models — to {@code OPAQUE} with the given reason. Called on a successful
      * refresh: the certificate described bytes that are gone. Rows in any other status are
@@ -75,9 +60,36 @@ public interface IntegrationModelRepository {
      */
     int downgradeExpandedWrappers(TenantContext tenant, UUID datasetId, String reason);
 
+    /**
+     * Set the editable wrapper SQL of one source class (M6), together with the compile-time
+     * verify-wrapper verdict computed for it (Phase 3A) — one write, so the sql and the verdict
+     * describing it can never land in two different transactions and drift apart. {@code status}/
+     * {@code reason} are {@code null} together exactly when {@code sql} was cleared or has never
+     * been verified.
+     *
+     * <p><b>This is the user-edit path, and it marks the row {@code wrapper_edited} (V47).</b> It
+     * backs {@code PUT /model/sources/{datasetId}/wrappers} and nothing else; the enrolment seed
+     * goes through {@link #addSource}, a drift re-seed through {@link #reseedUneditedWrappers} and
+     * a compile's re-verify through {@link #updateWrapperVerdict}, none of which sets the flag.
+     * If another caller ever needs to write a wrapper without claiming a person wrote it, it
+     * needs its own method rather than this one — the flag is only worth anything while exactly
+     * one path sets it.
+     */
     void upsertSourceWrapper(TenantContext tenant, UUID modelId, UUID datasetId,
                              String classIri, @Nullable String sql,
                              @Nullable String expansionStatus, @Nullable String expansionReason);
+
+    /**
+     * Replace the verify-wrapper verdict of one existing source row, leaving its wrapper SQL and
+     * its {@code wrapper_edited} flag as they are. The compile-time re-verify writes through this:
+     * it re-reads the same text against a possibly newer snapshot, so it can change the verdict
+     * but never who wrote the wrapper — routing it through {@link #upsertSourceWrapper} marked
+     * every bootstrap-seeded wrapper edited at its first rebuild, and a later source-schema change
+     * then refused the compile instead of re-seeding it (V47). A row that is not there is not
+     * created.
+     */
+    void updateWrapperVerdict(TenantContext tenant, UUID modelId, UUID datasetId, String classIri,
+                              @Nullable String expansionStatus, @Nullable String expansionReason);
 
     /**
      * Re-seed the stored wrapper of every <b>unedited</b> source row for {@code datasetId}, across
@@ -113,6 +125,15 @@ public interface IntegrationModelRepository {
 
     void updateMappingStatus(TenantContext tenant, UUID mappingId, String status);
 
+    /**
+     * A reviewer's decision on one mapping (UI audit J3-F15): its new status, and — when not null —
+     * the label it is accepted under and the reason given for the decision ({@code comment}). A
+     * null label or comment leaves the stored one as it is.
+     */
+    void updateMappingReview(TenantContext tenant, UUID mappingId, String status,
+                             @org.jspecify.annotations.Nullable String label,
+                             @org.jspecify.annotations.Nullable String comment);
+
     void deleteMapping(TenantContext tenant, UUID mappingId);
 
     /**
@@ -140,21 +161,21 @@ public interface IntegrationModelRepository {
     void deleteConstraint(TenantContext tenant, UUID constraintId);
 
     /**
-     * Every {@code enforced} constraint the tenant owns, across <em>all</em> its models
-     * (M6). The active global schema is tenant-global — the query engine has no project in
-     * scope at query time — so enforcement is keyed on the constraint's {@code classIri}
-     * matching an integrated class in the active catalog, not on a project. Two projects in
-     * one tenant that reuse the same integrated class IRI would therefore share the
-     * constraint; that is the accepted v1 rule (a single active schema per tenant makes the
-     * collision moot in practice).
+     * Every {@code enforced} constraint of the project's integration model. Each project has its
+     * own live schema, so its queries apply its own model's rules and no other project's, even
+     * where two projects name a class alike. Empty when the project has no model.
      */
-    List<ModelConstraint> findEnforcedConstraints(TenantContext tenant);
+    List<ModelConstraint> findEnforcedConstraints(TenantContext tenant, UUID projectId);
 
     // ── integration runs (Phase 4) ──────────────────────────────────────────────
 
-    /** Start a new run in {@link IntegrationRunStatus#RUNNING}. */
+    /**
+     * Start a new run in {@link IntegrationRunStatus#RUNNING}, recording {@code modelRebuildSeq}:
+     * the model's {@link #modelRebuildSeq} read before the compile read the model.
+     */
     IntegrationRun startRun(TenantContext tenant, UUID modelId, IntegrationRunMode mode,
-                            @Nullable UUID baseVersionId, @Nullable UUID datasetId);
+                            @Nullable UUID baseVersionId, @Nullable UUID datasetId,
+                            @Nullable Long modelRebuildSeq);
 
     /** Move a run to {@link IntegrationRunStatus#DRAFT}, recording the draft version it produced. */
     void recordDraft(TenantContext tenant, UUID runId, UUID draftVersionId);
@@ -164,6 +185,15 @@ public interface IntegrationModelRepository {
 
     /** Move a run to {@link IntegrationRunStatus#FAILED} with an error code and message. */
     void markRunFailed(TenantContext tenant, UUID runId, String code, String message);
+
+    /**
+     * {@link #markRunFailed} for every run left {@link IntegrationRunStatus#RUNNING}, in
+     * <em>every</em> tenant — the startup sweep, which has no tenant to scope by and runs when no
+     * compile can still be working.
+     *
+     * @return how many runs were failed
+     */
+    int failRunningRuns(String code, String message);
 
     Optional<IntegrationRun> findRun(TenantContext tenant, UUID runId);
 
@@ -220,6 +250,22 @@ public interface IntegrationModelRepository {
     /** Point the model's active graph at a run (set on promotion), or clear it with null. */
     void setActiveIntegrationRun(TenantContext tenant, UUID modelId, @Nullable UUID runId);
 
-    /** Set/clear the "a full rebuild is required" flag. */
-    void setRebuildRequired(TenantContext tenant, UUID modelId, boolean value);
+    /**
+     * Count one edit of the model that can leave the active schema behind it, and set the "a full
+     * rebuild is required" flag when {@code requireRebuild}. One statement, so a promote that
+     * compares counters never sees the flag without the count.
+     */
+    void recordModelChange(TenantContext tenant, UUID modelId, boolean requireRebuild);
+
+    /** How many edits {@link #recordModelChange} has counted for the model. */
+    long modelRebuildSeq(TenantContext tenant, UUID modelId);
+
+    /**
+     * At the promote of a full rebuild that read the model at {@code builtAtSeq}: clear the flag
+     * when no edit was counted since, otherwise set it. A null {@code builtAtSeq} (a run older
+     * than the counter) clears it.
+     *
+     * @return true when the model changed after the run read it, so the flag is set
+     */
+    boolean settleRebuildRequired(TenantContext tenant, UUID modelId, @Nullable Long builtAtSeq);
 }

@@ -11,7 +11,6 @@ import lombok.AllArgsConstructor;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
-import org.hibernate.annotations.Filter;
 
 /**
  * JPA entity for one execution of the schema-integration algorithm — counterpart of
@@ -20,12 +19,11 @@ import org.hibernate.annotations.Filter;
  */
 @Entity
 @Table(name = "integration_run")
-@Filter(name = "tenantFilter", condition = "tenant_id = :tenantId")
 @Getter
 @Setter
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
 @AllArgsConstructor
-public class IntegrationRunEntity {
+public class IntegrationRunEntity implements TenantOwned {
 
     @Id
     @Column(nullable = false, updatable = false)
@@ -60,6 +58,10 @@ public class IntegrationRunEntity {
 
     @Column(name = "error_message", columnDefinition = "text")
     private String errorMessage;
+
+    /** The model's {@code rebuild_seq} before this run read the model; null for older runs. */
+    @Column(name = "model_rebuild_seq", updatable = false)
+    private Long modelRebuildSeq;
 
     @Column(name = "started_at", nullable = false, updatable = false)
     private Instant startedAt;

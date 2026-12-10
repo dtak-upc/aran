@@ -263,12 +263,15 @@ class AuthPolicyTest {
         @DisplayName("reports what the deployment accepts")
         void reportsPolicy() {
             var controller = new AuthPolicyController(
-                    AuthPolicy.parse("oidc,api-token-bearer", true));
+                    AuthPolicy.parse("oidc,api-token-bearer", true),
+                    new FirstRunProbe(() -> true, new org.springframework.mock.env.MockEnvironment()));
 
             AuthPolicyController.AuthPolicyDto dto = controller.policy();
 
             assertThat(dto.methods()).containsExactly("oidc", "api-token-bearer");
             assertThat(dto.requireTls()).isTrue();
+            // Somebody has signed in, so the login page's first-run card has done its job.
+            assertThat(dto.firstRunPending()).isFalse();
         }
 
         @Test

@@ -1,5 +1,6 @@
 import type { QueryRunResult } from '../services/types'
 
+import { formatCount } from './format'
 /**
  * Paging arithmetic for a workbench result, kept out of the component so it can be tested.
  *
@@ -60,8 +61,5 @@ export function pageRangeLabel(state: PageState): string {
   }
   const first = state.offset + 1
   const last = state.offset + state.rowCount
-  // Pinned to 'en-US' rather than the runtime's default locale: the workbench UI is English with
-  // comma thousands separators regardless of the machine it runs on, and an unpinned
-  // toLocaleString() renders '1.000' instead of '1,000' on a non-English OS locale.
-  return `${first.toLocaleString('en-US')}–${last.toLocaleString('en-US')}`
+  return `${formatCount(first)}–${formatCount(last)}`
 }

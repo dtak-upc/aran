@@ -21,7 +21,7 @@ import java.util.Set;
  *       boosted when the two names share a meaningful token (e.g. "author" in
  *       {@code author_id} and {@code authorId}). Handles camelCase, snake_case and
  *       acronyms.</li>
- *   <li><b>Value-overlap score</b> — Jaccard containment on the top-10 common values
+ *   <li><b>Value-overlap score</b> — Jaccard similarity on the top-10 common values
  *       recorded by the profiling operator, normalised to lowercase. High overlap
  *       strongly indicates the columns represent the same real-world attribute.</li>
  * </ol>

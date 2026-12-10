@@ -3,6 +3,7 @@ package edu.upc.dtak.aran.core.fake;
 import edu.upc.dtak.aran.core.domain.Project;
 import edu.upc.dtak.aran.core.domain.ProjectMember;
 import edu.upc.dtak.aran.core.domain.ProjectRepository;
+import edu.upc.dtak.aran.core.domain.ProjectRole;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
 import java.util.HashMap;
 import java.util.List;
@@ -36,6 +37,41 @@ public class InMemoryProjectRepository implements ProjectRepository {
     }
 
     @Override
+    public void lockForMemberChange(TenantContext tenant, UUID projectId) {
+        // One thread at a time in these tests: nothing to serialize.
+    }
+
+    @Override
+    public List<Project> findAll(TenantContext tenant) {
+        return projects.values().stream()
+                .filter(p -> p.tenantId().toString().equals(tenant.value()))
+                .toList();
+    }
+
+    @Override
+    public Optional<ProjectMember> findMember(TenantContext tenant, UUID projectId, UUID userId) {
+        return findMembers(tenant, projectId).stream().filter(m -> m.userId().equals(userId)).findFirst();
+    }
+
+    @Override
+    public List<ProjectMember> findMembershipsOf(TenantContext tenant, UUID userId) {
+        return members.values().stream()
+                .filter(m -> m.userId().equals(userId) && findById(tenant, m.projectId()).isPresent())
+                .toList();
+    }
+
+    @Override
+    public boolean setRole(TenantContext tenant, UUID projectId, UUID userId, ProjectRole role) {
+        ProjectMember member = findMember(tenant, projectId, userId).orElse(null);
+        if (member == null) {
+            return false;
+        }
+        members.put(member.id(), new ProjectMember(member.id(), member.projectId(), member.userId(),
+                member.addedAt(), role));
+        return true;
+    }
+
+    @Override
     public Project save(TenantContext tenant, Project project) {
         projects.put(project.id(), project);
         return project;
@@ -43,6 +79,9 @@ public class InMemoryProjectRepository implements ProjectRepository {
 
     @Override
     public ProjectMember addMember(TenantContext tenant, ProjectMember member) {
+        if (findById(tenant, member.projectId()).isEmpty()) {
+            throw new IllegalArgumentException("project " + member.projectId() + " is not this tenant's");
+        }
         return members.values().stream()
                 .filter(m -> m.projectId().equals(member.projectId())
                         && m.userId().equals(member.userId()))
@@ -56,7 +95,7 @@ public class InMemoryProjectRepository implements ProjectRepository {
     @Override
     public List<ProjectMember> findMembers(TenantContext tenant, UUID projectId) {
         return members.values().stream()
-                .filter(m -> m.projectId().equals(projectId))
+                .filter(m -> m.projectId().equals(projectId) && findById(tenant, projectId).isPresent())
                 .toList();
     }
 

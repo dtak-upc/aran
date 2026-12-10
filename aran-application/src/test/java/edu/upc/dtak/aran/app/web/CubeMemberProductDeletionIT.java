@@ -1,17 +1,14 @@
 package edu.upc.dtak.aran.app.web;
 
 import edu.upc.dtak.aran.app.BaseIntegrationTest;
-import edu.upc.dtak.aran.app.JwtTestHelper;
+import edu.upc.dtak.aran.app.testsupport.TenantSeeder;
 import edu.upc.dtak.aran.core.domain.DataProduct;
 import edu.upc.dtak.aran.core.domain.DataProductRepository;
 import edu.upc.dtak.aran.core.domain.GraphVersion;
 import edu.upc.dtak.aran.core.domain.GraphVersionPort;
 import edu.upc.dtak.aran.core.domain.LicensePlan;
-import edu.upc.dtak.aran.core.domain.Membership;
-import edu.upc.dtak.aran.core.domain.Tenant;
 import edu.upc.dtak.aran.core.domain.TenantRepository;
 import edu.upc.dtak.aran.core.domain.TenantRole;
-import edu.upc.dtak.aran.core.domain.User;
 import edu.upc.dtak.aran.core.domain.UserRepository;
 import edu.upc.dtak.aran.core.domain.cube.CubeRecord;
 import edu.upc.dtak.aran.core.domain.cube.CubeRepository;
@@ -54,16 +51,11 @@ class CubeMemberProductDeletionIT extends BaseIntegrationTest {
     @Test
     @DisplayName("DELETE of a member product is a 400 naming the cube; DELETE of the cube removes it")
     void member_product_is_refused_until_its_cube_is_gone() throws Exception {
-        String suffix = UUID.randomUUID().toString().substring(0, 8);
-        UUID tenantId = UUID.randomUUID();
-        tenants.save(new Tenant(tenantId, "cubes-" + suffix, "Cubes " + suffix, Instant.now()));
-        licenseAdmin.issueInitialLicense(tenantId, LicensePlan.PRO);
-        String ownerSubject = "cube-owner-" + suffix;
-        User owner = users.save(new User(UUID.randomUUID(), ownerSubject,
-                ownerSubject + "@example.com", "Owner", Instant.now()));
-        tenants.saveMembership(new Membership(
-                UUID.randomUUID(), owner.id(), tenantId, TenantRole.OWNER, Instant.now()));
-        var asOwner = JwtTestHelper.subject(ownerSubject, tenantId);
+        TenantSeeder seeder = new TenantSeeder(tenants, users, licenseAdmin);
+        TenantSeeder.Seeded seeded = seeder.tenant("cubes", "Cubes", LicensePlan.PRO);
+        UUID tenantId = seeded.tenantId();
+        String suffix = seeded.suffix();
+        var asOwner = seeder.member(tenantId, "cube-owner-" + suffix, "Owner", TenantRole.OWNER).as();
 
         String projectBody = mockMvc.perform(post("/api/projects").with(asOwner)
                         .contentType(MediaType.APPLICATION_JSON)
@@ -72,9 +64,9 @@ class CubeMemberProductDeletionIT extends BaseIntegrationTest {
                 .andReturn().getResponse().getContentAsString();
         UUID project = UUID.fromString(com.jayway.jsonpath.JsonPath.read(projectBody, "$.id"));
 
-        TenantContext tenant = new TenantContext(tenantId.toString());
+        TenantContext tenant = seeded.context();
         GraphVersion version = graphVersions.save(tenant, new GraphVersion(
-                UUID.randomUUID(), tenantId, 1, "ACTIVE", Instant.now(), null, null, null));
+                UUID.randomUUID(), tenantId, project, 1, "ACTIVE", Instant.now(), null, null, null));
         DataProduct fact = products.save(tenant, DataProduct.draft(
                 UUID.randomUUID(), tenantId, project, "sales_fact", "", "SELECT S.a FROM S",
                 version.id(), null, Instant.now()));

@@ -2,10 +2,9 @@ import { describe, expect, it } from 'vitest'
 import { matchCommands, paletteCommands, shortcutLabel } from './commandPalette'
 
 /**
- * The ⌘K palette is navigation-only (UI audit J8-F17: object search is Tier C). What this pins is
- * that it answers the words people type for a destination — "users", "tokens", "licence"
- * found nothing (J7-F20) — and that the pill advertising it says what it does and the shortcut
- * this machine uses.
+ * The ⌘K palette's pages (objects are paletteSearch.test.ts's). What this pins is that it answers
+ * the words people type for a destination — "users", "tokens", "licence" found nothing (J7-F20) —
+ * and the shortcut this machine uses.
  */
 describe('palette destinations (J7-F20)', () => {
   it.each(['users', 'people', 'members', 'invite', 'licence', 'license', 'tokens'])(

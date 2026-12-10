@@ -13,15 +13,35 @@ import { test, specUser } from '../fixtures';
 test.use(specUser('ui1'));
 test.describe.configure({ mode: 'serial' });
 
-test('the app defaults to the light theme for a fresh browser', async ({ page }) => {
-  // theme.ts + the index.html first-paint script both default to 'light' now
-  // (Field Notes is the system's face; Graphite is the toggle). The storageState
-  // this spec runs under carries no aran.ui.mode key, so this is the fresh path.
+test('the app defaults to the light theme for a fresh browser with a light OS', async ({ page }) => {
+  // With no saved choice, theme.ts and the index.html first-paint script follow the OS's
+  // prefers-color-scheme (UI audit J8-F20, C4) — light for a light OS (Field Notes is the system's
+  // face; Graphite is the dark one). Pinned here rather than left to Playwright's default, so a
+  // `colorScheme: 'dark'` in the config fails for a reason this test states. The storageState this
+  // spec runs under carries no aran.ui.theme key (nor the pre-C4 aran.ui.mode), so this is the
+  // fresh path. The dark-OS case is e2e/demo/c4-navigation.spec.ts's.
+  await page.emulateMedia({ colorScheme: 'light' });
   await page.goto('/dashboard');
   await expect(page.getByTestId('app-shell')).toBeVisible();
   const classes = await page.evaluate(() => document.documentElement.className);
   expect(classes).toContain('light');
   expect(classes).not.toContain('dark');
+});
+
+test('the sign-in page wears the same skin: light for a light OS, and its switch is the one theme store (C6)', async ({ browser }) => {
+  // The front door used to write <html> and localStorage itself (J8-F20); it shares lib/theme.ts now,
+  // so what the switch chooses here is what the workspace shows after signing in.
+  const context = await browser.newContext({ storageState: undefined, colorScheme: 'light' });
+  const page = await context.newPage();
+  await page.goto('/');
+  await expect(page.getByTestId('login-submit')).toBeVisible();
+  await expect(page.locator('html')).toHaveClass(/light/);
+  await page.getByRole('button', { name: 'Switch to dark mode' }).click();
+  await expect(page.locator('html')).toHaveClass(/dark/);
+  await page.reload();
+  await expect(page.getByTestId('login-submit')).toBeVisible();
+  await expect(page.locator('html')).toHaveClass(/dark/);
+  await context.close();
 });
 
 test('an empty workspace lands on the guided start, and its one CTA creates a project', async ({
@@ -33,7 +53,8 @@ test('an empty workspace lands on the guided start, and its one CTA creates a pr
   // do. It used to be "Register a repository", which ended in "Create a project first"
   // (UI audit J1-F2).
   await expect(page.getByTestId('dashboard-getting-started')).toBeVisible();
-  await page.getByRole('button', { name: 'Create a project' }).click();
+  // Scoped to the guided start: the empty Projects table below it has a button of the same name.
+  await page.getByTestId('dashboard-getting-started').getByRole('button', { name: 'Create project' }).click();
   await page.waitForURL(/\/projects$/);
   // The step lands in the create dialog, not merely on the list.
   await expect(page.getByTestId('projects-name-input')).toBeVisible();
@@ -93,6 +114,23 @@ test('bootstrapping one source lights up the project breadcrumb and the Alignmen
   await expect(page.getByTestId('align-stepper')).toContainText('Promote');
 });
 
+test('the command palette finds a dataset by name and opens its page (J8-F17, C4)', async ({ page }) => {
+  // The palette searched pages only until Tier C: "acm" or "IPaper" answered "no matches". It now
+  // reads the tenant's datasets, classes, products, repositories, projects and worksheets.
+  await page.goto('/dashboard');
+  await expect(page.getByTestId('app-shell')).toBeVisible();
+  await page.getByTestId('topbar-command-button').click();
+  await page.getByTestId('command-palette-input').fill('papers');
+  const hit = page.getByTestId('palette-dataset-papers');
+  await expect(hit).toBeVisible();
+  await hit.click();
+  await page.waitForURL(/\/datasets\/[0-9a-f-]{36}$/);
+  await expect(page.getByTestId('dataset-detail-name')).toHaveText('papers');
+  // The crumb names the dataset, never its id, and links back to the list.
+  await expect(page.getByTestId('topbar-crumbs')).toContainText('papers');
+  await expect(page.getByTestId('topbar-crumbs').getByRole('link', { name: 'Datasets' })).toBeVisible();
+});
+
 test('the dataset detail is a routed page: URL on open, survives reload, back returns, bad id says so', async ({
   page,
   datasets,
@@ -120,4 +158,27 @@ test('the dataset detail is a routed page: URL on open, survives reload, back re
   await expect(page.getByText('Dataset not found')).toBeVisible();
   await page.getByRole('button', { name: '← back to datasets' }).click();
   await page.waitForURL(/\/datasets$/);
+});
+
+test('a dataset delete asks in the page, names the model it is enrolled in, and wants its name (J8-F14)', async ({
+  page,
+  datasets,
+}) => {
+  // Deletes used window.confirm, which Playwright dismisses, so no spec covered one. The tiered
+  // ConfirmDialog (C4) is an in-page alertdialog whose impact list is checked while it is open.
+  await datasets.goto();
+  await page.getByTestId('datasets-delete-papers').click();
+  const dialog = page.getByTestId('dataset-delete');
+  await expect(dialog).toBeVisible();
+  const impact = dialog.getByTestId('dataset-delete-impact');
+  await expect(impact).toHaveAttribute('data-state', 'ready', { timeout: 30_000 });
+  // bootstrapSources enrolled it in ui1-proj's model, so the delete reaches that model.
+  await expect(impact).toContainText('Integration models it is enrolled in');
+  await expect(impact).toContainText('ui1-proj');
+  await expect(dialog.getByTestId('dataset-delete-typed')).toBeVisible();
+  await expect(dialog.getByTestId('dataset-delete-confirm')).toBeDisabled();
+  // Cancel keeps it.
+  await dialog.getByTestId('dataset-delete-cancel').click();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByTestId('datasets-row-papers')).toBeVisible();
 });

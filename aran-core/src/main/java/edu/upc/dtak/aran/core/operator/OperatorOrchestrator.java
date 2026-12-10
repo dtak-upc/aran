@@ -6,6 +6,9 @@ import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import edu.upc.dtak.aran.core.service.DependencyUnavailableException;
+import edu.upc.dtak.aran.core.service.UserFacingError;
+import edu.upc.dtak.aran.core.util.RequestTrace;
 import java.util.Optional;
 import org.jspecify.annotations.NullMarked;
 import org.slf4j.Logger;
@@ -19,7 +22,7 @@ import org.springframework.stereotype.Service;
  * <ul>
  *   <li>Resolving operators at compile-time via Spring DI;</li>
  *   <li>Isolating tenant boundaries during the call;</li>
- *   <li>Catching unexpected execution exceptions to safeguard the web boundary.</li>
+ *   <li>Turning an operator's exception into a failure a client may read ({@link UserFacingError}).</li>
  * </ul>
  */
 @Service
@@ -68,11 +71,21 @@ public class OperatorOrchestrator {
         try {
             return TenantContextHolder.callWith(tenant, () -> op.execute(request, progress));
         } catch (Exception ex) {
-            log.error("Operator '{}' failed unexpectedly for tenant '{}'",
-                    operatorId, tenant.value(), ex);
-            return OperatorResult.failure(
-                    "OPERATOR_EXECUTION_FAILURE",
-                    Optional.ofNullable(ex.getMessage()).orElse("Unexpected error occurred"));
+            UserFacingError error = UserFacingError.of(ex);
+            DependencyUnavailableException outage = DependencyUnavailableException.findIn(ex);
+            if (outage != null) {
+                // An outage is the neighbour's, not the operator's: no ERROR trace. The log keeps
+                // the adapter's text, which names the address the caller must not see.
+                log.warn("Operator '{}': {} unavailable: {}", operatorId, outage.component(), outage.getMessage());
+            } else if (error.isServerFault()) {
+                // The caller reads only the reference; the exception itself is here, under it.
+                log.error("Operator '{}' failed unexpectedly for tenant '{}' (reference {})",
+                        operatorId, tenant.value(), RequestTrace.correlationId(), ex);
+            } else {
+                log.info("Operator '{}' refused for tenant '{}': {} {}",
+                        operatorId, tenant.value(), error.code(), error.message());
+            }
+            return error.toFailure();
         }
     }
 

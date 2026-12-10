@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
 import edu.upc.dtak.aran.core.domain.ColumnProfile;
+import edu.upc.dtak.aran.core.domain.ColumnProfiles;
 import edu.upc.dtak.aran.core.domain.Dataset;
 import edu.upc.dtak.aran.core.domain.DatasetRepository;
 import edu.upc.dtak.aran.core.operator.OperationSpec;
@@ -12,11 +13,13 @@ import edu.upc.dtak.aran.core.operator.OperatorRequest;
 import edu.upc.dtak.aran.core.operator.OperatorResult;
 import edu.upc.dtak.aran.core.source.Harvest;
 import edu.upc.dtak.aran.core.source.HarvestedColumnProfiles;
+import edu.upc.dtak.aran.core.util.RequestTrace;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.slf4j.MDC;
 
 import java.io.IOException;
 import java.io.OutputStream;
@@ -73,32 +76,22 @@ class JoinDiscoveryOperatorTest {
         }
     }
 
+    /** The measured string column every profile here starts from. */
+    private static ColumnProfiles profiled(UUID datasetId, String name) {
+        return ColumnProfiles.column(name).datasetId(datasetId).sourceType("string")
+                .cardinality(20).entropy(3.0).uniqueness(1.0)
+                .frequencyAvg(1).frequencyMin(1).frequencyMax(1)
+                .lenMaxWord(10).lenMinWord(3).lenAvgWord(6)
+                .numberWords(1).wordsCntMax(1).wordsCntMin(1).wordsCntAvg(1);
+    }
+
     private static ColumnProfile column(UUID datasetId, String name, boolean empty) {
-        return new ColumnProfile(
-                UUID.randomUUID(), datasetId, name, 0, "string",
-                20, 3.0, 1.0, 0.0,
-                1, 1, 1, 0, 0,
-                0, 0, 0, 0,
-                10, 3, 6,
-                1, 1, 1, 1, 0,
-                null, null,
-                empty, false,
-                List.of(), List.of());
+        return profiled(datasetId, name).isEmpty(empty).build();
     }
 
     /** Same profile, but on a non-SNAPSHOT generation (Phase 3B WRAPPER_OUTPUT / Phase 4B HARVESTED). */
     private static ColumnProfile column(UUID datasetId, String name, String subject, @Nullable String classIri) {
-        return new ColumnProfile(
-                UUID.randomUUID(), datasetId, name, 0, "string",
-                20, 3.0, 1.0, 0.0,
-                1, 1, 1, 0, 0,
-                0, 0, 0, 0,
-                10, 3, 6,
-                1, 1, 1, 1, 0,
-                null, null,
-                false, false,
-                List.of(), List.of(),
-                subject, classIri);
+        return profiled(datasetId, name).subject(subject).classIri(classIri).build();
     }
 
     @Test
@@ -198,31 +191,10 @@ class JoinDiscoveryOperatorTest {
     void shipsEachColumnsValueHashSampleToFreyja() throws Exception {
         UUID idA = UUID.randomUUID();
         UUID idB = UUID.randomUUID();
-        ColumnProfile base = column(idA, "customer_id", false);
-        ColumnProfile sampledA = new ColumnProfile(
-                base.id(), idA, "customer_id", 0, "string",
-                20, 3.0, 1.0, 0.0,
-                1, 1, 1, 0, 0,
-                0, 0, 0, 0,
-                10, 3, 6,
-                1, 1, 1, 1, 0,
-                null, null,
-                false, false,
-                List.of(), List.of(),
-                ColumnProfile.SUBJECT_SNAPSHOT, null,
-                List.of("00411460f7c92d21", "006f52e9102a8d3b"));
-        ColumnProfile sampledB = new ColumnProfile(
-                UUID.randomUUID(), idB, "id", 0, "string",
-                20, 3.0, 1.0, 0.0,
-                1, 1, 1, 0, 0,
-                0, 0, 0, 0,
-                10, 3, 6,
-                1, 1, 1, 1, 0,
-                null, null,
-                false, false,
-                List.of(), List.of(),
-                ColumnProfile.SUBJECT_SNAPSHOT, null,
-                List.of("00411460f7c92d21", "00ac8ed3b4327bdd"));
+        ColumnProfile sampledA = profiled(idA, "customer_id")
+                .valueHashSample(List.of("00411460f7c92d21", "006f52e9102a8d3b")).build();
+        ColumnProfile sampledB = profiled(idB, "id")
+                .valueHashSample(List.of("00411460f7c92d21", "00ac8ed3b4327bdd")).build();
         when(datasetRepository.findById(any(), eq(idA))).thenReturn(Optional.of(
                 new Dataset(idA, UUID.randomUUID(), "orders.csv", "d", "snap-a", List.of(sampledA))));
         when(datasetRepository.findById(any(), eq(idB))).thenReturn(Optional.of(
@@ -613,16 +585,7 @@ class JoinDiscoveryOperatorTest {
 
     private static ColumnProfile measured(UUID datasetId, String name, String type, long distinct,
                                           double uniqueness) {
-        return new ColumnProfile(
-                UUID.randomUUID(), datasetId, name, 0, type,
-                distinct, 3.0, uniqueness, 0.0,
-                1, 1, 1, 0, 0,
-                0, 0, 0, 0,
-                10, 3, 6,
-                1, 1, 1, 1, 0,
-                null, null,
-                false, false,
-                List.of(), List.of());
+        return profiled(datasetId, name).sourceType(type).cardinality(distinct).uniqueness(uniqueness).build();
     }
 
     @Test
@@ -820,5 +783,40 @@ class JoinDiscoveryOperatorTest {
         assertThat(evidence).containsKey("containment");
         assertThat(evidence.get("containment")).isNull();
         assertThat(evidence.get("containmentOf")).isNull();
+    }
+
+    @Test
+    @DisplayName("both scoring calls carry the bound correlation id as X-Correlation-ID, and none when unbound")
+    void scoringCallsCarryTheCorrelationId() {
+        UUID idA = UUID.randomUUID();
+        UUID idB = UUID.randomUUID();
+        stubDatasets(idA, idB, List.of(column(idA, "venue_code", false)), List.of(column(idB, "rid", false)));
+        List<String> seen = Collections.synchronizedList(new ArrayList<>());
+        server.createContext("/operators/distance", ex -> {
+            try {
+                seen.add("distance=" + ex.getRequestHeaders().getFirst("X-Correlation-ID"));
+                respondJson(ex, """
+                    {"distances":[{"candidate_column":"rid","candidate_index":0,"metric_distances":{},"name_distance":3.0}]}
+                    """);
+            } catch (IOException e) { throw new RuntimeException(e); }
+        });
+        server.createContext("/operators/rank", ex -> {
+            try {
+                seen.add("rank=" + ex.getRequestHeaders().getFirst("X-Correlation-ID"));
+                respondJson(ex, "{\"ranking\":[]}");
+            } catch (IOException e) { throw new RuntimeException(e); }
+        });
+        OperatorRequest discover = new OperatorRequest(
+                "tenant-1", "discover", Map.of("datasetIdA", idA.toString(), "datasetIdB", idB.toString()));
+
+        MDC.put(RequestTrace.CORRELATION_ID_KEY, "corr-jd");
+        try {
+            operator.execute(discover);
+        } finally {
+            MDC.clear();
+        }
+        operator.execute(discover);
+
+        assertThat(seen).containsExactly("distance=corr-jd", "rank=corr-jd", "distance=null", "rank=null");
     }
 }

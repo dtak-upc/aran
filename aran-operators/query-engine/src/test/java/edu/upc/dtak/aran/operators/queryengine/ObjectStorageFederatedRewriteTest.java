@@ -1,19 +1,18 @@
 package edu.upc.dtak.aran.operators.queryengine;
 
+import edu.upc.dtak.aran.core.testing.TestProjects;
+
+import static edu.upc.dtak.aran.operators.queryengine.QueryEngineFixtures.TENANT;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import edu.upc.dtak.aran.core.domain.DataProductRepository;
 import edu.upc.dtak.aran.core.domain.DataRepository;
 import edu.upc.dtak.aran.core.domain.DataRepositoryRepository;
 import edu.upc.dtak.aran.core.domain.Dataset;
 import edu.upc.dtak.aran.core.domain.DatasetRepository;
-import edu.upc.dtak.aran.core.domain.GraphStore;
-import edu.upc.dtak.aran.core.domain.IntegrationModelRepository;
 import edu.upc.dtak.aran.core.domain.LakeClient;
 import edu.upc.dtak.aran.core.domain.ObjectStorageRepository;
 import edu.upc.dtak.aran.core.operator.OperatorRequest;
@@ -37,7 +36,6 @@ import org.junit.jupiter.api.Test;
 @DisplayName("rewrite-oql over federated object storage — FEDERATED annotation, zero credential leak")
 class ObjectStorageFederatedRewriteTest {
 
-    private static final String TENANT = "11111111-1111-1111-1111-111111111111";
     private static final String NS = "http://www.essi.upc.edu/DTIM/NextiaDI/";
     private static final String PEOPLE = NS + "integration/People";
     private static final String P_ID = NS + "integration/id";
@@ -52,10 +50,8 @@ class ObjectStorageFederatedRewriteTest {
     private final LakeClient lake = mock(LakeClient.class);
 
     private QueryEngineOperator operator() {
-        return new QueryEngineOperator(
-                mock(GraphStore.class), catalogOperator, lake, new ObjectMapper(),
-                mock(IntegrationModelRepository.class), datasetRepository, dataRepositoryRepository,
-                new SnapshotCache(lake, "", 0L), mock(DataProductRepository.class));
+        return QueryEngineFixtures.operator().catalogOperator(catalogOperator).lake(lake)
+                .datasets(datasetRepository).repositories(dataRepositoryRepository).build();
     }
 
     private static MappingCatalog peopleCatalog() {
@@ -69,14 +65,14 @@ class ObjectStorageFederatedRewriteTest {
     @Test
     @DisplayName("the plan annotates the source FEDERATED and never contains the secret key")
     void rewriteOqlAnnotatesFederatedWithoutLeaking() {
-        when(catalogOperator.getCatalog(any())).thenReturn(peopleCatalog());
+        when(catalogOperator.getCatalog(any(), any())).thenReturn(peopleCatalog());
         when(datasetRepository.findById(any(), eq(DS)))
                 .thenReturn(Optional.of(new Dataset(DS, REPO, "People", "")));
         DataRepository repo = new ObjectStorageRepository(REPO, UUID.randomUUID(), UUID.randomUUID(),
                 "lake", "", "MINIO", "http://minio:9000", "people-bucket", "AKID", SECRET, "us-east-1");
         when(dataRepositoryRepository.findById(any(), eq(REPO))).thenReturn(Optional.of(repo));
 
-        OperatorResult result = operator().execute(new OperatorRequest(TENANT, null, "rewrite-oql",
+        OperatorResult result = operator().execute(TestProjects.request(TENANT, null, "rewrite-oql",
                 Map.of("oql", "SELECT People.name FROM People")));
 
         assertThat(result.success()).as(String.valueOf(result.errorMessage())).isTrue();
@@ -93,12 +89,12 @@ class ObjectStorageFederatedRewriteTest {
     @Test
     @DisplayName("sanity: the emitted SQL names the integrated view, not an s3:// read")
     void rewriteOqlSqlHasNoReadExpression() {
-        when(catalogOperator.getCatalog(any())).thenReturn(peopleCatalog());
+        when(catalogOperator.getCatalog(any(), any())).thenReturn(peopleCatalog());
         // datasetRepository/dataRepositoryRepository are left as default (empty) mocks: the SQL is a
         // view-name translation that never carries the read expression — that lives only in the DDL
         // the executor builds at run time, never in the returned SQL.
 
-        OperatorResult result = operator().execute(new OperatorRequest(TENANT, null, "rewrite-oql",
+        OperatorResult result = operator().execute(TestProjects.request(TENANT, null, "rewrite-oql",
                 Map.of("oql", "SELECT People.name FROM People")));
 
         assertThat(result.success()).isTrue();

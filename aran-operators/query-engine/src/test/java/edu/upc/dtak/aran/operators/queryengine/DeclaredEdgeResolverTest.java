@@ -4,8 +4,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.spi.ILoggingEvent;
-import ch.qos.logback.core.read.ListAppender;
 import edu.upc.dtak.aran.core.domain.DeclaredForeignKey;
+import edu.upc.dtak.aran.core.testing.LogCapture;
 import edu.upc.dtak.aran.operators.queryengine.MappingCatalog.ReferentialEdge;
 import edu.upc.dtak.aran.operators.queryengine.MappingCatalog.Tier;
 import java.util.List;
@@ -18,7 +18,6 @@ import org.apache.jena.vocabulary.RDF;
 import org.apache.jena.vocabulary.RDFS;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
-import org.slf4j.LoggerFactory;
 
 /**
  * Phase 4B Task 3: {@link DeclaredEdgeResolver} maps a harvested {@link DeclaredForeignKey}
@@ -70,21 +69,6 @@ class DeclaredEdgeResolverTest {
     private static DeclaredForeignKey fk(UUID fromDs, List<String> fromCols, UUID toDs, List<String> toCols) {
         return new DeclaredForeignKey(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),
                 fromDs, fromCols, toDs, toCols);
-    }
-
-    private static List<ILoggingEvent> capturingWarnings(Runnable body) {
-        ch.qos.logback.classic.Logger logger =
-                (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(DeclaredEdgeResolver.class);
-        ListAppender<ILoggingEvent> captured = new ListAppender<>();
-        captured.start();
-        logger.addAppender(captured);
-        try {
-            body.run();
-        } finally {
-            logger.detachAppender(captured);
-            captured.stop();
-        }
-        return captured.list;
     }
 
     // ── the happy path ──────────────────────────────────────────────────────────
@@ -165,7 +149,7 @@ class DeclaredEdgeResolverTest {
         Map<String, Map<String, String>> rawToSrcProp =
                 Map.of(DEPARTMENTS_SRC_CLASS, Map.of("id", "http://ex/source/ds2/id"));
 
-        List<ILoggingEvent> warnings = capturingWarnings(() -> {
+        List<ILoggingEvent> warnings = LogCapture.capture(DeclaredEdgeResolver.class, () -> {
             List<ReferentialEdge> edges = DeclaredEdgeResolver.resolve(active,
                     List.of(fk(unknownDataset, List.of("dept_id"), DEPARTMENTS_DATASET, List.of("id"))),
                     srcClassByDatasetId(), rawToSrcProp);
@@ -192,7 +176,7 @@ class DeclaredEdgeResolverTest {
                 EMPLOYEES_SRC_CLASS, Map.of("dept_id", "http://ex/source/ds1/deptId"),
                 DEPARTMENTS_SRC_CLASS, Map.of("id", "http://ex/source/ds2/id"));
 
-        List<ILoggingEvent> warnings = capturingWarnings(() -> {
+        List<ILoggingEvent> warnings = LogCapture.capture(DeclaredEdgeResolver.class, () -> {
             List<ReferentialEdge> edges = DeclaredEdgeResolver.resolve(active,
                     List.of(fk(EMPLOYEES_DATASET, List.of("dept_id"), DEPARTMENTS_DATASET, List.of("id"))),
                     srcClassByDatasetId(), rawToSrcProp);
@@ -214,7 +198,7 @@ class DeclaredEdgeResolverTest {
                 EMPLOYEES_SRC_CLASS, Map.of(),
                 DEPARTMENTS_SRC_CLASS, Map.of("id", "http://ex/source/ds2/id"));
 
-        List<ILoggingEvent> warnings = capturingWarnings(() -> {
+        List<ILoggingEvent> warnings = LogCapture.capture(DeclaredEdgeResolver.class, () -> {
             List<ReferentialEdge> edges = DeclaredEdgeResolver.resolve(active,
                     List.of(fk(EMPLOYEES_DATASET, List.of("dept_id"), DEPARTMENTS_DATASET, List.of("id"))),
                     srcClassByDatasetId(), rawToSrcProp);

@@ -37,7 +37,7 @@ import lombok.Setter;
 @Setter
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
 @AllArgsConstructor
-public class MembershipEntity {
+public class MembershipEntity implements TenantOwned {
 
     @Id
     @Column(nullable = false, updatable = false)

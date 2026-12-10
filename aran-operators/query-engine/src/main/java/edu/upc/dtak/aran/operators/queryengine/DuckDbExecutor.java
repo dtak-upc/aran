@@ -1,6 +1,7 @@
 package edu.upc.dtak.aran.operators.queryengine;
 
 import edu.upc.dtak.aran.core.source.FederatedScan;
+import edu.upc.dtak.aran.core.source.SnapshotFormats;
 import edu.upc.dtak.aran.core.util.ConstraintRewriter;
 import edu.upc.dtak.aran.core.util.DuckDbSession;
 import edu.upc.dtak.aran.core.util.Names;
@@ -13,14 +14,20 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
+import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 @NullMarked
@@ -123,11 +130,11 @@ public final class DuckDbExecutor implements AutoCloseable {
     }
 
     /**
-     * The credential-bearing setup to run before the query — {@code httpfs} plus one
-     * {@code CREATE SECRET} per object-storage repository this query touches. Populated by the
-     * resolver as it resolves each dataset (the same object it appends its temp files to), so it is
-     * complete by the time {@link #prepare()} builds the DDL and applies it. Call before
-     * {@code prepare()}; a query touching no object storage needs it not at all.
+     * The credential-bearing setup to run before the query — {@code httpfs} and a
+     * {@code CREATE SECRET} per object store or HTTP location this query reads, and a secret plus
+     * read-only {@code ATTACH} per live relational source. Populated by the resolver as it resolves
+     * each dataset, so it is complete by the time {@link #prepare()} builds the DDL and applies it.
+     * Call before {@code prepare()}; a query that reads only lake copies needs it not at all.
      *
      * <p>The statements it runs are never logged — see {@link ConnectionSetup}.
      */
@@ -166,15 +173,13 @@ public final class DuckDbExecutor implements AutoCloseable {
 
         Set<String> required = new java.util.LinkedHashSet<>();
         for (MappingCatalog.IntegratedClass cls : catalog.classes().values()) {
-            String classHash = Names.sqlName(cls.iri());
             List<String> names = new ArrayList<>(List.of(
-                    "int_" + classHash, "q_" + classHash));
+                    ViewNames.intView(cls.iri()), ViewNames.quarantineView(cls.iri())));
             names.addAll(aliasesByClass.getOrDefault(cls.iri(), List.of()));
             for (MappingCatalog.SourceView source : cls.sources()) {
-                String dsHash = Names.sqlName(source.datasetId());
-                names.add("u_" + dsHash + "_" + classHash);
-                names.add("w_" + dsHash + "_" + classHash);
-                names.add("src_" + dsHash);
+                names.add(ViewNames.unionMember(source.datasetId(), cls.iri()));
+                names.add(ViewNames.wrapperView(source.datasetId(), cls.iri()));
+                names.add(ViewNames.srcView(source.datasetId()));
             }
             for (String name : names) {
                 if (java.util.regex.Pattern.compile("\\b" + java.util.regex.Pattern.quote(name) + "\\b")
@@ -207,41 +212,28 @@ public final class DuckDbExecutor implements AutoCloseable {
     }
 
     /**
-     * Does this DDL reach the network — a remote database via a scanner, or an object store via
-     * httpfs? Read by two callers that must agree: the one that installs the scanner extensions,
-     * and {@link #lockDown}, which cannot confine a query that needs the network. Package-private so
-     * the agreement is testable without a live extension download.
+     * Does this read reach a live source — a remote database through a scanner or an attached
+     * catalog, an object store over httpfs, or an Iceberg table? A live read's rows change under
+     * it, so the wrapper-output cache never freezes one ({@link #applyWrapperOutputCache}).
+     * Package-private so that rule is testable without a live extension download.
      *
-     * <p>Why it is decided from the DDL rather than up front: those scanners live in DuckDB
-     * extensions that {@code INSTALL} fetches over the network on first use. Installing them
-     * unconditionally made every query — including the overwhelming majority that only read local
-     * snapshot files — depend on DuckDB's extension CDN being reachable, and made a cold container
-     * fail its first query outright.
-     *
-     * <p>Four signals, all "external access is in play, so {@code enable_external_access=false}
-     * would cut the query off, not just confine it":
+     * <p>Four signals:
      * <ul>
      *   <li>{@code postgres_scan} — the table-function form of a Postgres read. No engine emits
      *       it any more (Postgres reads an attached catalog, below, so no view body carries its
-     *       DSN); it stays a signal because reading it as local would lock a live read out.</li>
+     *       DSN); it stays a signal so that form can never be mistaken for a local read.</li>
      *   <li>{@link FederatedScan#ATTACH_ALIAS_PREFIX} — a table of an attached Postgres, MySQL or
      *       MariaDB catalog. No function name marks that read, so the reserved alias does;
      *       {@code WrapperSqlValidator} refuses it in every screened statement, so only the
      *       resolver can emit it.</li>
      *   <li>{@code s3://} — an object-storage read over httpfs ({@code read_parquet('s3://…')} and
-     *       friends), emitted only by the query-engine resolver's object-storage branch. The
-     *       secret that authenticates it is created separately on the connection (never in this
-     *       DDL); this predicate only decides that the lockdown must be skipped.</li>
+     *       friends), emitted only by the query-engine resolver's object-storage branch.</li>
      *   <li>{@code iceberg_scan} — a live Iceberg table.</li>
      * </ul>
      *
      * <p>Like the {@code *_scan} signals this is a substring test, so a wrapper that put the literal
-     * text {@code s3://} in a projection would also trip it — but a wrapper cannot <em>call</em> a
-     * reader ({@code WrapperSqlValidator} forbids {@code read_*} and a string literal in table
-     * position), so the worst a crafted literal buys is losing the defence-in-depth lockdown on a
-     * query whose reads are still confined to local snapshots by the resolver. The SQL screen, not
-     * this predicate, is the fail-closed gate. This is the same accepted property the {@code *_scan}
-     * substrings already carried.
+     * text {@code s3://} in a projection would also trip it; the caller therefore reads only the
+     * resolver's own read expression, never a wrapper's text.
      */
     static boolean isFederated(List<String> ddl) {
         for (String statement : ddl) {
@@ -256,10 +248,10 @@ public final class DuckDbExecutor implements AutoCloseable {
 
     // Package-private so ProductSqlExecutor can install the same scanner extensions before a
     // virtual product's graph-tier src_ view over a federated source binds — one copy of the
-    // INSTALL/LOAD decision, not two that can drift. An attached MySQL catalog is not here: its
-    // extension load is part of its own setup (ConnectionSetup.addAttachedCatalog), which must
-    // run before its src_ view can bind at all.
-    static void ensureFederationExtensions(Statement stmt, List<String> ddl) throws Exception {
+    // INSTALL/LOAD decision, not two that can drift. An attached Postgres, MySQL or MariaDB
+    // catalog is not here: its extension load is part of its own setup
+    // (ConnectionSetup.addAttachedCatalog), which must run before its src_ view can bind at all.
+    static void ensureFederationExtensions(Statement stmt, List<String> ddl) throws SQLException {
         boolean needsPostgres = false;
         boolean needsIceberg = false;
         for (String statement : ddl) {
@@ -326,31 +318,196 @@ public final class DuckDbExecutor implements AutoCloseable {
         return this;
     }
 
+    private @Nullable CacheLeases cacheLeases;
+
+    /**
+     * Lease each cached file this executor binds to the query holding {@code leases}, so
+     * eviction leaves it alone until the query ends. Without it a bound file can be evicted
+     * between prepare and run.
+     */
+    public DuckDbExecutor withCacheLeases(@Nullable CacheLeases leases) {
+        this.cacheLeases = leases;
+        return this;
+    }
+
+    private @Nullable String maxTempDirectorySize;
+
+    /**
+     * Cap what this connection may spill to its temporary directory, in DuckDB's size syntax
+     * ({@code 10GiB}). Call before {@link #prepare()}, which sets it ahead of the lockdown: once
+     * the configuration is locked no {@code SET} is accepted.
+     */
+    public DuckDbExecutor withMaxTempDirectorySize(@Nullable String size) {
+        this.maxTempDirectorySize = size;
+        return this;
+    }
+
+    /**
+     * The statement that caps a session's spill. The cap is per session, because each session
+     * spills to a directory of its own ({@code DuckDbSession}); without it one query sorting or
+     * joining more than fits in memory could fill the disk every other query and the lake share.
+     */
+    static String maxTempDirectorySizeStatement(String size) {
+        return "SET max_temp_directory_size='" + Names.sqlLiteral(size) + "'";
+    }
+
+    /**
+     * The wall-clock ceiling on {@link #prepare()}, or {@code null} for none. Defaults to the
+     * interactive ceiling {@link #run} applies.
+     */
+    private @Nullable Duration prepareCeiling = Duration.ofSeconds(DEFAULT_QUERY_TIMEOUT_SECONDS);
+
+    /**
+     * Bound {@link #prepare()} by {@code ceiling}; {@code null} lifts the bound, for the data
+     * product build, a tracked background job. Call before {@code prepare()}.
+     */
+    public DuckDbExecutor withPrepareCeiling(@Nullable Duration ceiling) {
+        this.prepareCeiling = ceiling;
+        return this;
+    }
+
+    /**
+     * Binds the views a statement reads, within {@link #withPrepareCeiling the prepare ceiling}.
+     *
+     * <p>Binding is not free: an attachment connects to a live source, a view over a remote file
+     * reads its footer, a cache fill runs a whole wrapper. Without a ceiling here a slow source
+     * held the request thread before the query's own timeout had even started.
+     *
+     * @throws QueryTimeoutException when the ceiling stopped it
+     */
+    @SuppressWarnings("try") // the watchdog resource is there to be closed before stmt is
     public void prepare() {
-        try (Statement stmt = conn.createStatement()) {
+        PrepareWatchdog watchdog = new PrepareWatchdog(prepareCeiling);
+        try (Statement stmt = conn.createStatement();
+             PrepareWatchdog ignored = watchdog.watching(stmt)) {
+            if (maxTempDirectorySize != null) {
+                stmt.execute(maxTempDirectorySizeStatement(maxTempDirectorySize));
+            }
             // Build the DDL first: resolving each dataset is what fills connectionSetup (an s3://
             // read expression for an object-storage source, and its CREATE SECRET registered as a
             // side effect), so it is complete by the time we apply it below.
             List<String> ddl = buildDdl(catalog, snapshots, enforcedByClass, requiredClasses);
+            watchdog.check();
             ensureFederationExtensions(stmt, ddl);
             // httpfs + the per-repo S3 secrets, before any CREATE VIEW over read_parquet('s3://…')
             // binds — DuckDB may read the object's footer at view-creation time, which needs both.
             // ConnectionSetup never logs the secret-bearing statements it runs.
             if (connectionSetup != null) {
+                watchdog.check();
                 connectionSetup.applyTo(stmt);
             }
+            watchdog.check();
+            // The lockdown comes before the views bind: an Iceberg view reads its manifest list
+            // and every manifest while it binds, and the manifests name files no screen has seen,
+            // so a manifest on another host or on this machine's disk was fetched before the
+            // allowlist held. It also comes before the cache fill: a fill executes the wrapper's
+            // SQL, and on an unconfined connection a wrapper that slipped the screen would read
+            // any file or URL and have its rows cached and served. The fill only writes inside the
+            // tenant's cache directory, which the operator puts on the allowlist (queryFileRoots).
+            // Rebinding w_ after int_/u_/alias exist is safe: DuckDB views resolve names at query
+            // time, so every downstream view sees the rebound body.
+            lockDown(stmt);
+            if (connectionSetup != null) {
+                watchdog.check();
+                // Before any view binds: an iceberg_scan that cannot read a manifest while it binds
+                // aborts the process on this engine, where the check fails the statement.
+                connectionSetup.checkIcebergTables(stmt);
+            }
             for (String statement : ddl) {
+                watchdog.check();
                 stmt.execute(statement);
             }
-            // After the DDL (a fill reads through the just-bound src_/w_ views) and before the
-            // lockdown (a fill WRITES into the cache directory; afterwards the query only reads
-            // it, which the allowlist covers because the operator puts the cache root in
-            // queryFileRoots). Rebinding w_ after int_/u_/alias exist is safe: DuckDB views
-            // resolve names at query time, so every downstream view sees the rebound body.
-            applyWrapperOutputCache(stmt, ddl);
-            lockDown(stmt, ddl);
+            watchdog.check();
+            applyWrapperOutputCache(stmt, ddl, watchdog);
+            watchdog.check();
         } catch (Exception e) {
+            if (watchdog.expired()) {
+                if (e instanceof QueryTimeoutException timeout) {
+                    throw timeout;
+                }
+                // The user's message names only the phase; the statement's own error (a source's
+                // connect failure, say) is what tells an operator which source to look at.
+                log.warn("Preparing the sources stopped at its ceiling; the statement in progress"
+                        + " reported: {}", rootMessage(e));
+                throw QueryTimeoutException.preparing(watchdog.ceiling(), e);
+            }
             throw new RuntimeException("Failed to prepare DuckDB executor: " + rootMessage(e), e);
+        }
+    }
+
+    /**
+     * Cancels {@link #prepare()}'s statement once the ceiling has passed. One statement's
+     * {@code setQueryTimeout} would not do: prepare runs many statements, and each would get the
+     * whole ceiling again. Closed before the statement is, under the same lock as the cancel, so a
+     * late cancel can never reach the query that runs on this connection next.
+     */
+    private static final class PrepareWatchdog implements AutoCloseable {
+
+        private static final ScheduledThreadPoolExecutor TIMER = newTimer();
+
+        private final @Nullable Duration ceiling;
+        private @Nullable Statement stmt;
+        private @Nullable ScheduledFuture<?> pending;
+        private boolean closed;
+        private volatile boolean expired;
+
+        PrepareWatchdog(@Nullable Duration ceiling) {
+            this.ceiling = ceiling;
+        }
+
+        private static ScheduledThreadPoolExecutor newTimer() {
+            ScheduledThreadPoolExecutor timer = new ScheduledThreadPoolExecutor(1, r -> {
+                Thread t = new Thread(r, "aran-prepare-watchdog");
+                t.setDaemon(true);
+                return t;
+            });
+            timer.setRemoveOnCancelPolicy(true);
+            return timer;
+        }
+
+        synchronized PrepareWatchdog watching(Statement statement) {
+            this.stmt = statement;
+            if (ceiling != null) {
+                pending = TIMER.schedule(this::fire, ceiling.toNanos(), TimeUnit.NANOSECONDS);
+            }
+            return this;
+        }
+
+        private synchronized void fire() {
+            if (closed) {
+                return;
+            }
+            expired = true;
+            try {
+                if (stmt != null) {
+                    stmt.cancel();
+                }
+            } catch (SQLException e) {
+                log.debug("Cancelling a prepare past its ceiling failed", e);
+            }
+        }
+
+        boolean expired() {
+            return expired;
+        }
+
+        Duration ceiling() {
+            return Objects.requireNonNull(ceiling);
+        }
+
+        /** Stops between two statements, where a cancel reaches nothing. */
+        void check() {
+            if (expired) {
+                throw QueryTimeoutException.preparing(ceiling(), null);
+            }
+        }
+
+        @Override
+        public synchronized void close() {
+            closed = true;
+            if (pending != null) {
+                pending.cancel(false);
+            }
         }
     }
 
@@ -373,12 +530,15 @@ public final class DuckDbExecutor implements AutoCloseable {
      * the logical plan {@code explain} renders stays truthful; what changes is only the physical
      * source the {@code w_} name resolves to — documented in {@code WrapperOutputCache}.
      */
-    private void applyWrapperOutputCache(Statement stmt, List<String> ddl) {
+    private void applyWrapperOutputCache(Statement stmt, List<String> ddl,
+                                         PrepareWatchdog watchdog) {
         WrapperOutputCache cache = wrapperCache;
         if (cache == null || wrapperCacheSpecs.isEmpty()) {
             return;
         }
         for (Map.Entry<String, WrapperOutputCache.Spec> e : wrapperCacheSpecs.entrySet()) {
+            // Outside the try below, which swallows a fill's failure, the ceiling's included.
+            watchdog.check();
             String wView = e.getKey();
             WrapperOutputCache.Spec spec = e.getValue();
             try {
@@ -389,13 +549,13 @@ public final class DuckDbExecutor implements AutoCloseable {
                 if (isFederated(List.of(snapshots.resolveReadExpression(spec.datasetId())))) {
                     continue;
                 }
-                Optional<Path> cached = cache.get(spec.key());
+                Optional<Path> cached = cache.get(spec.key(), cacheLeases);
                 if (cached.isEmpty()) {
-                    cached = cache.fillFrom(spec.key(), stmt, fillSelect(wView, spec.sortColumns()));
+                    cached = cache.fillFrom(spec.key(), stmt, fillSelect(wView, spec.sortColumns()),
+                            cacheLeases);
                 }
                 if (cached.isPresent()) {
-                    stmt.execute(prefix + "SELECT * FROM read_parquet('"
-                            + Names.sqlLiteral(cached.get().toAbsolutePath().toString()) + "')");
+                    stmt.execute(prefix + "SELECT * FROM " + SnapshotFormats.readParquet(cached.get()));
                 }
             } catch (Exception ex) {
                 log.debug("Wrapper-output cache pass failed for {} — the logical wrapper view"
@@ -410,15 +570,34 @@ public final class DuckDbExecutor implements AutoCloseable {
             return "SELECT * FROM " + wrapperViewName;
         }
         String order = sortColumns.stream()
-                .map(c -> "\"" + c.replace("\"", "\"\"") + "\"")
+                .map(Names::sqlIdentifier)
                 .collect(Collectors.joining(", "));
         return "SELECT * FROM " + wrapperViewName + " ORDER BY " + order;
     }
 
     /**
      * Closes the connection's filesystem and network access to everything but
-     * {@link #allowedDirectories}, then locks the configuration so the statement about to run
-     * cannot reopen it.
+     * {@link #allowedDirectories} and the remote prefixes its sources registered on
+     * {@link #connectionSetup}, then locks the configuration so the statement about to run cannot
+     * reopen it. See {@link #lockDownFilesystem} for the sequence and what it was verified to do.
+     *
+     * <p>Runs after {@link #ensureFederationExtensions} and the connection setup, whose
+     * {@code INSTALL}/{@code LOAD}, secrets and {@code ATTACH} are refused once it has run, and
+     * before the views bind: an Iceberg view reads its metadata file, its manifest list and every
+     * manifest while it binds, and only the engine sees the paths inside the manifests.
+     */
+    private void lockDown(Statement stmt) throws SQLException {
+        if (allowedDirectories.isEmpty()) {
+            return;
+        }
+        lockDownFilesystem(stmt, allowedDirectories,
+                connectionSetup == null ? List.of() : connectionSetup.readPrefixes());
+    }
+
+    /**
+     * Confines the connection to {@code directories} and {@code remotePrefixes} and locks its
+     * configuration: the one sequence every SQL-accepting path of the engine runs before the
+     * statement it was given ({@code WrapperVerifier} and {@code ProductSqlExecutor} call it too).
      *
      * <p><b>The order is the whole trick, and it is not the order you would guess.</b>
      * {@code allowed_directories} on its own does nothing at all — verified against DuckDB
@@ -427,78 +606,67 @@ public final class DuckDbExecutor implements AutoCloseable {
      * {@code enable_external_access=false} has taken the filesystem away. Setting the allowlist
      * second would be worse than useless: it would look like a control and be none.
      *
-     * <p>The ordering was derived on 1.3.1 and still holds on the pinned 1.5.5:
-     * {@code DuckDbLockdownTest} exercises the end state — a read outside the allowlist fails and
-     * the configuration cannot be reopened — and passes on both. Re-run it on any engine bump;
-     * this is a security control whose behaviour is engine-defined, not ours.
-     *
-     * <p>Runs after the DDL for two reasons. The {@code INSTALL}/{@code LOAD} in
-     * {@link #ensureFederationExtensions} fetches over the network, which
-     * {@code enable_external_access=false} forbids; and the DDL is also what says whether this
-     * query federates at all.
-     *
-     * <p><b>A federated query cannot be locked down</b>, because {@code postgres_scan} and an
-     * attached MySQL catalog <em>are</em> external access — the setting that would confine the
-     * filesystem is the same one that reaches the remote database. Those queries keep the SQL
-     * screen as their only layer, which is what they had before. Deciding this from the DDL
-     * rather than up front is what keeps the ordinary local-snapshot query — the overwhelming
-     * majority — fully confined.
+     * <p><b>Remote reads are confined by the same list.</b> Verified on the pinned 1.5.5 with an
+     * Iceberg table served over HTTP and a fake S3 endpoint, each statement on a connection that
+     * had loaded {@code httpfs} and {@code iceberg} and then run this sequence:
+     * <ul>
+     *   <li>an entry {@code http://host:port/t/} admits {@code iceberg_scan} of a table whose
+     *       metadata, manifests and data are under it, and {@code read_parquet} of a file under
+     *       it; an {@code s3://bucket/t/} entry does the same for {@code s3://} (the read got as
+     *       far as dialling the endpoint), and the prefix is matched as written, so an
+     *       {@code s3a://} spelling of the same object is refused;</li>
+     *   <li>the same table with its data file under another path or host, a data file on the local
+     *       disk, a remote file outside every entry, {@code iceberg_scan} of a local metadata file
+     *       and {@code read_text('/etc/hostname')} each fail with "Permission Error: Cannot access
+     *       file … file system operations are disabled by configuration";</li>
+     *   <li>a table of a Postgres or MySQL catalog attached before the sequence still reads, as
+     *       does a view over it; a new {@code ATTACH} is refused. So a query over an attached
+     *       catalog is locked down like any other, which it was not before: the sequence was
+     *       skipped for every query with a live source;</li>
+     *   <li>the first remote read after the sequence fails with "Cannot access directory
+     *       ~/.duckdb/stored_secrets" unless something has started DuckDB's secret manager
+     *       before it: a {@code CREATE SECRET} does, and so does the {@code duckdb_secrets()}
+     *       read below, which this method runs for a connection that has no secret (an Iceberg
+     *       table over plain http). {@code SET allow_persistent_secrets=false} also works, but
+     *       DuckDB refuses it once a secret exists;</li>
+     *   <li>an https read through a CA file set before the sequence still verifies: the
+     *       certificate file is not read through DuckDB's filesystem;</li>
+     *   <li>{@code SET enable_external_access=true}, {@code SET allowed_directories=['/']} and
+     *       {@code RESET lock_configuration} are each refused afterwards;</li>
+     *   <li>a manifest that a table's manifest list places outside the entries is refused while
+     *       the view binds, which is why the callers lock down before they create views. But a
+     *       manifest {@code iceberg_scan} cannot read while it binds, refused or answering 404
+     *       alike, aborts the whole process on this engine, so every caller first reads the
+     *       manifests through {@code IcebergScanExpression.checkManifestsReadable}, which fails
+     *       the statement instead; its javadoc says what that leaves open.</li>
+     * </ul>
+     * {@code DuckDbLockdownTest} and {@code DuckDbRemoteLockdownTest} assert the end state; re-run
+     * them on any engine bump, because this is a security control whose behaviour is
+     * engine-defined, not ours. Two gaps in the remote half, verified the same way: the list is
+     * checked against the URL DuckDB is asked to open, and {@code httpfs} follows an HTTP
+     * redirect to any host without checking it again (no setting turns that off on 1.5.5, under
+     * either client implementation); and an entry is matched as written, so
+     * {@code http://host/t/../other} or its {@code %2e%2e} spelling is under {@code http://host/t/}
+     * and is read from wherever the server normalises it to. The outbound guard refuses a dot
+     * segment in every location Aran is given, but a path inside a manifest reaches only the
+     * engine. So a file under a table's prefix whose server redirects, or a manifest that names a
+     * dot segment, still reaches another path or host. One gap the list cannot close: {@code postgres_scan} with a
+     * connection string still connects after the sequence on 1.5.5, so the SQL screen's refusal of
+     * every {@code postgres_*} function stays the control for it.
      */
-    private void lockDown(Statement stmt, List<String> ddl) throws Exception {
-        if (allowedDirectories.isEmpty()) {
-            return;
+    static void lockDownFilesystem(Statement stmt, List<Path> directories, List<String> remotePrefixes)
+            throws SQLException {
+        if (!remotePrefixes.isEmpty()) {
+            stmt.execute("SELECT count(*) FROM duckdb_secrets()");
         }
-        // The federation signal must come from the RESOLVER's own source reads, never from the
-        // whole DDL: a per-class wrapper (w_ view) carries USER SQL spliced verbatim, so a wrapper
-        // that merely PROJECTS the literal 's3://x' — or the text 'postgres_scan' — would otherwise
-        // trip the federation substring test and drop the lockdown on a query that performs no
-        // external access at all (sec-audit F-QUERY-2). A wrapper cannot itself emit a real read
-        // (WrapperSqlValidator forbids read_*/*_scan/query()/replacement scans), so a federation
-        // substring in a w_ body is necessarily a literal, not a scan.
-        if (isFederated(resolverSourceReads(ddl))) {
-            log.debug("Federated scan in play — filesystem lockdown skipped for this query");
-            return;
+        List<String> entries = new ArrayList<>();
+        for (Path directory : directories) {
+            entries.add("'" + Names.sqlLiteral(directory.toAbsolutePath().toString()) + "'");
         }
-        lockDownFilesystem(stmt, allowedDirectories);
-    }
-
-    /**
-     * The resolver-emitted source reads only — the {@code CREATE OR REPLACE VIEW src_… AS SELECT *
-     * FROM <readExpr>} statements whose body is a raw read expression {@link SnapshotResolver}
-     * produced (a local snapshot read, a {@code postgres_scan}, an attached MySQL table, or an
-     * {@code s3://} httpfs read). These are the only statements that can perform real external
-     * access; every other statement {@link #buildDdl} emits is either user wrapper SQL ({@code w_})
-     * or an engine-generated projection ({@code int_}/{@code u_}/{@code q_}/alias), which
-     * {@link #isFederated} must not read for the lockdown decision.
-     */
-    static List<String> resolverSourceReads(List<String> ddl) {
-        List<String> out = new ArrayList<>();
-        for (String statement : ddl) {
-            if (statement.stripLeading().toUpperCase(Locale.ROOT)
-                    .startsWith("CREATE OR REPLACE VIEW SRC_")) {
-                out.add(statement);
-            }
+        for (String prefix : remotePrefixes) {
+            entries.add("'" + Names.sqlLiteral(prefix) + "'");
         }
-        return out;
-    }
-
-    /**
-     * The three-statement sequence, in the one order that actually restricts anything — see this
-     * method's former home in {@link #lockDown} for why the order is not the one you would guess
-     * ({@code allowed_directories} alone is an exemption list, not a restriction, until
-     * {@code enable_external_access=false} has taken the filesystem away first).
-     *
-     * <p>Package-private and reused by {@code QueryEngineOperator.verifyWrapper}'s own scratch
-     * connection, which needs the identical guarantee over a single ad-hoc {@code src_} view
-     * rather than a whole prepared catalog: one copy of the sequence, not two that can drift
-     * apart on the next DuckDB version bump. The caller decides whether to call this at all —
-     * see {@code verifyWrapper}'s own federated check, mirroring {@link #isFederated} here.
-     */
-    static void lockDownFilesystem(Statement stmt, List<Path> directories) throws Exception {
-        String dirs = directories.stream()
-                .map(p -> "'" + Names.sqlLiteral(p.toAbsolutePath().toString()) + "'")
-                .collect(Collectors.joining(", "));
-        stmt.execute("SET allowed_directories=[" + dirs + "]");
+        stmt.execute("SET allowed_directories=[" + String.join(", ", entries) + "]");
         stmt.execute("SET enable_external_access=false");
         stmt.execute("SET lock_configuration=true");
     }
@@ -524,16 +692,13 @@ public final class DuckDbExecutor implements AutoCloseable {
      * As {@link #buildDdl(MappingCatalog, SnapshotResolver)}, but each integrated class named
      * in {@code enforcedByClass} has its {@code int_} view filtered by the class's enforced
      * denial constraints ({@code WHERE (c1) AND (c2) …}) and gains a companion quarantine
-     * view {@code q_<Class>} holding exactly the rows the filter rejects
-     * ({@code WHERE NOT ((c1) AND …)}).
+     * view {@code q_<Class>} holding every row the filter does not keep
+     * ({@code WHERE ((c1) AND …) IS NOT TRUE}): a row the conjunction is FALSE or NULL on.
      *
      * <p>Constraint expressions are authored against the class's global-property <em>local
      * names</em> (what the workbench and catalog show); the {@code int_} view exposes columns
      * named by their full global-property IRI, so each bare identifier that matches a known
-     * local name is rewritten to the quoted IRI before it is spliced in. A NULL constraint
-     * column lands in neither view (SQL three-valued logic), matching normal {@code WHERE}
-     * semantics — the seeded reject in the M6 test is a concrete FALSE, so it moves cleanly to
-     * {@code q_}.
+     * local name is rewritten to the quoted IRI before it is spliced in.
      */
     public static List<String> buildDdl(MappingCatalog catalog, SnapshotResolver snapshots,
                                         Map<String, List<String>> enforcedByClass) {
@@ -559,17 +724,13 @@ public final class DuckDbExecutor implements AutoCloseable {
         // Sources-tier alias names, computed over the WHOLE catalog before any pruning —
         // SourceCatalog's collision suffixes depend on every claimant, so a pruned build must
         // not hand the same table a different name than an unpruned one.
-        Map<String, String> aliasByPair = new LinkedHashMap<>();
-        for (edu.upc.dtak.aran.core.domain.SourceCatalog.SourceTable t
-                : catalog.sourceCatalog().tables()) {
-            aliasByPair.put(pairKey(t.datasetId(), t.sourceClassIri()), t.sqlName());
-        }
+        edu.upc.dtak.aran.core.domain.SourceCatalog sourceCatalog = catalog.sourceCatalog();
         Map<String, String> backingClassByPair = aliasBackingClasses(catalog);
 
         // The JDBC tree lists the alias tables under a schema named `sources`, so clients write
         // `sources.acm` — which only resolves if that schema really exists. Found live by
         // JdbcRealClientIT (V28); same move ProductSqlExecutor makes for `products`.
-        boolean anyAlias = !aliasByPair.isEmpty()
+        boolean anyAlias = !sourceCatalog.tables().isEmpty()
                 && (requiredClasses == null
                         || backingClassByPair.values().stream().anyMatch(requiredClasses::contains));
         if (anyAlias) {
@@ -580,22 +741,27 @@ public final class DuckDbExecutor implements AutoCloseable {
             if (requiredClasses != null && !requiredClasses.contains(intClass.iri())) {
                 continue;
             }
-            String classHash = Names.sqlName(intClass.iri());
             List<String> wrapperViews = new ArrayList<>();
-            List<String> globalColumns = collectGlobalColumns(intClass);
+            List<String> globalColumns = intClass.globalColumns();
+            List<String> constraints = enforcedByClass.getOrDefault(intClass.iri(), List.of());
+            // Rewritten once per class and reused by every u_ member and by int_/q_. Built at its
+            // first use inside the source loop, as each member used to build its own, so a
+            // rewrite that throws still does so after the first source resolved, and never for a
+            // class with no sources (which gets no int_ view either).
+            String conjunction = null;
 
             for (MappingCatalog.SourceView srcView : intClass.sources()) {
                 String datasetId = srcView.datasetId();
-                String dsHash = Names.sqlName(datasetId);
 
                 // 1. src_<datasetId> view — the raw snapshot, read via the resolver.
+                String srcViewName = ViewNames.srcView(datasetId);
                 String readExpr = snapshots.resolveReadExpression(datasetId);
-                ddl.add("CREATE OR REPLACE VIEW src_" + dsHash + " AS SELECT * FROM " + readExpr);
+                ddl.add("CREATE OR REPLACE VIEW " + srcViewName + " AS SELECT * FROM " + readExpr);
 
                 // 2. w_<datasetId>_<classHash> view — the per-class wrapper SQL with the
                 //    ${SNAPSHOT} placeholder bound to the src_ view.
-                String wrapperViewName = "w_" + dsHash + "_" + classHash;
-                String sql = srcView.wrapperSql().replace("${SNAPSHOT}", "src_" + dsHash);
+                String wrapperViewName = ViewNames.wrapperView(datasetId, intClass.iri());
+                String sql = srcView.wrapperSql().replace("${SNAPSHOT}", srcViewName);
                 ddl.add("CREATE OR REPLACE VIEW " + wrapperViewName + " AS " + sql);
 
                 // 2b. Sources-tier alias: the SourceCatalog-named view a SQL author types.
@@ -607,13 +773,13 @@ public final class DuckDbExecutor implements AutoCloseable {
                 if (!srcView.srcClass().isEmpty()
                         && intClass.iri().equals(
                                 backingClassByPair.get(pairKey(datasetId, srcView.srcClass())))) {
-                    String aliasName = aliasByPair.get(pairKey(datasetId, srcView.srcClass()));
+                    var aliasTable = sourceCatalog.byRef(datasetId, srcView.srcClass());
                     String aliasProjection = aliasProjection(srcView);
-                    if (aliasName != null && !aliasProjection.isEmpty()) {
+                    if (aliasTable.isPresent() && !aliasProjection.isEmpty()) {
                         // Quoted: a source table called `order` or `group` keeps that name
                         // through SourceCatalog, and an unquoted reserved word here failed
                         // prepare() for every graph-tier query touching the class (S7-8).
-                        String alias = Names.sqlIdentifier(aliasName);
+                        String alias = Names.sqlIdentifier(aliasTable.get().sqlName());
                         ddl.add("CREATE OR REPLACE VIEW " + alias + " AS SELECT "
                                 + aliasProjection + " FROM " + wrapperViewName);
                         // The same table under its schema-qualified name, so `sources.acm`
@@ -632,10 +798,10 @@ public final class DuckDbExecutor implements AutoCloseable {
                 String projection = globalColumns.isEmpty() ? "*" : globalColumns.stream()
                         .map(c -> {
                             SqlTypeName type = XsdTypes.widenedType(intClass, c);
-                            String quotedGlobal = "\"" + c.replace("\"", "\"\"") + "\"";
+                            String quotedGlobal = Names.sqlIdentifier(c);
                             String srcCol = srcView.columnMap().get(c);
                             if (srcCol != null) {
-                                String quotedSrc = "\"" + srcCol.replace("\"", "\"\"") + "\"";
+                                String quotedSrc = Names.sqlIdentifier(srcCol);
                                 if (type == SqlTypeName.VARCHAR) {
                                     return quotedSrc + " AS " + quotedGlobal;
                                 }
@@ -668,43 +834,51 @@ public final class DuckDbExecutor implements AutoCloseable {
                 // holds for bag semantics too — so a union of filtered members is exactly int_.
                 // Without this, a planner that unions the members directly would silently stop
                 // enforcing denial constraints and surface quarantined rows.
-                List<String> memberConstraints = enforcedByClass.getOrDefault(intClass.iri(), List.of());
                 String memberBody = "SELECT " + projection + " FROM " + wrapperViewName;
-                if (!memberConstraints.isEmpty()) {
-                    Map<String, String> localToGlobal = localToGlobal(intClass);
-                    String conjunction = memberConstraints.stream()
-                            .map(expr -> "(" + rewriteConstraint(expr, localToGlobal) + ")")
-                            .collect(Collectors.joining(" AND "));
+                if (!constraints.isEmpty()) {
+                    if (conjunction == null) {
+                        conjunction = constraintConjunction(intClass, constraints);
+                    }
                     memberBody = "SELECT * FROM (" + memberBody + ") _u WHERE " + conjunction;
                 }
-                ddl.add("CREATE OR REPLACE VIEW u_" + dsHash + "_" + classHash + " AS " + memberBody);
+                ddl.add("CREATE OR REPLACE VIEW " + ViewNames.unionMember(datasetId, intClass.iri())
+                        + " AS " + memberBody);
             }
 
             // 4. int_<classHash> view as UNION ALL (never UNION — set semantics would
             //    silently drop genuinely duplicate tuples coming from overlapping sources).
             if (!wrapperViews.isEmpty()) {
-                String intViewName = "int_" + classHash;
+                String intViewName = ViewNames.intView(intClass.iri());
                 String unionAll = String.join(" UNION ALL ", wrapperViews);
 
-                List<String> constraints = enforcedByClass.getOrDefault(intClass.iri(), List.of());
                 if (constraints.isEmpty()) {
                     ddl.add("CREATE OR REPLACE VIEW " + intViewName + " AS " + unionAll);
                 } else {
-                    // Rewrite each predicate's local-name identifiers to the int_ view's
-                    // IRI-named columns, then combine as a conjunction.
-                    Map<String, String> localToGlobal = localToGlobal(intClass);
-                    String conjunction = constraints.stream()
-                            .map(expr -> "(" + rewriteConstraint(expr, localToGlobal) + ")")
-                            .collect(Collectors.joining(" AND "));
+                    // Set by the first member above, since wrapperViews is not empty.
                     ddl.add("CREATE OR REPLACE VIEW " + intViewName
                             + " AS SELECT * FROM (" + unionAll + ") _int WHERE " + conjunction);
-                    // q_<classHash>: the rejects — same body, negated predicate.
-                    ddl.add("CREATE OR REPLACE VIEW q_" + classHash
-                            + " AS SELECT * FROM (" + unionAll + ") _q WHERE NOT (" + conjunction + ")");
+                    // q_<classHash>: every row int_ does not keep. IS NOT TRUE, not NOT (…): a row
+                    // the conjunction is NULL on satisfies neither WHERE (c) nor WHERE NOT (c), so
+                    // NOT would let it vanish from both views; this way each row of the union is
+                    // in exactly one of int_ and q_.
+                    ddl.add("CREATE OR REPLACE VIEW " + ViewNames.quarantineView(intClass.iri())
+                            + " AS SELECT * FROM (" + unionAll + ") _q WHERE (" + conjunction
+                            + ") IS NOT TRUE");
                 }
             }
         }
         return ddl;
+    }
+
+    /**
+     * A class's enforced constraints as one conjunction: each predicate's local-name identifiers
+     * rewritten to the int_ view's IRI-named columns, then ANDed.
+     */
+    private static String constraintConjunction(MappingCatalog.IntegratedClass intClass,
+                                                List<String> constraints) {
+        return constraints.stream()
+                .map(expr -> enforcedPredicate(intClass, expr))
+                .collect(Collectors.joining(" AND "));
     }
 
     /**
@@ -721,15 +895,39 @@ public final class DuckDbExecutor implements AutoCloseable {
     }
 
     /**
+     * As {@link #execute(String)}, stopped once it has run for {@code ceiling}. For a {@code COPY}
+     * run on a request thread — an export, a JDBC read — where nothing else stops a runaway
+     * statement: without it the request thread and this connection stay pinned until the
+     * statement ends, long after the client has given up.
+     *
+     * @throws QueryTimeoutException when the ceiling stopped it
+     */
+    public void execute(String sql, Duration ceiling) {
+        long started = System.nanoTime();
+        try (Statement stmt = conn.createStatement()) {
+            stmt.setQueryTimeout(QueryTimeoutException.seconds(ceiling));
+            stmt.execute(sql);
+        } catch (SQLException e) {
+            if (QueryTimeoutException.stoppedAt(e, started, ceiling)) {
+                throw QueryTimeoutException.resultCopy(ceiling, e);
+            }
+            throw new RuntimeException("Statement execution failed: " + rootMessage(e), e);
+        }
+    }
+
+    /**
      * Wall-clock ceiling on a single interactive query.
      *
-     * <p>Without one, a query that never finishes — a cross join over two federated
-     * {@code postgres_scan}s is enough — pins the request thread and its DuckDB connection until
-     * the client gives up, and the server never learns it should stop. DuckDB's JDBC driver
-     * honours {@code setQueryTimeout} and raises {@code INTERRUPT Error: Interrupted!} on expiry.
+     * <p>Without one, a query that never finishes — a cross join over two attached-catalog reads
+     * is enough — pins the request thread and its DuckDB connection until the client gives up,
+     * and the server never learns it should stop. DuckDB's JDBC driver honours
+     * {@code setQueryTimeout} (it schedules {@code Statement.cancel}) and raises
+     * {@code INTERRUPT Error: Interrupted!} on expiry.
      *
-     * <p>Applied to {@link #run} only. {@link #execute} carries the data-product materialisation
-     * {@code COPY}, which is a tracked background job and legitimately long-running.
+     * <p>Applied to {@link #run}. A materialising {@code COPY} on a request thread takes the longer
+     * ceiling its caller passes to {@link #execute(String, Duration)}; {@link #execute(String)}
+     * has none, for the data-product build, a tracked background job that is legitimately
+     * long-running.
      */
     private static final int DEFAULT_QUERY_TIMEOUT_SECONDS = 120;
 
@@ -748,16 +946,27 @@ public final class DuckDbExecutor implements AutoCloseable {
         this.queryTimeoutSeconds = seconds;
     }
 
+    /** @throws QueryTimeoutException when the ceiling stopped it */
     public QueryResult run(String sql) {
+        long started = System.nanoTime();
         try (Statement stmt = conn.createStatement()) {
             stmt.setQueryTimeout(queryTimeoutSeconds);
             return collect(stmt, sql);
         } catch (Exception e) {
+            Duration ceiling = Duration.ofSeconds(queryTimeoutSeconds);
+            if (e instanceof SQLException sqlError
+                    && QueryTimeoutException.stoppedAt(sqlError, started, ceiling)) {
+                throw QueryTimeoutException.pageQuery(ceiling, e);
+            }
             throw new RuntimeException("Query execution failed: " + rootMessage(e), e);
         }
     }
 
-    private static QueryResult collect(Statement stmt, String sql) throws Exception {
+    /**
+     * Run {@code sql} on {@code stmt} and read every row through {@link #jsonSafe}. Shared with
+     * {@code preview-parquet}, which runs on its own connection and sets no timeout.
+     */
+    static QueryResult collect(Statement stmt, String sql) throws Exception {
         try (ResultSet rs = stmt.executeQuery(sql)) {
             ResultSetMetaData meta = rs.getMetaData();
             int colCount = meta.getColumnCount();
@@ -793,7 +1002,7 @@ public final class DuckDbExecutor implements AutoCloseable {
             root = root.getCause();
         }
         String message = root.getMessage();
-        return message == null || message.isBlank() ? root.getClass().getSimpleName() : message;
+        return message == null || message.isBlank() ? root.getClass().getSimpleName() : EngineErrors.duckDbText(message);
     }
 
     /**
@@ -847,17 +1056,9 @@ public final class DuckDbExecutor implements AutoCloseable {
                 .sorted(java.util.Comparator
                         .comparing((String iri) -> Names.localName(iri))
                         .thenComparing(iri -> iri))
-                .map(iri -> "\"" + iri.replace("\"", "\"\"") + "\" AS \""
-                        + Names.localName(iri).replace("\"", "\"\"") + "\"")
+                .map(iri -> Names.sqlIdentifier(iri) + " AS "
+                        + Names.sqlIdentifier(Names.localName(iri)))
                 .collect(Collectors.joining(", "));
-    }
-
-    private static List<String> collectGlobalColumns(MappingCatalog.IntegratedClass intClass) {
-        return intClass.sources().stream()
-                .flatMap(s -> s.columnMap().keySet().stream())
-                .distinct()
-                .sorted()
-                .toList();
     }
 
     /**
@@ -869,7 +1070,7 @@ public final class DuckDbExecutor implements AutoCloseable {
      * here would let the two disagree about which IRI a colliding local name means.
      */
     private static Map<String, String> localToGlobal(MappingCatalog.IntegratedClass intClass) {
-        return ConstraintRewriter.localNameToIri(collectGlobalColumns(intClass));
+        return ConstraintRewriter.localNameToIri(intClass.globalColumns());
     }
 
     /**
@@ -879,5 +1080,23 @@ public final class DuckDbExecutor implements AutoCloseable {
      */
     static String rewriteConstraint(String expr, Map<String, String> localToGlobal) {
         return ConstraintRewriter.rewriteToIriColumns(expr, localToGlobal);
+    }
+
+    /**
+     * {@code expr} as the predicate the {@code int_} view of {@code intClass} would carry — the same
+     * rewrite the view body applies, so a count over it measures exactly what enforcing it filters.
+     */
+    static String constraintPredicate(MappingCatalog.IntegratedClass intClass, String expr) {
+        return rewriteConstraint(expr, localToGlobal(intClass));
+    }
+
+    /**
+     * {@code expr} exactly as the {@code u_}, {@code int_} and {@code q_} view bodies splice it,
+     * brackets included. {@code validate-constraint} explains this text: an expression that is
+     * valid bare and not in brackets ({@code year > 0 LIMIT 1}) passed a check of the bare form
+     * and then broke every query on its class once enforced.
+     */
+    static String enforcedPredicate(MappingCatalog.IntegratedClass intClass, String expr) {
+        return "(" + constraintPredicate(intClass, expr) + ")";
     }
 }

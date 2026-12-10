@@ -3,16 +3,20 @@ package edu.upc.dtak.aran.operators.profiling;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
 import edu.upc.dtak.aran.core.domain.ColumnProfile;
+import edu.upc.dtak.aran.core.domain.ColumnProfiles;
 import edu.upc.dtak.aran.core.domain.Dataset;
 import edu.upc.dtak.aran.core.domain.DatasetRepository;
 import edu.upc.dtak.aran.core.domain.DatasetStatus;
+import edu.upc.dtak.aran.core.domain.ProfileRun;
 import edu.upc.dtak.aran.core.operator.OperationSpec;
 import edu.upc.dtak.aran.core.operator.OperatorRequest;
 import edu.upc.dtak.aran.core.operator.OperatorResult;
+import edu.upc.dtak.aran.core.util.RequestTrace;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.slf4j.MDC;
 
 import java.io.IOException;
 import java.io.OutputStream;
@@ -84,17 +88,16 @@ class ProfilingOperatorTest {
         // params from it, and a federated=true call carries none) — execute() itself requires one
         // of snapshotId / federated+datasetId, asserted by rejectsAMissingSnapshotId below.
         assertThat(spec.parameters().stream().filter(p -> p.required())).isEmpty();
-        // Phase 3B (Task 3): wrapperSql/classIri let the same op profile a wrapper's resolved
-        // output instead of the raw snapshot, and stamp the persisted rows accordingly.
-        // federated (Gap 2 follow-up) routes the suite over the dataset's live binding.
-        // S5-12: `subject` is deliberately NOT here — it is derived from federated/wrapperSql, so
-        // there is nothing for a caller to choose. A disagreeing value is still refused rather than
-        // ignored (refusesACallerSubjectThatDisagrees), which is why it is absent, not rejected
-        // outright.
+        // wrapperSql/classIri (a wrapper's resolved output) and federated (the live binding) are
+        // the compile tail's, so they are internal and absent from the published manifest.
+        // S5-12: `subject` is deliberately NOT here either — it is derived from
+        // federated/wrapperSql, and a disagreeing value is still refused
+        // (refusesACallerSubjectThatDisagrees).
         assertThat(spec.parameters().stream().map(p -> p.name()))
                 .containsExactlyInAnyOrder("snapshotId", "varcharOnly",
-                        "maxConcurrentColumnQueries", "datasetId",
-                        "wrapperSql", "classIri", "federated");
+                        "maxConcurrentColumnQueries", "datasetId");
+        assertThat(operator.internalParameters("profile"))
+                .containsExactlyInAnyOrder("wrapperSql", "classIri", "federated");
     }
 
     @Test
@@ -218,6 +221,26 @@ class ProfilingOperatorTest {
 
         assertThat(result.success()).isFalse();
         assertThat(result.errorCode()).isEqualTo("PROFILING_ERROR");
+    }
+
+    @Test
+    @DisplayName("an unreachable sidecar is reported in words: the JDK's ConnectException has no message")
+    void anUnreachableSidecarSaysSoInsteadOfNull() throws IOException {
+        int closedPort;
+        try (java.net.ServerSocket probe = new java.net.ServerSocket(0)) {
+            closedPort = probe.getLocalPort();
+        }
+        ProfilingOperator unreachable = new ProfilingOperator(
+                "http://127.0.0.1:" + closedPort, FREYJA_SECRET, new ObjectMapper(), datasetRepository);
+
+        OperatorResult result = unreachable.execute(
+                new OperatorRequest("tenant-1", "profile", Map.of("snapshotId", "snap-1")));
+
+        assertThat(result.success()).isFalse();
+        assertThat(result.errorCode()).isEqualTo("PROFILING_INVOCATION_FAILED");
+        assertThat(result.errorMessage())
+                .doesNotContain("null")
+                .contains("the profiling service could not be reached");
     }
 
     @Test
@@ -412,6 +435,83 @@ class ProfilingOperatorTest {
     }
 
     @Test
+    @DisplayName("the run's row count, elapsed time, excluded and failed columns are recorded beside the profiles (J3-F10)")
+    void recordsWhatTheRunObservedBesideTheProfiles() {
+        String body = """
+            {"row_count":50,"elapsed_seconds":1.25,
+             "columns":[
+              {"column_name":"title","column_index":0,"source_type":"string",
+               "metrics":{"cardinality":12,"uniqueness":0.9,"incompleteness":0.0}},
+              {"column_name":"broken","column_index":2,"source_type":"string",
+               "metrics":{"cardinality":5,"uniqueness":0.5,"incompleteness":0.0}}
+             ],
+             "errors":{"broken":"distribution query failed: out of memory"},
+             "excluded":{"fax":"every value is NULL, so there is nothing to measure"}}
+            """;
+        server.createContext("/operators/profile", ex -> {
+            try { respondJson(ex, 200, body); }
+            catch (IOException e) { throw new RuntimeException(e); }
+        });
+
+        UUID datasetId = UUID.randomUUID();
+        Dataset existing = new Dataset(datasetId, UUID.randomUUID(), "papers.csv", "desc", "snap-1", List.of());
+        when(datasetRepository.findById(any(), eq(datasetId))).thenReturn(Optional.of(existing));
+        when(datasetRepository.save(any(), any())).thenAnswer(inv -> inv.getArgument(1));
+
+        OperatorResult result = operator.execute(new OperatorRequest("tenant-1", "profile",
+                Map.of("snapshotId", "snap-1", "datasetId", datasetId.toString())));
+
+        assertThat(result.success()).isTrue();
+        verify(datasetRepository).saveProfileRun(any(), argThat((ProfileRun run) ->
+                run.datasetId().equals(datasetId)
+                        && run.subject().equals("SNAPSHOT") && run.classIri() == null
+                        && run.rowCount() == 50 && run.elapsedMillis() == 1250
+                        && run.excluded().equals(List.of(new ProfileRun.ColumnNote("fax",
+                                "every value is NULL, so there is nothing to measure")))
+                        && run.errors().equals(List.of(new ProfileRun.ColumnNote("broken",
+                                "distribution query failed: out of memory")))));
+    }
+
+    @Test
+    @DisplayName("an empty snapshot is recorded as a run of zero rows, so the tab can say so instead of looking unprofiled")
+    void anEmptySnapshotIsRecordedAsZeroRows() {
+        server.createContext("/operators/profile", ex -> {
+            try { respondJson(ex, 200, "{\"row_count\":0,\"columns\":[],\"errors\":{}}"); }
+            catch (IOException e) { throw new RuntimeException(e); }
+        });
+        UUID datasetId = UUID.randomUUID();
+        Dataset existing = new Dataset(datasetId, UUID.randomUUID(), "papers.csv", "desc", "snap-1", List.of());
+        when(datasetRepository.findById(any(), eq(datasetId))).thenReturn(Optional.of(existing));
+        when(datasetRepository.save(any(), any())).thenAnswer(inv -> inv.getArgument(1));
+
+        operator.execute(new OperatorRequest("tenant-1", "profile",
+                Map.of("snapshotId", "snap-1", "datasetId", datasetId.toString())));
+
+        verify(datasetRepository).saveProfileRun(any(), argThat((ProfileRun run) ->
+                run.rowCount() == 0 && run.excluded().isEmpty() && run.errors().isEmpty()));
+    }
+
+    @Test
+    @DisplayName("a run that cannot be recorded does not fail the profile whose columns did land")
+    void aFailedRunRecordDoesNotFailTheProfile() {
+        server.createContext("/operators/profile", ex -> {
+            try { respondJson(ex, 200, "{\"row_count\":3,\"columns\":[],\"errors\":{}}"); }
+            catch (IOException e) { throw new RuntimeException(e); }
+        });
+        UUID datasetId = UUID.randomUUID();
+        Dataset existing = new Dataset(datasetId, UUID.randomUUID(), "papers.csv", "desc", "snap-1", List.of());
+        when(datasetRepository.findById(any(), eq(datasetId))).thenReturn(Optional.of(existing));
+        when(datasetRepository.save(any(), any())).thenAnswer(inv -> inv.getArgument(1));
+        org.mockito.Mockito.doThrow(new RuntimeException("disk full")).when(datasetRepository)
+                .saveProfileRun(any(), any());
+
+        OperatorResult result = operator.execute(new OperatorRequest("tenant-1", "profile",
+                Map.of("snapshotId", "snap-1", "datasetId", datasetId.toString())));
+
+        assertThat(result.success()).isTrue();
+    }
+
+    @Test
     @DisplayName("wrapperSql is forwarded to freyja as wrapper_sql when provided")
     void sendsWrapperSqlInTheFreyjaRequestBodyWhenProvided() throws IOException {
         AtomicReference<String> seenBody = new AtomicReference<>();
@@ -493,14 +593,46 @@ class ProfilingOperatorTest {
     private ProfilingOperator federatedOperator(
             edu.upc.dtak.aran.core.domain.DataRepositoryRepository repoStore) {
         return new ProfilingOperator(freyjaUrl, FREYJA_SECRET, new ObjectMapper(),
-                datasetRepository, Optional.of(repoStore), Optional.empty());
+                datasetRepository, Optional.of(repoStore), Optional.empty(),
+                new edu.upc.dtak.aran.core.net.OutboundAddressGuard(false));
     }
 
     private static edu.upc.dtak.aran.core.domain.RelationalDatabaseRepository federatedPostgres(
             UUID repoId) {
+        return federatedPostgres(repoId, "127.0.0.1");
+    }
+
+    private static edu.upc.dtak.aran.core.domain.RelationalDatabaseRepository federatedPostgres(
+            UUID repoId, String host) {
         return new edu.upc.dtak.aran.core.domain.RelationalDatabaseRepository(
                 repoId, UUID.randomUUID(), UUID.randomUUID(),
-                "repo", "", "POSTGRESQL", "db-host", 5432, "db", "user", "pw", "public", true);
+                "repo", "", "POSTGRESQL", host, 5432, "db", "user", "pw", "public", true);
+    }
+
+    @Test
+    @DisplayName("federated=true over a stored host that now resolves to a link-local address is refused, before freyja")
+    void federatedStoredTargetScreenedAgain() {
+        AtomicBoolean freyjaCalled = new AtomicBoolean(false);
+        server.createContext("/operators/profile", ex -> {
+            freyjaCalled.set(true);
+            respondJson(ex, 200, "{\"columns\":[]}");
+        });
+        UUID datasetId = UUID.randomUUID();
+        UUID repoId = UUID.randomUUID();
+        Dataset dataset = new Dataset(datasetId, repoId, "people", "desc", null, List.of());
+        when(datasetRepository.findById(any(), eq(datasetId))).thenReturn(Optional.of(dataset));
+        var repoStore = mock(edu.upc.dtak.aran.core.domain.DataRepositoryRepository.class);
+        when(repoStore.findById(any(), eq(repoId)))
+                .thenReturn(Optional.of(federatedPostgres(repoId, "169.254.169.254")));
+
+        OperatorResult result = federatedOperator(repoStore).execute(
+                new OperatorRequest(UUID.randomUUID().toString(), "profile", Map.of(
+                        "federated", "true", "datasetId", datasetId.toString())));
+
+        assertThat(result.success()).isFalse();
+        assertThat(result.errorCode()).isEqualTo("FEDERATED_BINDING_FAILED");
+        assertThat(result.errorMessage()).contains("link-local");
+        assertThat(freyjaCalled).isFalse();
     }
 
     @Test
@@ -591,7 +723,7 @@ class ProfilingOperatorTest {
 
     // ── S5-12: the subject is DERIVED from what was profiled, never taken on trust ──────────
     // A profile of a moving live source persisted as SNAPSHOT is "exact uniqueness" to
-    // AranStatistic.isSingleColumnKey, which skips only HARVESTED and FEDERATED_LIVE — verified-key
+    // WrapperStatistic.isSingleColumnKey, which skips only HARVESTED and FEDERATED_LIVE — verified-key
     // evidence that, with a DECLARED edge, lets AranJoinRemoveRule remove a join. The operator is
     // reachable at POST /api/operators/profiling/invoke by any tenant member with a FULL-scope
     // credential, and validateParameters only checks that REQUIRED parameters are PRESENT, so
@@ -749,30 +881,12 @@ class ProfilingOperatorTest {
     }
 
     private static ColumnProfile snapshotProfile(String columnName) {
-        return new ColumnProfile(
-                UUID.randomUUID(), UUID.randomUUID(), columnName, 0, "VARCHAR",
-                10, null, 1.0, 0.0,
-                0.0, 0L, 0L, 0.0, 0.0,
-                0.0, 0.0, 0.0, 0.0,
-                0, 0, 0.0,
-                0L, 0, 0, 0.0, 0.0,
-                null, null,
-                false, false,
-                List.of(), List.of());
+        return ColumnProfiles.column(columnName).cardinality(10).uniqueness(1.0).build();
     }
 
     private static ColumnProfile wrapperOutputProfile(String columnName, String classIri) {
-        return new ColumnProfile(
-                UUID.randomUUID(), UUID.randomUUID(), columnName, 0, "VARCHAR",
-                10, null, 1.0, 0.0,
-                0.0, 0L, 0L, 0.0, 0.0,
-                0.0, 0.0, 0.0, 0.0,
-                0, 0, 0.0,
-                0L, 0, 0, 0.0, 0.0,
-                null, null,
-                false, false,
-                List.of(), List.of(),
-                "WRAPPER_OUTPUT", classIri);
+        return ColumnProfiles.column(columnName).cardinality(10).uniqueness(1.0)
+                .wrapperOutput(classIri).build();
     }
 
     @Test
@@ -927,5 +1041,51 @@ class ProfilingOperatorTest {
 
         assertThat(result.success()).isTrue();
         assertThat(result.data()).containsEntry("profile", "{\"columns\":[]}");
+    }
+
+    @Test
+    @DisplayName("the bound correlation id and actor reach freyja as X-Correlation-ID and actor_id, which it forwards to the lake")
+    void sendsTheRequestTraceToFreyja() throws IOException {
+        AtomicReference<String> seenBody = new AtomicReference<>();
+        AtomicReference<String> seenCorrelation = new AtomicReference<>();
+        server.createContext("/operators/profile", ex -> {
+            try {
+                seenCorrelation.set(ex.getRequestHeaders().getFirst("X-Correlation-ID"));
+                seenBody.set(new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+                respondJson(ex, 200, "{\"columns\":[]}");
+            } catch (IOException e) { throw new RuntimeException(e); }
+        });
+        UUID actor = UUID.randomUUID();
+
+        MDC.put(RequestTrace.CORRELATION_ID_KEY, "corr-prof");
+        MDC.put(RequestTrace.ACTOR_ID_KEY, actor.toString());
+        try {
+            operator.execute(new OperatorRequest("tenant-1", "profile", Map.of("snapshotId", "snap-1")));
+        } finally {
+            MDC.clear();
+        }
+
+        assertThat(seenCorrelation.get()).isEqualTo("corr-prof");
+        assertThat(new ObjectMapper().readTree(seenBody.get()).get("actor_id").asText())
+                .isEqualTo(actor.toString());
+    }
+
+    @Test
+    @DisplayName("with nothing bound, freyja gets no X-Correlation-ID and no actor_id")
+    void sendsNoTraceWhenNoneIsBound() throws IOException {
+        AtomicReference<String> seenBody = new AtomicReference<>();
+        AtomicBoolean sawCorrelation = new AtomicBoolean(true);
+        server.createContext("/operators/profile", ex -> {
+            try {
+                sawCorrelation.set(ex.getRequestHeaders().containsKey("X-Correlation-ID"));
+                seenBody.set(new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+                respondJson(ex, 200, "{\"columns\":[]}");
+            } catch (IOException e) { throw new RuntimeException(e); }
+        });
+
+        operator.execute(new OperatorRequest("tenant-1", "profile", Map.of("snapshotId", "snap-1")));
+
+        assertThat(sawCorrelation.get()).isFalse();
+        assertThat(new ObjectMapper().readTree(seenBody.get()).has("actor_id")).isFalse();
     }
 }

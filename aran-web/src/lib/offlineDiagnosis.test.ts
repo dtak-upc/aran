@@ -71,10 +71,21 @@ describe('offlineHeadline states an outage only when a probe reports one', () =>
     expect(offlineHeadline('session', allGreen).body).toMatch(/loading your session/)
   })
 
-  it('a probe that reports an outage is headlined as one', () => {
-    const h = offlineHeadline('session', { ...allGreen, db: 'outage' })
+  it('an Aran server that does not answer is headlined as an outage', () => {
+    const h = offlineHeadline('session', { ...allGreen, api: 'outage', db: 'outage' })
     expect(h.outage).toBe(true)
-    expect(h.title).toBe('Service Outage Detected.')
+    expect(h.kicker).toBe('Platform offline')
+    expect(h.title).toBe('Aran does not answer.')
+  })
+
+  it('a component down behind a server that answers is named, not called an outage of Aran', () => {
+    const signIn = offlineHeadline('session', { ...allGreen, identity: 'outage' })
+    expect(signIn.outage).toBe(false)
+    expect(signIn.kicker).toBe('Degraded')
+    expect(signIn.title).toBe('The sign-in service does not answer.')
+    expect(signIn.body).toMatch(/session you already hold keeps working/)
+    expect(offlineHeadline(undefined, { ...allGreen, db: 'outage' }).title)
+      .toBe('The metadata database does not answer.')
   })
 
   it('a direct visit waits for the probes before claiming anything', () => {

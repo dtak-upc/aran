@@ -1,5 +1,6 @@
 package edu.upc.dtak.aran.operators.profiling;
 
+import edu.upc.dtak.aran.core.identity.ProjectAccess;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import edu.upc.dtak.aran.core.domain.ColumnProfile;
@@ -7,7 +8,9 @@ import edu.upc.dtak.aran.core.domain.DataRepository;
 import edu.upc.dtak.aran.core.domain.DataRepositoryRepository;
 import edu.upc.dtak.aran.core.domain.Dataset;
 import edu.upc.dtak.aran.core.domain.DatasetRepository;
+import edu.upc.dtak.aran.core.domain.FreyjaColumnProfiles;
 import edu.upc.dtak.aran.core.domain.IcebergCatalogClient;
+import edu.upc.dtak.aran.core.domain.ProfileRun;
 import edu.upc.dtak.aran.core.domain.WrapperSqlValidator;
 import edu.upc.dtak.aran.core.source.AccessMode;
 import edu.upc.dtak.aran.core.source.FederatedProfilingBinding;
@@ -21,6 +24,7 @@ import edu.upc.dtak.aran.core.operator.ParameterSpec;
 import edu.upc.dtak.aran.core.operator.ProgressReporter;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
 import edu.upc.dtak.aran.core.util.Credentials;
+import edu.upc.dtak.aran.core.util.RequestTrace;
 import java.util.ArrayList;
 import java.util.List;
 import java.net.URI;
@@ -28,9 +32,9 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.HashMap;
 import java.util.Map;
-import java.util.Objects;
 import java.util.UUID;
 import org.jspecify.annotations.NullMarked;
 import org.slf4j.Logger;
@@ -54,6 +58,7 @@ public final class ProfilingOperator implements Operator {
     private final DatasetRepository datasetRepository;
     private final @org.jspecify.annotations.Nullable DataRepositoryRepository dataRepositoryRepository;
     private final @org.jspecify.annotations.Nullable IcebergCatalogClient icebergCatalog;
+    private final edu.upc.dtak.aran.core.net.OutboundAddressGuard addressGuard;
 
     /** The pre-federated-profiling shape, kept for tests that never touch the federated path. */
     public ProfilingOperator(
@@ -62,7 +67,8 @@ public final class ProfilingOperator implements Operator {
             ObjectMapper objectMapper,
             DatasetRepository datasetRepository) {
         this(freyjaUrl, freyjaSecret, objectMapper, datasetRepository,
-                java.util.Optional.empty(), java.util.Optional.empty());
+                java.util.Optional.empty(), java.util.Optional.empty(),
+                new edu.upc.dtak.aran.core.net.OutboundAddressGuard(false));
     }
 
     @org.springframework.beans.factory.annotation.Autowired
@@ -77,7 +83,9 @@ public final class ProfilingOperator implements Operator {
             // repository row supplies the scan credentials, and the Iceberg client — absent
             // in builds without the adapter on the classpath — the current metadata location.
             java.util.Optional<DataRepositoryRepository> dataRepositoryRepository,
-            java.util.Optional<IcebergCatalogClient> icebergCatalog) {
+            java.util.Optional<IcebergCatalogClient> icebergCatalog,
+            edu.upc.dtak.aran.core.net.OutboundAddressGuard addressGuard) {
+        this.addressGuard = addressGuard;
         this.freyjaUrl = freyjaUrl.replaceAll("/+$", "");
         this.freyjaSecret = freyjaSecret;
         this.objectMapper = objectMapper;
@@ -105,6 +113,25 @@ public final class ProfilingOperator implements Operator {
         return execute(request, ProgressReporter.NOOP);
     }
 
+    /** The datasets page's "Profile" and the Python client's profiling both send it. */
+    @Override
+    public java.util.Map<String, ProjectAccess.Need> publicOperations() {
+        // A change: it writes the dataset's stored profiles.
+        return java.util.Map.of("profile", ProjectAccess.Need.CHANGE);
+    }
+
+    /**
+     * Only the compile tail profiles a wrapper's output or a live federated binding. Over the
+     * operator API {@code wrapperSql} would be caller-written SQL run in the sidecar, and
+     * {@code federated} would dial a source the caller names by dataset alone.
+     */
+    @Override
+    public java.util.Set<String> internalParameters(String operation) {
+        return "profile".equals(operation)
+                ? java.util.Set.of("wrapperSql", "classIri", "federated")
+                : java.util.Set.of();
+    }
+
     @Override
     public OperatorManifest manifest() {
         return new OperatorManifest(getOperatorId(), getDisplayName(), List.of(
@@ -113,28 +140,15 @@ public final class ProfilingOperator implements Operator {
                         // required parameters from it, and a federated=true call carries none —
                         // execute() itself requires one of snapshotId / federated+datasetId.
                         ParameterSpec.optional("snapshotId",
-                                "Lake snapshot identifier — required unless federated=true", null),
+                                "Lake snapshot identifier: the current snapshot of datasetId, which"
+                                        + " the operator API requires beside it", null),
                         ParameterSpec.optional("varcharOnly", "Profile only varchar columns", "true"),
                         ParameterSpec.optional("maxConcurrentColumnQueries", "Max concurrent column queries", "4"),
-                        ParameterSpec.optional("datasetId", "UUID to persist profiles to database", null),
-                        ParameterSpec.optional("wrapperSql",
-                                "When set, profile this wrapper's resolved output (forwarded to freyja as"
-                                        + " wrapper_sql) instead of the raw snapshot", null),
-                        ParameterSpec.optional("classIri",
-                                "Source class IRI the wrapper output belongs to — stamped onto each"
-                                        + " persisted profile alongside subject; required whenever"
-                                        + " wrapperSql is set", null),
-                        // S5-12: `subject` is deliberately NOT a parameter. It is derived from
-                        // federated/wrapperSql (see deriveSubject) because it describes what was
-                        // measured, which the operator knows and the caller only asserts. A
-                        // caller that sends a DISAGREEING value is still refused rather than
-                        // silently overridden — hence absent from the manifest, not rejected.
-                        ParameterSpec.optional("federated",
-                                "true → profile over the dataset's LIVE federated binding (the same"
-                                        + " scan queries use): freyja executes the profiling SQL"
-                                        + " against the source in place and only aggregates cross"
-                                        + " the wire. Requires datasetId; snapshotId is ignored",
-                                "false")
+                        ParameterSpec.optional("datasetId", "UUID to persist profiles to database", null)
+                        // wrapperSql, classIri and federated are not published: see
+                        // internalParameters. subject is not a parameter at all (S5-12): it is
+                        // derived from federated/wrapperSql (deriveSubject), and a caller that
+                        // sends a disagreeing value is refused rather than silently overridden.
                 ))
         ));
     }
@@ -150,7 +164,7 @@ public final class ProfilingOperator implements Operator {
      */
     private static String deriveSubject(boolean federated, boolean hasWrapperSql) {
         if (federated) return ColumnProfile.SUBJECT_FEDERATED_LIVE;
-        if (hasWrapperSql) return "WRAPPER_OUTPUT";
+        if (hasWrapperSql) return ColumnProfile.SUBJECT_WRAPPER_OUTPUT;
         return ColumnProfile.SUBJECT_SNAPSHOT;
     }
 
@@ -197,7 +211,7 @@ public final class ProfilingOperator implements Operator {
         String classIri = (classIriParam != null && !classIriParam.isBlank()) ? classIriParam : null;
 
         // S5-12: the subject says what was MEASURED, which this operator knows and a caller can
-        // only assert. Deriving it here closes a wrong-rows channel: AranStatistic's key detection
+        // only assert. Deriving it here closes a wrong-rows channel: WrapperStatistic's key detection
         // skips HARVESTED and FEDERATED_LIVE and then trusts exactlyUnique(), so live-source
         // numbers labelled SNAPSHOT become verified-key evidence that AranJoinRemoveRule may use
         // to eliminate a join. The operator is reachable over HTTP by any tenant member with a
@@ -274,11 +288,21 @@ public final class ProfilingOperator implements Operator {
             } else {
                 bodyMap.put("snapshot_id", snapshotId);
             }
+            // freyja forwards it to the lake as X-Actor-Id. The lake records an actor only on what
+            // it creates, and a read creates nothing, so on this path only the correlation id
+            // below reaches the lake, in its logs.
+            UUID actorId = RequestTrace.actorId();
+            if (actorId != null) {
+                bodyMap.put("actor_id", actorId.toString());
+            }
 
             String requestBody = objectMapper.writeValueAsString(bodyMap);
 
-            HttpRequest httpRequest = withFreyjaAuth(HttpRequest.newBuilder()
-                    .uri(URI.create(freyjaUrl + "/operators/profile")))
+            HttpRequest.Builder httpRequestBuilder = withFreyjaAuth(HttpRequest.newBuilder()
+                    .uri(URI.create(freyjaUrl + "/operators/profile")));
+            // freyja logs under the correlation id and forwards it on its lake reads.
+            RequestTrace.correlationHeaders().forEach(httpRequestBuilder::header);
+            HttpRequest httpRequest = httpRequestBuilder
                     .header("Content-Type", "application/json")
                     .header("Accept", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(requestBody))
@@ -311,8 +335,8 @@ public final class ProfilingOperator implements Operator {
                     JsonNode columnsNode = root.get("columns");
                     // freyja names each column whose distribution query failed in the response's
                     // errors map and emits it scalar-only. Persisting such a column would let
-                    // path(...).asDouble(0.0) below fabricate every missing distribution metric
-                    // as a real-looking 0.0 feeding the CBO — skip it instead (audit PROFILING-4).
+                    // fromWire's 0 defaults fabricate every missing distribution metric as a
+                    // real-looking 0.0 feeding the CBO — skip it instead (audit PROFILING-4).
                     JsonNode errorsNode = root.get("errors");
 
                     List<ColumnProfile> columnProfiles = new ArrayList<>();
@@ -327,128 +351,21 @@ public final class ProfilingOperator implements Operator {
                                         Credentials.scrub(errorsNode.get(columnName).asText()));
                                 continue;
                             }
-                            int columnIndex = colNode.get("column_index").asInt();
-                            String sourceType = colNode.get("source_type").asText();
-                            JsonNode m = colNode.get("metrics");
-                            
-                            if (m != null) {
-                                List<String> commonValues = new ArrayList<>();
-                                JsonNode cvNode = m.get("freq_word_containment");
-                                if (cvNode != null && cvNode.isArray()) {
-                                    for (JsonNode v : cvNode) {
-                                        commonValues.add(v.asText());
-                                    }
-                                }
-                                
-                                List<String> commonValuesSoundex = new ArrayList<>();
-                                JsonNode cvsNode = m.get("freq_word_soundex_containment");
-                                if (cvsNode != null && cvsNode.isArray()) {
-                                    for (JsonNode v : cvsNode) {
-                                        commonValuesSoundex.add(v.asText());
-                                    }
-                                }
-
-                                List<String> valueHashSample = new ArrayList<>();
-                                JsonNode sampleNode = m.get("value_hash_sample");
-                                if (sampleNode != null && sampleNode.isArray()) {
-                                    for (JsonNode v : sampleNode) {
-                                        valueHashSample.add(v.asText());
-                                    }
-                                }
-
-                                ColumnProfile cp = new ColumnProfile(
-                                        UUID.randomUUID(),
-                                        datasetId,
-                                        columnName,
-                                        columnIndex,
-                                        sourceType,
-                                        m.path("cardinality").asLong(0),
-                                        m.hasNonNull("entropy") ? m.get("entropy").asDouble() : null,
-                                        m.path("uniqueness").asDouble(0.0),
-                                        m.path("incompleteness").asDouble(0.0),
-                                        m.path("frequency_avg").asDouble(0.0),
-                                        m.path("frequency_min").asLong(0),
-                                        m.path("frequency_max").asLong(0),
-                                        m.path("frequency_sd").asDouble(0.0),
-                                        m.path("frequency_iqr").asDouble(0.0),
-                                        m.path("val_pct_min").asDouble(0.0),
-                                        m.path("val_pct_max").asDouble(0.0),
-                                        m.path("val_pct_std").asDouble(0.0),
-                                        m.path("constancy").asDouble(0.0),
-                                        m.path("len_max_word").asInt(0),
-                                        m.path("len_min_word").asInt(0),
-                                        m.path("len_avg_word").asDouble(0.0),
-                                        m.path("number_words").asLong(0),
-                                        m.path("words_cnt_max").asInt(0),
-                                        m.path("words_cnt_min").asInt(0),
-                                        m.path("words_cnt_avg").asDouble(0.0),
-                                        m.path("words_cnt_sd").asDouble(0.0),
-                                        m.hasNonNull("first_word") ? m.get("first_word").asText() : null,
-                                        m.hasNonNull("last_word") ? m.get("last_word").asText() : null,
-                                        m.path("is_empty").asInt(0) == 1,
-                                        m.path("is_binary").asInt(0) == 1,
-                                        commonValues,
-                                        commonValuesSoundex,
-                                        subject,
-                                        classIri,
-                                        valueHashSample
-                                );
+                            ColumnProfile cp = FreyjaColumnProfiles.fromWire(
+                                    colNode, datasetId, subject, classIri);
+                            if (cp != null) {
                                 columnProfiles.add(cp);
                             }
                         }
                     }
                     
                     datasetRepository.findById(tenant, datasetId).ifPresent(dataset -> {
-                        // Merge, don't replace: JpaDatasetRepository.save clears and rebuilds the
-                        // WHOLE column collection from whatever list Dataset.columns() carries, so
-                        // handing it only this batch would wipe every other (subject, classIri)
-                        // generation the dataset already had — the SNAPSHOT baseline from bootstrap
-                        // when this call is profiling one class's WRAPPER_OUTPUT, or another class's
-                        // own WRAPPER_OUTPUT rows on the same multi-class dataset. A full replace was
-                        // only ever correct while "profile" was called at most once per dataset;
-                        // Phase 3B calls it once per (dataset, OPAQUE class) in addition to bootstrap's
-                        // once-per-dataset snapshot profiling. Keep every existing profile whose
-                        // (subject, classIri) differs from this batch's; this batch supersedes the
-                        // rest (its own prior generation, if any — a re-profile must not accumulate).
-                        //
-                        // Known limitation (V33), deliberately not fixed
-                        // here: this key has no wrapper-text/draft-version dimension. A compile that
-                        // edits this class's wrapper and profiles it WITHOUT promoting the resulting
-                        // draft overwrites the same (dataset, WRAPPER_OUTPUT, classIri) row the
-                        // currently-active (already-promoted) catalog reads its cost evidence from —
-                        // MappingCatalogOperator has no notion of which draft/version produced the
-                        // profiles it finds here. Cost-input staleness only (a plan can go stale, a
-                        // query never returns wrong rows — SourceView.wrapperSql() still comes from
-                        // whatever graph is actually active), and out of scope for this task: closing
-                        // it needs either a versioned key or moving the trigger to promotion, both a
-                        // real design decision.
-                        List<ColumnProfile> merged = new ArrayList<>();
-                        for (ColumnProfile existing : dataset.columns()) {
-                            boolean sameGeneration = subject.equals(existing.subject())
-                                    && Objects.equals(classIri, existing.classIri());
-                            if (!sameGeneration) {
-                                merged.add(existing);
-                            }
-                        }
-                        merged.addAll(columnProfiles);
-
-                        // The full constructor: the 6-arg convenience one used here previously
-                        // silently defaulted graphJson/bootstrapStatus to null on every profiling
-                        // run, wiping them from the persisted row.
-                        Dataset updated = new Dataset(
-                                dataset.id(),
-                                dataset.repositoryId(),
-                                dataset.name(),
-                                dataset.description(),
-                                dataset.snapshotId(),
-                                merged,
-                                dataset.graphJson(),
-                                dataset.bootstrapStatus()
-                        );
+                        Dataset updated = dataset.withProfileGeneration(subject, classIri, columnProfiles);
                         datasetRepository.save(tenant, updated);
                         log.info("Successfully persisted {} column profiles (subject={}, classIri={}) for"
                                         + " dataset {} ({} total after merge)",
-                                columnProfiles.size(), subject, classIri, datasetId, merged.size());
+                                columnProfiles.size(), subject, classIri, datasetId, updated.columns().size());
+                        recordRun(tenant, datasetId, subject, classIri, root);
                     });
                 } catch (Exception e) {
                     // A failed persist means the evidence did NOT land — callers that check
@@ -485,11 +402,51 @@ public final class ProfilingOperator implements Operator {
 
         } catch (Exception e) {
             log.error("Failed to invoke profiling operator", e);
+            // The JDK client's ConnectException carries no message, for a refused connection and an
+            // unresolvable host alike; "invocation: null" was all a user read when freyja was down.
+            String reason = e instanceof java.net.ConnectException
+                    ? "the profiling service could not be reached"
+                    : e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
             return OperatorResult.failure(
                     "PROFILING_INVOCATION_FAILED",
-                    "Exception during profiling invocation: " + e.getMessage()
+                    "Exception during profiling invocation: " + reason
             );
         }
+    }
+
+    /**
+     * Record what this run observed beside the profiles it just stored (J3-F10): rows read, how long
+     * the sidecar took, the columns it excluded (nothing to measure) and the ones whose measurement
+     * failed — none of which a stored profile can say, and all of which read as "the column is just
+     * not there" without it.
+     *
+     * <p>Best effort, unlike the profiles themselves: the evidence the planner reads has already
+     * landed, and failing a profile that did its job because a header line could not be written
+     * would trade a real outcome for a cosmetic one. The tab shows no header for a generation with
+     * no summary.
+     */
+    private void recordRun(TenantContext tenant, UUID datasetId, String subject,
+                           @org.jspecify.annotations.Nullable String classIri, JsonNode root) {
+        try {
+            long rowCount = root.path("row_count").asLong(0);
+            long elapsedMillis = Math.round(root.path("elapsed_seconds").asDouble(0.0) * 1000.0);
+            datasetRepository.saveProfileRun(tenant, new ProfileRun(
+                    datasetId, subject, classIri, rowCount, elapsedMillis, Instant.now(),
+                    notesOf(root.get("excluded")), notesOf(root.get("errors"))));
+        } catch (Exception e) {
+            log.warn("Profile of dataset {} stored, but its run summary could not be recorded: {}",
+                    datasetId, Credentials.scrub(String.valueOf(e.getMessage())));
+        }
+    }
+
+    /** {@code {"column": "reason"}} as the ordered list a summary stores; absent or not an object is none. */
+    private static List<ProfileRun.ColumnNote> notesOf(@org.jspecify.annotations.Nullable JsonNode map) {
+        List<ProfileRun.ColumnNote> notes = new ArrayList<>();
+        if (map != null && map.isObject()) {
+            map.properties().forEach(e -> notes.add(new ProfileRun.ColumnNote(
+                    e.getKey(), Credentials.scrub(e.getValue().asText()))));
+        }
+        return notes;
     }
 
     /**
@@ -528,7 +485,7 @@ public final class ProfilingOperator implements Operator {
         }
         if (dataset == null) {
             return OperatorResult.failure("DATASET_NOT_FOUND",
-                    "Dataset " + datasetIdStr + " not found for tenant");
+                    "Dataset " + datasetIdStr + " not found in this organization");
         }
         DataRepository repo = dataRepositoryRepository
                 .findById(tenant, dataset.repositoryId()).orElse(null);
@@ -542,7 +499,7 @@ public final class ProfilingOperator implements Operator {
         }
         FederatedProfilingBinding binding;
         try {
-            binding = FederatedProfilingBinding.forDataset(repo, dataset.name(), icebergCatalog);
+            binding = FederatedProfilingBinding.forDataset(repo, dataset.name(), icebergCatalog, addressGuard);
         } catch (RuntimeException e) {
             return OperatorResult.failure("FEDERATED_BINDING_FAILED",
                     "Could not build the live binding for dataset " + datasetIdStr + ": "
@@ -562,9 +519,10 @@ public final class ProfilingOperator implements Operator {
     /**
      * Adds the FREYJA bearer token when one is configured.
      *
-     * <p>freyja enforces this only when its own {@code FREYJA_SHARED_SECRET} is set, so an
-     * empty value here is valid and simply sends no header — that keeps a sidecar started
-     * before the secret existed working. Configure both sides together.
+     * <p>freyja refuses to start without a shared secret and authenticates every request on
+     * its router, so {@code aran.freyja.secret} must equal one of the secrets freyja is
+     * configured with. An empty value sends no header rather than {@code "Bearer "}, and freyja
+     * answers every such call with 401.
      */
     private HttpRequest.Builder withFreyjaAuth(HttpRequest.Builder builder) {
         if (freyjaSecret != null && !freyjaSecret.isBlank()) {

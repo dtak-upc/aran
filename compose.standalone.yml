@@ -7,9 +7,9 @@
 #  ghcr.io/dtak-upc at the platform version this checkout declares (ARAN_VERSION overrides it),
 #  and built from this checkout when that pull fails. --build always builds.
 #
-#  Seven services, one file, one Postgres. The default topology is two compose
-#  files, ~8 services and two Postgres instances; consolidating that is what this
-#  file is for. It is NOT a smaller container count in the sense the strategy
+#  Eight services (garage-init a one-shot job), one file, one Postgres. The
+#  default topology is two compose files, ~8 services and two Postgres instances;
+#  consolidating that is what this file is for. It is NOT a smaller container count in the sense the strategy
 #  addendum once meant — Garage, Keycloak and Fuseki all stay by decision
 #  (2026-08-09 scope decisions). What it delivers is one command.
 #
@@ -17,11 +17,21 @@
 #  no-auth mode; the install seeds an owner instead, and the first-run password
 #  is printed once to aran-app's log unless ARAN_ADMIN_PASSWORD is set.
 # ===========================================================================
+
+# Docker's default driver keeps a container's whole log, so a service failing in a restart loop
+# fills the host's disk. Every service below keeps at most 5 files of 20 MB.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
 services:
 
-  # One Postgres for both databases. init-db.sh creates aran_lake beside aran,
-  # which is the single biggest reduction over the default topology.
+  # One Postgres for all three databases. init-db.sh creates aran_lake and keycloak beside
+  # aran, which is the single biggest reduction over the default topology.
   postgres:
+    logging: *default-logging
     image: postgres:17-alpine
     container_name: aran-standalone-postgres
     restart: unless-stopped
@@ -39,22 +49,40 @@ services:
       retries: 20
 
   keycloak:
+    logging: *default-logging
     image: quay.io/keycloak/keycloak:26.2
     container_name: aran-standalone-keycloak
     restart: unless-stopped
     command: start-dev --import-realm
+    depends_on:
+      postgres:
+        condition: service_healthy
     environment:
+      # Accounts and passwords live in the stack's Postgres, not in start-dev's in-container
+      # H2 file: with H2 a recreated container (any `down` + `up`, any upgrade) lost every user
+      # created from the admin UI and re-imported the realm file's seeded accounts.
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak
+      KC_DB_USERNAME: aran
+      KC_DB_PASSWORD: ${POSTGRES_PASSWORD:-aran}
+      # The realm file reads the aran-backend client secret from this variable, so Keycloak and
+      # aran-app (below) hold the same value. The import runs only while the realm does not
+      # exist, so a later change reaches aran-app and not Keycloak.
+      ARAN_KEYCLOAK_ADMIN_CLIENT_SECRET: ${ARAN_KEYCLOAK_ADMIN_CLIENT_SECRET:-dev-backend-secret-change-in-prod}
+      # The realm file builds the aran-web client's redirect URI and web origin from it, at
+      # first start only, like the secret above.
+      ARAN_PUBLIC_URL: ${ARAN_PUBLIC_URL:-http://localhost:${ARAN_HTTP_PORT:-8080}}
       KC_BOOTSTRAP_ADMIN_USERNAME: ${KC_ADMIN_USER:-admin}
       # ⚠ DEV-ONLY default — override KC_ADMIN_PASSWORD for anything reachable.
       KC_BOOTSTRAP_ADMIN_PASSWORD: ${KC_ADMIN_PASSWORD:-admin}
       KC_HEALTH_ENABLED: "true"
       # Served under /auth so Aran can reverse-proxy it at its own origin: the
-      # browser only ever sees http://localhost:8080/auth/… — no Keycloak port,
+      # browser only ever sees ${ARAN_PUBLIC_URL}/auth/… — no Keycloak port,
       # no hostname change (identity note §4.3). The pinned hostname makes every
       # issued token's iss claim carry the proxied URL regardless of which path
       # the request arrived by.
       KC_HTTP_RELATIVE_PATH: /auth
-      KC_HOSTNAME: ${ARAN_PUBLIC_URL:-http://localhost:8080}/auth
+      KC_HOSTNAME: ${ARAN_PUBLIC_URL:-http://localhost:${ARAN_HTTP_PORT:-8080}}/auth
       # Keep the management interface at /, or the healthcheck below moves too.
       KC_HTTP_MANAGEMENT_RELATIVE_PATH: /
     volumes:
@@ -72,6 +100,7 @@ services:
       start_period: 30s
 
   fuseki:
+    logging: *default-logging
     # 5.1.0 — the tag every other compose file in this repo pins. 4.10.0, which this file
     # used to name, does not exist on Docker Hub; V8's first real run found that out.
     image: stain/jena-fuseki:5.1.0
@@ -89,6 +118,7 @@ services:
       start_period: 30s
 
   garage:
+    logging: *default-logging
     image: dxflrs/garage:v1.0.1
     container_name: aran-standalone-garage
     restart: unless-stopped
@@ -105,6 +135,7 @@ services:
   # Bootstraps the layout + access key on first run, exactly as the lake's own compose
   # does. Idempotent. Without it the first snapshot upload fails — V8 predicted this.
   garage-init:
+    logging: *default-logging
     build:
       dockerfile_inline: |
         FROM dxflrs/garage:v1.0.1 AS garage
@@ -118,13 +149,21 @@ services:
       - ./aran-lake/docker/garage/garage.toml:/etc/garage.toml:ro
       - ./aran-lake/docker/garage/init.sh:/init.sh:ro
       - standalone-garage-meta:/var/lib/garage/meta:ro
+    environment:
+      # The pair init.sh imports; aran-lake below presents the same one.
+      ARAN_LAKE_S3_ACCESS_KEY: ${ARAN_LAKE_S3_ACCESS_KEY:-GK000000000000000000000000}
+      ARAN_LAKE_S3_SECRET_KEY: ${ARAN_LAKE_S3_SECRET_KEY:-0000000000000000000000000000000000000000000000000000000000000000}
     entrypoint: ["/bin/sh", "/init.sh"]
     restart: "no"
 
   aran-lake:
-    image: ghcr.io/dtak-upc/aran-lake:${ARAN_VERSION:-0.1.0-SNAPSHOT}
+    logging: *default-logging
+    image: ghcr.io/dtak-upc/aran-lake:${ARAN_VERSION:-0.1.0}
     build:
       context: ./aran-lake
+      # The repository root, for the LICENSE and NOTICE the image carries in /licenses.
+      additional_contexts:
+        project: .
     container_name: aran-standalone-lake
     restart: unless-stopped
     depends_on:
@@ -154,9 +193,13 @@ services:
   # without freyja the stack integrates, but suggests nothing and the planner costs off
   # defaults (S15-10). It reads snapshots from the lake over this network as its own caller.
   freyja:
-    image: ghcr.io/dtak-upc/aran-freyja:${ARAN_VERSION:-0.1.0-SNAPSHOT}
+    logging: *default-logging
+    image: ghcr.io/dtak-upc/aran-freyja:${ARAN_VERSION:-0.1.0}
     build:
       context: ./freyja
+      # The repository root, for the LICENSE and NOTICE the image carries in /licenses.
+      additional_contexts:
+        project: .
     container_name: aran-standalone-freyja
     restart: unless-stopped
     depends_on:
@@ -171,7 +214,8 @@ services:
       FREYJA_SHARED_SECRET: ${ARAN_FREYJA_SECRET:-dev-freyja-secret-change-in-prod}
 
   aran-app:
-    image: ghcr.io/dtak-upc/aran:${ARAN_VERSION:-0.1.0-SNAPSHOT}
+    logging: *default-logging
+    image: ghcr.io/dtak-upc/aran:${ARAN_VERSION:-0.1.0}
     build:
       context: .
       args:
@@ -204,7 +248,7 @@ services:
       # (this profile sets allow-insecure-defaults) and refuses to boot anywhere
       # that does not — which is what CLIENTS-5 found missing: until T4 the
       # converter checked only that the variable was SET, so this published key
-      # passed in silence. docs-site/docs/administration/standalone.md says to override
+      # passed in silence. docs-site/docs/run/standalone.md says to override
       # for anything reachable.
       ARAN_ENCRYPTION_KEY: ${ARAN_ENCRYPTION_KEY:-standalone-encryption-key-change-me}
 
@@ -217,10 +261,14 @@ services:
       ARAN_FUSEKI_PASSWORD: ${ARAN_FUSEKI_PASSWORD:-admin}
       ARAN_FREYJA_URL: http://freyja:8086
       ARAN_FREYJA_SECRET: ${ARAN_FREYJA_SECRET:-dev-freyja-secret-change-in-prod}
+      # The backend never dials the lake's object store, so it has no URL for it and would
+      # accept it as a repository's endpoint. Named here, it is refused like the services above.
+      # 3900 is its S3 API and 3903 its admin API.
+      ARAN_OWN_SERVICES: garage:3900,garage:3903
 
       # The issuer is the PROXIED url — KC_HOSTNAME pins every token's iss claim
       # to it — while the JWK set is fetched over the container network.
-      ARAN_OIDC_ISSUER: ${ARAN_PUBLIC_URL:-http://localhost:8080}/auth/realms/aran
+      ARAN_OIDC_ISSUER: ${ARAN_PUBLIC_URL:-http://localhost:${ARAN_HTTP_PORT:-8080}}/auth/realms/aran
       ARAN_OIDC_JWK_SET_URI: http://keycloak:8080/auth/realms/aran/protocol/openid-connect/certs
       # The Admin API credential — how Aran creates users from its own admin UI.
       ARAN_KEYCLOAK_URL: http://keycloak:8080/auth
@@ -228,6 +276,12 @@ services:
       # The same-origin reverse proxy for /auth/** — what keeps Keycloak invisible.
       ARAN_AUTH_PROXY_ENABLED: "true"
       ARAN_AUTH_PROXY_TARGET: http://keycloak:8080
+      # The SPA is served from the public URL, so that is the only origin a browser calls the
+      # API from. Unset, the application's own default allows every origin.
+      ARAN_ALLOWED_ORIGINS: ${ARAN_ALLOWED_ORIGINS:-${ARAN_PUBLIC_URL:-http://localhost:${ARAN_HTTP_PORT:-8080}}}
+      # The realm's aran-web client is public: Keycloak checks no secret for it. Set this only
+      # after making that client confidential in Keycloak.
+      ARAN_OIDC_CLIENT_SECRET: ${ARAN_OIDC_CLIENT_SECRET:-not-used-by-a-public-client}
 
       # Unset by default: AdminBootstrap then generates the first-run password and
       # prints it once to this container's log.
@@ -240,7 +294,8 @@ services:
       # tenant with uncapped entitlements and consults no row.
       ARAN_LICENSING_MODE: unlimited
     ports:
-      - "${ARAN_BIND:-127.0.0.1}:8080:8081"
+      # ARAN_HTTP_PORT moves the published port; ARAN_PUBLIC_URL follows it unless set.
+      - "${ARAN_BIND:-127.0.0.1}:${ARAN_HTTP_PORT:-8080}:8081"
 
 # The lake, freyja, Garage and Fuseki publish NOTHING. Inside one compose network nothing
 # needs them on the host, and "only Aran talks to the lake" is a

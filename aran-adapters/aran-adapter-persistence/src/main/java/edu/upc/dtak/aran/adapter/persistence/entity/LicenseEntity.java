@@ -24,8 +24,7 @@ import lombok.Setter;
  * the override columns let a platform admin negotiate a non-standard
  * arrangement without inventing a new plan name.
  *
- * <p>Not tenant-filtered through the Hibernate {@code tenantFilter} — the
- * license itself is part of the tenant's identity, looked up by tenant id
+ * <p>The license is part of the tenant's identity, looked up by tenant id
  * directly. Per-tenant isolation is structural: the {@code tenantId} column
  * is the primary key.
  */
@@ -34,7 +33,7 @@ import lombok.Setter;
 @Getter
 @Setter
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
-public class LicenseEntity {
+public class LicenseEntity implements TenantOwned {
 
     /** The owning tenant id — also the PK. One license row per tenant. */
     @Id

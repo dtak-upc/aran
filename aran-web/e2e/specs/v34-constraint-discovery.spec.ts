@@ -182,8 +182,8 @@ test('discovery over the wrapper output finds pair dependencies and honestly per
   //  - this save happens BEFORE the integrate/promote below, so the active schema has no
   //    IntegratedResource for `curated` yet and `verify-wrapper`'s lookup (which V41 taught to
   //    resolve a source class through its integrated one) has nothing to resolve to. The verdict
-  //    is "verify unavailable: no source view found …" — operational, not a statement about the
-  //    wrapper;
+  //    is OPAQUE with "verify unavailable: no source view found …" — operational, not a
+  //    statement about the wrapper, so the tab shows it as "Not checked yet";
   //  - and nothing re-verifies afterwards: compile COPIES the stored verdict into the graph
   //    (`applyWrapperOverrides`), it does not re-run the check.
   //
@@ -191,7 +191,7 @@ test('discovery over the wrapper output finds pair dependencies and honestly per
   // WHERE quite happily and it round-trips — so if either of those two facts changes, this
   // class earns EXPANDED and this spec must stop expecting candidates at all. That is what this
   // assertion is here to catch.
-  expect((await datasets.wrapperExpansionBadge()).text).toContain('Opaque');
+  expect((await datasets.wrapperExpansionBadge()).text).toBe('Not checked yet');
 
   // A join alignment is what mints integrated classes at all (Journey/R5), and the constraints
   // tab lists integrated classes only.
@@ -238,10 +238,9 @@ test('discovery over the wrapper output finds pair dependencies and honestly per
   // through its checkbox, and the class served the same thirty rows before and after. Worse than
   // vacuous, as it turned out: under SQL three-valued logic `impact_band <> impact_band` is
   // UNKNOWN wherever `impact_band IS NULL` (whatever `journal_code` is), so the whole predicate
-  // is UNKNOWN there — and UNKNOWN satisfies NEITHER the `int_` view's `WHERE (c)` NOR the `q_`
-  // view's `WHERE NOT ((c))`. The row is not quarantined; it disappears from both views
-  // entirely. This corpus has no NULLs in those columns, which is why the 2026-08-26 run saw a
-  // clean no-op rather than missing rows.
+  // is UNKNOWN there, which the `int_` view's `WHERE (c)` does not keep: every such row leaves
+  // the class for the `q_` view (`WHERE (c) IS NOT TRUE`). This corpus has no NULLs in those
+  // columns, which is why the 2026-08-26 run saw a clean no-op rather than quarantined rows.
   //
   // Since V43 the service refuses to persist a candidate that is a self-comparison in every
   // term, and says so instead of reporting an empty success. What this spec now pins is that

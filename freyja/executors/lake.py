@@ -5,14 +5,15 @@ Talks to ``aran-lake``'s ``POST /api/query`` endpoint, sends SQL,
 parses the Arrow IPC response. This is FREYJA's only contact point
 with the lake.
 
-Why Arrow IPC instead of JSON: the lake's ``/api/query`` returns Arrow
-IPC by default because (a) it preserves DuckDB-inferred types
-(decimals, timestamps, lists), (b) it's roughly 10x smaller than JSON
-for the same data, and (c) it's zero-copy into pyarrow. We accept the
-extra dependency on pyarrow for the type fidelity.
+The lake's ``/api/query`` answers Arrow IPC only, because it preserves
+DuckDB-inferred types (decimals, timestamps, lists) that a text format
+would lose, compactly and zero-copy into pyarrow. We accept the extra
+dependency on pyarrow for the type fidelity.
 
 Auth: bearer token in the ``Authorization`` header, tenant in
-``X-Tenant-Id``. Actor (the human user, for audit) optional. FREYJA
+``X-Tenant-Id``. Actor (the human user, for audit) and the correlation
+id of the Aran request behind the call are optional, and forwarded as
+``X-Actor-Id`` and ``X-Correlation-ID`` when Aran sent them. FREYJA
 gets its own bearer (per-caller secret in the lake's
 ``SHARED_SECRETS`` map) so the lake's audit log can distinguish
 FREYJA queries from Aran queries.
@@ -34,9 +35,11 @@ bare identifier ``snapshot`` — the lake's own bound view name — and then
 substitutes that resolved text, parenthesized as a derived table, for
 every bare ``snapshot`` reference the profiler's SQL builders emit. The
 lake still binds ``snapshot`` from the physical parquet exactly as
-before, sees the same kind of SQL string on the same endpoint, and so
-applies the same resource limits and forbidden-pattern screen it always
-did — there is no new surface to secure. Absent ``wrapper_sql``, none of
+before and sees the same kind of SQL string on the same endpoint. The
+wrapper SQL is user-written, though, so this does put caller SQL on the
+lake's endpoint: the lake's regex screen is only depth, and what bounds the
+statement is the lake confining its DuckDB connection to the bound
+snapshot before it runs. Absent ``wrapper_sql``, none of
 this fires: SQL passes through byte-identical to before this feature
 existed.
 """
@@ -44,7 +47,6 @@ from __future__ import annotations
 
 import io
 import os
-from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
@@ -52,15 +54,16 @@ from uuid import UUID
 import httpx
 import pyarrow.ipc as ipc
 
+from freyja import trace
+from freyja.executors._bound import WrapperBoundExecutor
+
 # The substitution machinery — pattern, collision guard, ${SNAPSHOT}
 # resolution — lives in freyja/executors/binding.py, shared with the
 # federated scan executor. WrapperSqlRejected is re-exported here because
 # it predates the split and callers import it from this module.
 from freyja.executors.binding import (
     WrapperSqlRejected,
-    reject_colliding_columns,
     resolve_wrapper_sql,
-    substitute_wrapper,
 )
 
 __all__ = [
@@ -94,7 +97,7 @@ class LakeQueryError(RuntimeError):
     """Raised when the lake returns a non-2xx, or the result can't be parsed."""
 
 
-class LakeQueryExecutor:
+class LakeQueryExecutor(WrapperBoundExecutor):
     """
     Implements ``QueryExecutor`` against a single snapshot in aran-lake.
 
@@ -110,6 +113,7 @@ class LakeQueryExecutor:
         snapshot_id: UUID,
         *,
         actor_id: UUID | None = None,
+        correlation_id: str | None = None,
         client: httpx.Client | None = None,
         row_limit: int | None = None,
         wrapper_sql: str | None = None,
@@ -126,6 +130,7 @@ class LakeQueryExecutor:
         self._tenant_id = str(tenant_id)
         self._snapshot_id = str(snapshot_id)
         self._actor_id = str(actor_id) if actor_id else None
+        self._correlation_id = correlation_id
         self._owned_client = client is None
         self._client = client or httpx.Client(timeout=config.timeout_seconds)
         self._row_limit = row_limit
@@ -135,79 +140,7 @@ class LakeQueryExecutor:
         if self._owned_client:
             self._client.close()
 
-    def __enter__(self) -> LakeQueryExecutor:
-        return self
-
-    def __exit__(self, *exc: Any) -> None:
-        self.close()
-
-    # -- public API ---------------------------------------------------
-
-    def fetch_row(self, sql: str) -> Mapping[str, Any]:
-        table = self._query_arrow(self._resolve_sql(sql))
-        if table.num_rows == 0:
-            return {}
-        # to_pydict is cheap for a one-row table; gives us native Python
-        # scalars (ints, floats, strings, datetimes) instead of pyarrow
-        # scalars. Keeps the metric post-processing simple.
-        return {name: col[0] for name, col in table.to_pydict().items()}
-
-    def fetch_table(self, sql: str) -> list[Mapping[str, Any]]:
-        table = self._query_arrow(self._resolve_sql(sql))
-        return table.to_pylist()
-
-    def fetch_columns(self) -> list[tuple[str, str]]:
-        # The lake exposes snapshot columns via ``DESCRIBE snapshot`` — or,
-        # with a wrapper bound, ``DESCRIBE (<resolved wrapper sql>)``, which
-        # reports the WRAPPER's output columns. That's what makes column
-        # selection downstream (_select_columns in profiler.py) profile the
-        # wrapper's output instead of the raw snapshot's.
-        #
-        # Built directly here rather than via _resolve_sql/fetch_table:
-        # DESCRIBE does not accept a trailing alias after a parenthesized
-        # query (confirmed against DuckDB directly — `DESCRIBE (...) AS x`
-        # is a parse error, `DESCRIBE (...)` is not), so the wrapper form
-        # below intentionally omits the alias _resolve_sql would add.
-        #
-        # We cache so subsequent calls within the same profile run are free.
-        if self._schema_cache is not None:
-            return self._schema_cache
-        describe_sql = (
-            f"DESCRIBE ({self._resolved_wrapper_sql})"
-            if self._resolved_wrapper_sql is not None
-            else "DESCRIBE snapshot"
-        )
-        table = self._query_arrow(describe_sql)
-        rows = table.to_pylist()
-        # DuckDB's DESCRIBE returns columns named: column_name,
-        # column_type, null, key, default, extra.
-        columns = [(r["column_name"], r["column_type"]) for r in rows]
-        if self._resolved_wrapper_sql is not None:
-            # A collision would corrupt the composed metrics SQL into a
-            # bind error whose "column ... not found" message is exactly
-            # the substring execute_profile's error-mapping heuristic uses
-            # to (wrongly) report a missing *snapshot* — see binding.py.
-            reject_colliding_columns(columns)
-        self._schema_cache = columns
-        return self._schema_cache
-
     # -- internals ----------------------------------------------------
-
-    def _resolve_sql(self, sql: str) -> str:
-        """
-        Redirect the profiler's ``snapshot`` reference to the bound
-        wrapper's output (``freyja.executors.binding``); a no-op when no
-        wrapper is bound.
-
-        Only ``fetch_row``/``fetch_table`` route through here: they carry
-        the profiler's generic, ``snapshot``-shaped SQL. ``fetch_columns``
-        builds its own DESCRIBE text and calls ``_query_arrow`` directly
-        (see its docstring) — re-running this substitution over
-        already-resolved wrapper SQL, which legitimately contains the bare
-        word ``snapshot`` meant to survive untouched to the lake, would
-        double-substitute it.
-        """
-        return substitute_wrapper(sql, self._resolved_wrapper_sql)
 
     def _query_arrow(self, sql: str):
         headers = {
@@ -217,6 +150,8 @@ class LakeQueryExecutor:
         }
         if self._actor_id is not None:
             headers["X-Actor-Id"] = self._actor_id
+        if self._correlation_id is not None:
+            headers[trace.HEADER] = self._correlation_id
 
         body: dict[str, Any] = {"snapshot_id": self._snapshot_id, "sql": sql}
         if self._row_limit is not None:

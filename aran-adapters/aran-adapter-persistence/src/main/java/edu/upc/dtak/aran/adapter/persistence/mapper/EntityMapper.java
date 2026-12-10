@@ -3,6 +3,7 @@ package edu.upc.dtak.aran.adapter.persistence.mapper;
 import edu.upc.dtak.aran.adapter.persistence.entity.*;
 import edu.upc.dtak.aran.core.domain.*;
 import org.jspecify.annotations.NullMarked;
+import org.jspecify.annotations.Nullable;
 import java.util.UUID;
 
 /**
@@ -69,11 +70,11 @@ public final class EntityMapper {
     // --- ProjectMember ------------------------------------------------------
 
     public static ProjectMember toDomain(ProjectMemberEntity e) {
-        return new ProjectMember(e.getId(), e.getProjectId(), e.getUserId(), e.getAddedAt());
+        return new ProjectMember(e.getId(), e.getProjectId(), e.getUserId(), e.getAddedAt(), e.getRole());
     }
 
     public static ProjectMemberEntity toEntity(ProjectMember pm) {
-        return new ProjectMemberEntity(pm.id(), pm.projectId(), pm.userId(), pm.addedAt());
+        return new ProjectMemberEntity(pm.id(), pm.projectId(), pm.userId(), pm.addedAt(), pm.role());
     }
 
     // --- DataRepository -----------------------------------------------------
@@ -85,14 +86,14 @@ public final class EntityMapper {
                     relational.getProjectId(),
                     relational.getTenantId(),
                     relational.getName(),
-                    relational.getDescription() != null ? relational.getDescription() : "",
+                    orEmpty(relational.getDescription()),
                     relational.getEngine(),
                     relational.getHost(),
                     relational.getPort() != null ? relational.getPort() : 0,
                     relational.getDatabase(),
-                    relational.getUsername() != null ? relational.getUsername() : "",
-                    relational.getPassword() != null ? relational.getPassword() : "",
-                    relational.getSchema() != null ? relational.getSchema() : "",
+                    orEmpty(relational.getUsername()),
+                    orEmpty(relational.getPassword()),
+                    orEmpty(relational.getSchema()),
                     relational.isFederated()
             );
         } else if (e instanceof ObjectStorageRepositoryEntity objectStorage) {
@@ -101,13 +102,13 @@ public final class EntityMapper {
                     objectStorage.getProjectId(),
                     objectStorage.getTenantId(),
                     objectStorage.getName(),
-                    objectStorage.getDescription() != null ? objectStorage.getDescription() : "",
+                    orEmpty(objectStorage.getDescription()),
                     objectStorage.getProvider(),
-                    objectStorage.getEndpoint() != null ? objectStorage.getEndpoint() : "",
+                    orEmpty(objectStorage.getEndpoint()),
                     objectStorage.getBucketName(),
-                    objectStorage.getAccessKey() != null ? objectStorage.getAccessKey() : "",
-                    objectStorage.getSecretKey() != null ? objectStorage.getSecretKey() : "",
-                    objectStorage.getRegion() != null ? objectStorage.getRegion() : ""
+                    orEmpty(objectStorage.getAccessKey()),
+                    orEmpty(objectStorage.getSecretKey()),
+                    orEmpty(objectStorage.getRegion())
             );
         } else if (e instanceof FileSystemRepositoryEntity fileSystem) {
             return new FileSystemRepository(
@@ -115,7 +116,7 @@ public final class EntityMapper {
                     fileSystem.getProjectId(),
                     fileSystem.getTenantId(),
                     fileSystem.getName(),
-                    fileSystem.getDescription() != null ? fileSystem.getDescription() : ""
+                    orEmpty(fileSystem.getDescription())
             );
         } else if (e instanceof SingerTapRepositoryEntity tap) {
             return new SingerTapRepository(
@@ -123,7 +124,7 @@ public final class EntityMapper {
                     tap.getProjectId(),
                     tap.getTenantId(),
                     tap.getName(),
-                    tap.getDescription() != null ? tap.getDescription() : "",
+                    orEmpty(tap.getDescription()),
                     tap.getTapId(),
                     // The record normalises a null/blank config to "{}" itself.
                     tap.getTapConfig()
@@ -134,15 +135,15 @@ public final class EntityMapper {
                     iceberg.getProjectId(),
                     iceberg.getTenantId(),
                     iceberg.getName(),
-                    iceberg.getDescription() != null ? iceberg.getDescription() : "",
+                    orEmpty(iceberg.getDescription()),
                     iceberg.getCatalogUri(),
-                    iceberg.getWarehouse() != null ? iceberg.getWarehouse() : "",
-                    iceberg.getCatalogToken() != null ? iceberg.getCatalogToken() : "",
+                    orEmpty(iceberg.getWarehouse()),
+                    orEmpty(iceberg.getCatalogToken()),
                     iceberg.getProvider() != null ? iceberg.getProvider() : "S3",
-                    iceberg.getEndpoint() != null ? iceberg.getEndpoint() : "",
-                    iceberg.getAccessKey() != null ? iceberg.getAccessKey() : "",
-                    iceberg.getSecretKey() != null ? iceberg.getSecretKey() : "",
-                    iceberg.getRegion() != null ? iceberg.getRegion() : ""
+                    orEmpty(iceberg.getEndpoint()),
+                    orEmpty(iceberg.getAccessKey()),
+                    orEmpty(iceberg.getSecretKey()),
+                    orEmpty(iceberg.getRegion())
             );
         }
         throw new IllegalArgumentException("Unknown repository entity type: " + e.getClass());
@@ -221,11 +222,14 @@ public final class EntityMapper {
         java.util.List<ColumnProfile> columns = e.getColumns() != null
                 ? e.getColumns().stream().map(EntityMapper::toDomain).toList()
                 : java.util.List.of();
-        return new Dataset(e.getId(), e.getRepositoryId(), e.getName(), e.getDescription() != null ? e.getDescription() : "", e.getSnapshotId(), columns, e.getGraphJson(), e.getBootstrapStatus());
+        return new Dataset(e.getId(), e.getRepositoryId(), e.getName(), orEmpty(e.getDescription()), e.getSnapshotId(), columns, e.getGraphJson(), e.getBootstrapStatus(), e.getDisplayLabel());
     }
 
     public static DatasetEntity toEntity(Dataset d, UUID tenantId) {
         DatasetEntity datasetEntity = new DatasetEntity(d.id(), d.repositoryId(), tenantId, d.name(), d.description(), d.snapshotId());
+        // Only an insert maps the record into a new entity, so this is the label's one write
+        // besides relabel (DatasetRepository.save).
+        datasetEntity.setDisplayLabel(d.displayLabel());
         datasetEntity.setGraphJson(d.graphJson());
         datasetEntity.setBootstrapStatus(d.bootstrapStatus());
         if (d.columns() != null) {
@@ -240,16 +244,6 @@ public final class EntityMapper {
     // --- ColumnProfile -------------------------------------------------------
 
     public static ColumnProfile toDomain(ColumnProfileEntity e) {
-        java.util.List<String> commonValues = e.getCommonValues() == null || e.getCommonValues().isBlank()
-                ? java.util.List.of()
-                : java.util.Arrays.asList(e.getCommonValues().split(","));
-        java.util.List<String> commonValuesSoundex = e.getCommonValuesSoundex() == null || e.getCommonValuesSoundex().isBlank()
-                ? java.util.List.of()
-                : java.util.Arrays.asList(e.getCommonValuesSoundex().split(","));
-        java.util.List<String> valueHashSample = e.getValueHashSample() == null || e.getValueHashSample().isBlank()
-                ? java.util.List.of()
-                : java.util.Arrays.asList(e.getValueHashSample().split(","));
-
         return new ColumnProfile(
                 e.getId(),
                 e.getDataset().getId(),
@@ -281,11 +275,11 @@ public final class EntityMapper {
                 e.getLastWord(),
                 e.isEmpty(),
                 e.isBinary(),
-                commonValues,
-                commonValuesSoundex,
+                splitCsv(e.getCommonValues()),
+                splitCsv(e.getCommonValuesSoundex()),
                 e.getSubject(),
                 e.getClassIri(),
-                valueHashSample
+                splitCsv(e.getValueHashSample())
         );
     }
 
@@ -339,6 +333,7 @@ public final class EntityMapper {
         return new GraphVersion(
                 e.getId(),
                 e.getTenantId(),
+                e.getProjectId(),
                 e.getVersionNumber(),
                 e.getStatus(),
                 e.getCreatedAt(),
@@ -361,6 +356,7 @@ public final class EntityMapper {
         return new TenantGraphVersionEntity(
                 v.id(),
                 tenantId,
+                v.projectId(),
                 v.versionNumber(),
                 v.status(),
                 v.createdAt(),
@@ -384,5 +380,16 @@ public final class EntityMapper {
                 fk.id(), fk.tenantId(), fk.repositoryId(),
                 fk.fromDatasetId(), new java.util.ArrayList<>(fk.fromCols()),
                 fk.toDatasetId(), new java.util.ArrayList<>(fk.toCols()));
+    }
+
+    private static String orEmpty(@Nullable String value) {
+        return value != null ? value : "";
+    }
+
+    /** A comma-joined column as its list; blank (or a row from before the column existed) is empty. */
+    private static java.util.List<String> splitCsv(@Nullable String joined) {
+        return joined == null || joined.isBlank()
+                ? java.util.List.of()
+                : java.util.Arrays.asList(joined.split(","));
     }
 }

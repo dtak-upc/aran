@@ -49,6 +49,13 @@ public class TenantMemberService {
     private static final int PASSWORD_LENGTH = 16;
     private static final SecureRandom RANDOM = new SecureRandom();
 
+    /**
+     * The username of the account the shipped realm seeds for the web client's in-browser
+     * simulation. Its password is published, so as a member it would be a credential anyone can
+     * read. Every way of adding a member refuses it through {@link #refuseDemonstrationAccount}.
+     */
+    public static final String DEMO_USERNAME = "demo";
+
     private final TenantRepository tenants;
     private final UserRepository users;
     private final IdentityProviderPort identityProvider;
@@ -137,6 +144,7 @@ public class TenantMemberService {
 
         Optional<String> existing = identityProvider.findSubjectByEmail(normalisedEmail);
         if (existing.isPresent()) {
+            refuseDemonstrationAccount(identityProvider, existing.get(), normalisedEmail);
             return reinstate(actor, existing.get(), normalisedEmail, role);
         }
 
@@ -167,9 +175,10 @@ public class TenantMemberService {
      * <p>Only one case is a reinstatement: Aran knows the account (a {@link User} row exists for
      * its subject), it belongs to no organization, and <em>this</em> organization's own record
      * shows it ended that membership ({@link AuditService#removedFromTenant}). Everything else is
-     * a {@link MemberConflictException}: a member of this tenant already, a member of another
-     * (V23), an account Aran has never seen, or a membership-less account this organization never
-     * let go of — removed from, or left, another organization, or signed in and never added.
+     * a {@link ConflictException}, each with its own code: a member of this tenant already, a
+     * member of another (V23), an account Aran has never seen, or a membership-less account this
+     * organization never let go of — removed from, or left, another organization, or signed in
+     * and never added.
      * Those accounts are not this tenant's to re-enable: another organization's owner disabled
      * one, and may know its password.
      *
@@ -189,23 +198,27 @@ public class TenantMemberService {
      */
     private CreatedMember reinstate(AuthenticatedUser actor, String subject, String email,
                                     TenantRole role) {
-        User user = users.findBySubject(subject).orElseThrow(() -> new MemberConflictException(
+        User user = users.findBySubject(subject).orElseThrow(() -> new ConflictException(
+                ConflictException.ACCOUNT_NEVER_SIGNED_IN,
                 "An account for " + email + " already exists but has never signed in to Aran, so "
                         + "it cannot be added from here. Ask them to sign in once, then add them "
                         + "again."));
 
         List<Membership> held = tenants.findMembershipsForUser(user.id());
         if (held.stream().anyMatch(m -> m.tenantId().equals(actor.tenantId()))) {
-            throw new MemberConflictException(email + " is already a member of this organization.");
+            throw new ConflictException(ConflictException.ALREADY_A_MEMBER,
+                    email + " is already a member of this organization.");
         }
         if (!held.isEmpty()) {
-            throw new MemberConflictException(email + " belongs to another organization. An "
-                    + "account can belong to one organization only.");
+            throw new ConflictException(ConflictException.MEMBER_OF_ANOTHER_ORGANIZATION,
+                    email + " belongs to another organization. An account can belong to one "
+                            + "organization only.");
         }
         if (!audit.removedFromTenant(actor.tenantId(), user.id())) {
-            throw new MemberConflictException("An Aran account for " + email + " already exists "
-                    + "and was not removed from this organization, so it cannot be added from "
-                    + "here. Ask your Aran administrator to move it.");
+            throw new ConflictException(ConflictException.NOT_REMOVED_FROM_THIS_ORGANIZATION,
+                    "An Aran account for " + email + " already exists and was not removed from "
+                            + "this organization, so it cannot be added from here. Ask your Aran "
+                            + "administrator to move it.");
         }
 
         Membership membership = tenants.saveMembership(new Membership(
@@ -231,7 +244,7 @@ public class TenantMemberService {
             // A tenant with no owner cannot be administered by anyone, including by whoever
             // just did this to it.
             throw new IllegalArgumentException(
-                    "this is the tenant's only owner; promote someone else first");
+                    "this is the organization's only owner; promote someone else first");
         }
 
         Membership updated = tenants.saveMembership(new Membership(
@@ -267,7 +280,7 @@ public class TenantMemberService {
         }
         Membership membership = membershipInOwnTenant(actor, userId);
         if (membership.role() == TenantRole.OWNER && tenants.countOwners(actor.tenantId()) <= 1) {
-            throw new IllegalArgumentException("this is the tenant's only owner");
+            throw new IllegalArgumentException("this is the organization's only owner");
         }
 
         MemberDepartureService.Departure departure =
@@ -338,12 +351,12 @@ public class TenantMemberService {
     private Membership membershipInOwnTenant(AuthenticatedUser actor, UUID userId) {
         return tenants.findMembership(userId, actor.tenantId())
                 .orElseThrow(() -> new ResourceNotFoundException(
-                        "that user is not a member of this tenant"));
+                        "that user is not a member of this organization"));
     }
 
     private static void requireOwner(AuthenticatedUser actor) {
         if (!actor.canAdministerTenant()) {
-            throw new AccessDeniedException("only a tenant owner can manage members");
+            throw new AccessDeniedException("only an organization owner can manage members");
         }
     }
 
@@ -359,5 +372,21 @@ public class TenantMemberService {
             sb.append(PASSWORD_ALPHABET.charAt(RANDOM.nextInt(PASSWORD_ALPHABET.length())));
         }
         return sb.toString();
+    }
+
+    /**
+     * Refuses the realm's seeded demonstration account, whichever route adds a member: by email
+     * here, by account id on {@code TenantOwnerService} and {@code TenantAdminService}, and as a
+     * new organization's first owner. One route left open is enough to make the published
+     * password a member's credential.
+     */
+    static void refuseDemonstrationAccount(IdentityProviderPort identityProvider, String subject,
+                                           String shownAs) {
+        if (identityProvider.findSubjectByUsername(DEMO_USERNAME)
+                .filter(subject::equals).isPresent()) {
+            throw new ConflictException(ConflictException.DEMONSTRATION_ACCOUNT,
+                    shownAs + " is the built-in demonstration account. Its password "
+                            + "is published, so it cannot be added to an organization.");
+        }
     }
 }

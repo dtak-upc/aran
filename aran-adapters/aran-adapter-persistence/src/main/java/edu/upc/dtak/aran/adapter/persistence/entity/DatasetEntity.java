@@ -17,7 +17,6 @@ import lombok.AccessLevel;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
-import org.hibernate.annotations.Filter;
 import org.hibernate.annotations.JdbcTypeCode;
 import org.hibernate.type.SqlTypes;
 import jakarta.persistence.EnumType;
@@ -26,8 +25,6 @@ import edu.upc.dtak.aran.core.domain.DatasetStatus;
 
 /**
  * JPA entity for a dataset.
- *
- * <p>Uses the shared-schema tenant boundary filter to enforce isolation.
  */
 @Entity
 @Table(
@@ -37,11 +34,10 @@ import edu.upc.dtak.aran.core.domain.DatasetStatus;
                 columnNames = {"repository_id", "name"}
         )
 )
-@Filter(name = "tenantFilter", condition = "tenant_id = :tenantId")
 @Getter
 @Setter
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
-public class DatasetEntity {
+public class DatasetEntity implements TenantOwned {
 
     @Id
     @Column(nullable = false, updatable = false)
@@ -59,8 +55,23 @@ public class DatasetEntity {
     @Column(nullable = true)
     private String description;
 
+    /**
+     * The editable name over the immutable identifier {@link #name} (V50, UI-OD8). Written on
+     * insert and by {@code JpaDatasetRepository.relabel} only — see {@code DatasetRepository.save}.
+     */
+    @Column(name = "display_label", length = 200)
+    private String displayLabel;
+
     @Column(name = "snapshot_id", nullable = true)
     private String snapshotId;
+
+    /**
+     * When {@link #snapshotId} last changed (V49, UI Tier C1) — the age of the copy queries read.
+     * Written only by {@code JpaDatasetRepository.save}, never by the domain: every path that
+     * attaches a copy goes through it, so none has to remember to stamp it.
+     */
+    @Column(name = "snapshot_at")
+    private java.time.Instant snapshotAt;
 
     @JdbcTypeCode(SqlTypes.JSON)
     @Column(name = "graph_json", columnDefinition = "jsonb")

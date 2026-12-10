@@ -145,7 +145,8 @@ class RelationalEnginesTest {
                     .doesNotContain("warehouse");
             assertThat(scan.get().setupSql()).first().isEqualTo("INSTALL postgres");
             assertThat(scan.get().setupSql()).last().asString()
-                    .startsWith("ATTACH IF NOT EXISTS '' AS " + scan.get().attachAlias())
+                    .startsWith("ATTACH IF NOT EXISTS 'connect_timeout=10' AS "
+                            + scan.get().attachAlias())
                     .contains("TYPE postgres")
                     .endsWith("READ_ONLY)");
         }

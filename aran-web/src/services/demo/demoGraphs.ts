@@ -1,4 +1,4 @@
-import type { GraphEdge, GraphNode } from '../types'
+import type { GraphEdge, GraphNode, SchemaGraph, SourceGraph } from '../types'
 import {
   DEMO_DATASET,
   GLOBAL_NS,
@@ -8,18 +8,9 @@ import {
   sourceColumnIri,
 } from './demoWorld'
 
-interface DemoGraph {
-  datasetId: string
-  graphUri: string
-  tripleCount: number
-  empty: boolean
-  nodes: GraphNode[]
-  edges: GraphEdge[]
-}
-
 /** One source graph per bootstrapped dataset — what `GET /graph/source/{id}` returns, and what
  *  the Alignments view's left/right node pickers render for selection. */
-function sourceGraph(datasetId: string, datasetName: string, className: string, columns: string[]): DemoGraph {
+function sourceGraph(datasetId: string, datasetName: string, className: string, columns: string[]): SourceGraph {
   const classIri = sourceClassIri(datasetId, datasetName)
   const nodes: GraphNode[] = [
     { id: classIri, iri: classIri, label: className, type: 'class' },
@@ -36,7 +27,7 @@ function sourceGraph(datasetId: string, datasetName: string, className: string, 
   }
 }
 
-export const DEMO_SOURCE_GRAPHS: Record<string, DemoGraph> = {
+export const DEMO_SOURCE_GRAPHS: Record<string, SourceGraph> = {
   [DEMO_DATASET.acm]: sourceGraph(DEMO_DATASET.acm, 'acm_papers', 'Paper', ['paper_id', 'title', 'year', 'venue', 'author_id']),
   [DEMO_DATASET.semantic]: sourceGraph(DEMO_DATASET.semantic, 'semantic_papers', 'Paper', ['doi', 'title', 'year', 'authors', 'citation_count']),
   [DEMO_DATASET.researchers]: sourceGraph(DEMO_DATASET.researchers, 'researchers', 'Researcher', ['researcher_id', 'full_name', 'affiliation', 'country', 'h_index']),
@@ -44,7 +35,7 @@ export const DEMO_SOURCE_GRAPHS: Record<string, DemoGraph> = {
 
 /** The promoted integrated schema graph — `GET /graph/schema/{versionId}`, shown after a
  *  compile/promote and behind the Versions view's history inspection. */
-export const DEMO_SCHEMA_GRAPH = (() => {
+export const DEMO_SCHEMA_GRAPH: SchemaGraph = (() => {
   const paperProps = ['pid', 'title', 'year', 'venue', 'authorId', 'citation_count']
   const researcherProps = ['researcherId', 'name', 'affiliation', 'country', 'hIndex']
   const nodes: GraphNode[] = [

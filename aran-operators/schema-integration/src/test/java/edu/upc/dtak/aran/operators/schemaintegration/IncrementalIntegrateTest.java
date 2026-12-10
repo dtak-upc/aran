@@ -10,6 +10,7 @@ import edu.upc.dtak.aran.core.domain.GraphVersion;
 import edu.upc.dtak.aran.core.operator.OperatorRequest;
 import edu.upc.dtak.aran.core.operator.OperatorResult;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
+import edu.upc.dtak.aran.core.testing.InMemoryGraphStore;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -33,6 +34,7 @@ class IncrementalIntegrateTest {
     private static final String TENANT = UUID.randomUUID().toString();
     private static final UUID USER = UUID.randomUUID();
     private static final UUID MODEL = UUID.randomUUID();
+    private static final UUID PROJECT = UUID.randomUUID();
     private static final UUID DS_A = UUID.randomUUID();
     private static final UUID DS_B = UUID.randomUUID();
     private static final UUID DS_C = UUID.randomUUID();
@@ -45,7 +47,7 @@ class IncrementalIntegrateTest {
     private final ObjectMapper om = new ObjectMapper();
     private final DatasetRepository datasetRepository = mock(DatasetRepository.class);
 
-    private SchemaIntegrationOperator operatorOn(StatefulGraphStore store) {
+    private SchemaIntegrationOperator operatorOn(InMemoryGraphStore store) {
         return new SchemaIntegrationOperator(store, om, datasetRepository);
     }
 
@@ -86,8 +88,15 @@ class IncrementalIntegrateTest {
         return row;
     }
 
-    /** A source graph: one class carrying several datatype properties. */
+    /** A source graph as bootstrap leaves one: a class with its wrapper and several columns. */
     private static Model sourceWithProps(String ns, String cls, String... props) {
+        Model m = columnsWithoutWrapper(ns, cls, props);
+        m.add(m.createResource(ns + cls), m.createProperty(IntegrationVocab.WRAPPER_SQL),
+                "SELECT * FROM ${SNAPSHOT}");
+        return m;
+    }
+
+    private static Model columnsWithoutWrapper(String ns, String cls, String... props) {
         Model m = ModelFactory.createDefaultModel();
         Resource c = m.createResource(ns + cls);
         m.add(c, RDF.type, RDFS.Class);
@@ -118,18 +127,20 @@ class IncrementalIntegrateTest {
         params.put("sourceDatasetIds", datasetIdsJson);
         params.put("alignments", alignmentsJson);
         params.put("modelId", MODEL.toString());
+        params.put("projectId", PROJECT.toString());
         return op.execute(new OperatorRequest(TENANT, USER, "compile", params));
     }
 
-    private GraphVersion promoteDraft(StatefulGraphStore store, String draftVersionId) {
-        return store.promote(new TenantContext(TENANT), UUID.fromString(draftVersionId),
+    private GraphVersion promoteDraft(InMemoryGraphStore store, String draftVersionId) {
+        return store.promote(new TenantContext(TENANT), PROJECT, UUID.fromString(draftVersionId),
                 new AuditedActor(USER));
     }
 
     /** The active integrated graph with the model-marker triple removed, for structural comparison. */
-    private static Model activeWithoutMarker(StatefulGraphStore store) {
+    private static Model activeWithoutMarker(InMemoryGraphStore store) {
         Model active = store.query(new TenantContext(TENANT),
-                "CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <urn:aran:schema> { ?s ?p ?o } }");
+                "CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <" + edu.upc.dtak.aran.core.domain.SchemaGraphs.active(PROJECT)
+                        + "> { ?s ?p ?o } }");
         Property marker = active.createProperty(INTEGRATION_MODEL);
         active.removeAll(null, marker, null);
         return active;
@@ -139,7 +150,7 @@ class IncrementalIntegrateTest {
     @DisplayName("equivalence oracle: incremental (A+B baseline, then +C) ≡ full rebuild of A+B+C")
     void incremental_equals_rebuild() {
         // ── Full rebuild of A+B+C in one shot ──
-        StatefulGraphStore rebuildStore = new StatefulGraphStore();
+        InMemoryGraphStore rebuildStore = new InMemoryGraphStore();
         rebuildStore.stageSource(DS_A, source(A_NS, "Person", "name"));
         rebuildStore.stageSource(DS_B, source(B_NS, "Employee", "fullName"));
         rebuildStore.stageSource(DS_C, source(C_NS, "Contractor", "displayName"));
@@ -155,7 +166,7 @@ class IncrementalIntegrateTest {
         Model gRebuild = activeWithoutMarker(rebuildStore);
 
         // ── Incremental: build A+B baseline, promote, then add C without the old sources ──
-        StatefulGraphStore incrStore = new StatefulGraphStore();
+        InMemoryGraphStore incrStore = new InMemoryGraphStore();
         incrStore.stageSource(DS_A, source(A_NS, "Person", "name"));
         incrStore.stageSource(DS_B, source(B_NS, "Employee", "fullName"));
         incrStore.stageSource(DS_C, source(C_NS, "Contractor", "displayName"));
@@ -183,6 +194,45 @@ class IncrementalIntegrateTest {
     }
 
     @Test
+    @DisplayName("a compile is refused when an aligned class has columns and no wrapper, naming the class")
+    void compile_refuses_a_class_with_columns_and_no_wrapper() {
+        InMemoryGraphStore store = new InMemoryGraphStore();
+        store.stageSource(DS_A, sourceWithProps(A_NS, "Person", "name"));
+        store.stageSource(DS_B, columnsWithoutWrapper(B_NS, "Employee", "fullName"));
+        String aligned = alignments(classAlign(A_NS + "Person", B_NS + "Employee", "Person", null));
+
+        OperatorResult refused = compile(operatorOn(store), json(DS_A, DS_B), aligned);
+
+        assertThat(refused.success()).isFalse();
+        assertThat(refused.errorCode()).isEqualTo("SOURCE_CLASS_WITHOUT_WRAPPER");
+        assertThat(refused.errorMessage()).startsWith("Class 'Employee'")
+                .endsWith("has columns and no wrapper, so it would add no rows to 'Person'."
+                        + " Re-bootstrap the dataset, then rebuild.");
+        assertThat(refused.data()).as("the class, its dataset and the integrated class, by id")
+                .containsEntry("datasetId", DS_B.toString())
+                .containsEntry("classIri", B_NS + "Employee")
+                .containsEntry("integratedClassIri", IntegrationVocab.INTEGRATION_NS + "Person");
+    }
+
+    @Test
+    @DisplayName("the model's own wrapper for that class is as good as a generated one")
+    void compile_accepts_the_models_wrapper() {
+        InMemoryGraphStore store = new InMemoryGraphStore();
+        store.stageSource(DS_A, sourceWithProps(A_NS, "Person", "name"));
+        store.stageSource(DS_B, columnsWithoutWrapper(B_NS, "Employee", "fullName"));
+        Map<String, String> params = new LinkedHashMap<>();
+        params.put("sourceDatasetIds", json(DS_A, DS_B));
+        params.put("alignments", alignments(classAlign(A_NS + "Person", B_NS + "Employee", "Person", null)));
+        params.put("modelId", MODEL.toString());
+        params.put("projectId", PROJECT.toString());
+        params.put("classWrappers", "{\"" + B_NS + "Employee\": {\"sql\": \"SELECT * FROM ${SNAPSHOT}\"}}");
+
+        OperatorResult compiled = operatorOn(store).execute(new OperatorRequest(TENANT, USER, "compile", params));
+
+        assertThat(compiled.success()).as(String.valueOf(compiled.errorMessage())).isTrue();
+    }
+
+    @Test
     @DisplayName("equivalence oracle: JOIN alignment on the incrementally-added source ≡ full rebuild")
     void incremental_equals_rebuild_with_join() {
         // A carries the join key (deptId); C is the new source joined onto it.
@@ -196,7 +246,7 @@ class IncrementalIntegrateTest {
                 "deptLink|worksIn|forward", "join", null);
 
         // ── Rebuild A+B+C in one shot ──
-        StatefulGraphStore rs = new StatefulGraphStore();
+        InMemoryGraphStore rs = new InMemoryGraphStore();
         rs.stageSource(DS_A, srcA);
         rs.stageSource(DS_B, srcB);
         rs.stageSource(DS_C, srcC);
@@ -206,7 +256,7 @@ class IncrementalIntegrateTest {
         Model gRebuild = activeWithoutMarker(rs);
 
         // ── Incremental: A+B baseline, then +C carrying the join ──
-        StatefulGraphStore is = new StatefulGraphStore();
+        InMemoryGraphStore is = new InMemoryGraphStore();
         is.stageSource(DS_A, srcA);
         is.stageSource(DS_B, srcB);
         is.stageSource(DS_C, srcC);
@@ -241,7 +291,7 @@ class IncrementalIntegrateTest {
         Map<String, String> dtAC = align(A_NS + "name", C_NS + "displayName", "name", "datatype", null);
 
         // ── Rebuild: everything applies in one pass ──
-        StatefulGraphStore rs = new StatefulGraphStore();
+        InMemoryGraphStore rs = new InMemoryGraphStore();
         rs.stageSource(DS_A, srcA);
         rs.stageSource(DS_B, srcB);
         rs.stageSource(DS_C, srcC);
@@ -252,7 +302,7 @@ class IncrementalIntegrateTest {
         Model gRebuild = activeWithoutMarker(rs);
 
         // ── Incremental: dtAC is handed in at baseline and must come back deferred ──
-        StatefulGraphStore is = new StatefulGraphStore();
+        InMemoryGraphStore is = new InMemoryGraphStore();
         is.stageSource(DS_A, srcA);
         is.stageSource(DS_B, srcB);
         is.stageSource(DS_C, srcC);
@@ -285,7 +335,7 @@ class IncrementalIntegrateTest {
     @Test
     @DisplayName("rejects a stale base (baseVersionId != current active) with STALE_INCREMENTAL_BASE")
     void rejects_stale_base() {
-        StatefulGraphStore store = new StatefulGraphStore();
+        InMemoryGraphStore store = new InMemoryGraphStore();
         store.stageSource(DS_A, source(A_NS, "Person", "name"));
         store.stageSource(DS_B, source(B_NS, "Employee", "fullName"));
         store.stageSource(DS_C, source(C_NS, "Contractor", "displayName"));
@@ -305,7 +355,7 @@ class IncrementalIntegrateTest {
     @Test
     @DisplayName("rejects a base graph owned by a different model with INCREMENTAL_BASE_MODEL_MISMATCH")
     void rejects_foreign_model_base() {
-        StatefulGraphStore store = new StatefulGraphStore();
+        InMemoryGraphStore store = new InMemoryGraphStore();
         store.stageSource(DS_A, source(A_NS, "Person", "name"));
         store.stageSource(DS_B, source(B_NS, "Employee", "fullName"));
         store.stageSource(DS_C, source(C_NS, "Contractor", "displayName"));
@@ -319,6 +369,7 @@ class IncrementalIntegrateTest {
         Map<String, String> params = incrementalParams(base.id(), DS_C,
                 alignments(classAlign(A_NS + "Person", C_NS + "Contractor", "Person", null)), "[]");
         params.put("modelId", UUID.randomUUID().toString());
+        params.put("projectId", PROJECT.toString());
         OperatorResult incr = op.execute(new OperatorRequest(TENANT, USER, "incremental-integrate", params));
         assertThat(incr.success()).isFalse();
         assertThat(incr.errorCode()).isEqualTo("INCREMENTAL_BASE_MODEL_MISMATCH");
@@ -327,7 +378,7 @@ class IncrementalIntegrateTest {
     @Test
     @DisplayName("rejects re-adding a source already represented in the base graph")
     void rejects_source_already_integrated() {
-        StatefulGraphStore store = new StatefulGraphStore();
+        InMemoryGraphStore store = new InMemoryGraphStore();
         store.stageSource(DS_A, source(A_NS, "Person", "name"));
         store.stageSource(DS_B, source(B_NS, "Employee", "fullName"));
         SchemaIntegrationOperator op = operatorOn(store);
@@ -341,6 +392,7 @@ class IncrementalIntegrateTest {
                 alignments(classAlign(A_NS + "Person", B_NS + "Employee", "Person", null)), "[]"));
         assertThat(incr.success()).isFalse();
         assertThat(incr.errorCode()).isEqualTo("SOURCE_ALREADY_INTEGRATED");
+        assertThat(incr.data()).containsEntry("datasetId", DS_A.toString()).containsKey("classIri");
     }
 
     // ── request helpers ──────────────────────────────────────────────────────────
@@ -355,6 +407,7 @@ class IncrementalIntegrateTest {
                                                   String newMappings, String deferredMappings) {
         Map<String, String> params = new LinkedHashMap<>();
         params.put("modelId", MODEL.toString());
+        params.put("projectId", PROJECT.toString());
         params.put("baseVersionId", baseVersionId.toString());
         params.put("newDatasetId", newDatasetId.toString());
         params.put("newMappings", newMappings);

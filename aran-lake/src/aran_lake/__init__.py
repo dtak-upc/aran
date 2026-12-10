@@ -10,12 +10,8 @@ logical layer (wrappers, schemas, integrated graphs).
 v0.2 narrows the surface deliberately:
 
 * Generic query against a snapshot — Arrow IPC over HTTP.
-* Generic job runner with typed handlers — materialize-as-snapshot,
-  remote-source imports.
+* Generic job runner with typed handlers — remote-source imports.
 * Format-flexible uploads: parquet, CSV, NDJSON, Excel.
-* Materialize-as-snapshot — write the result of a SQL query against a
-  source snapshot as a new (parquet) snapshot. Foundation for Aran's
-  wrapper materialization (the "silver zone").
 * Presigned-GET access for callers that need raw bytes.
 * Per-caller bearer auth — distinguish Aran, FREYJA, and future operators.
 

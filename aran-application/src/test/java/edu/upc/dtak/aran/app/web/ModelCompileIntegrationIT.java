@@ -9,6 +9,8 @@ import edu.upc.dtak.aran.core.domain.GraphVersion;
 import edu.upc.dtak.aran.core.domain.MappingKinds;
 import edu.upc.dtak.aran.core.service.IntegrationModelService;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
+import edu.upc.dtak.aran.core.testing.InMemoryGraphStore;
+import edu.upc.dtak.aran.operators.bootstrapping.WrapperVocab;
 import java.time.Instant;
 import java.util.Map;
 import java.util.UUID;
@@ -35,8 +37,8 @@ import org.springframework.transaction.annotation.Transactional;
  * + {@code SchemaIntegrator}, with the integration model persisted to the real Postgres.
  *
  * <p>Fuseki I/O is the one thing stubbed — the repo has no Fuseki test harness, and the
- * bootstrapping operator points at {@code localhost:3030}. A {@link FakeSourceGraphStore}
- * (marked {@code @Primary}) serves the two staged source graphs to {@code addSource} and to
+ * bootstrapping operator points at {@code localhost:3030}. The {@code @Primary}
+ * {@link InMemoryGraphStore} serves the two staged source graphs to {@code addSource} and to
  * the operator's union, and captures the DRAFT the operator writes via {@code replaceDraft}.
  * Everything else is the production code path.
  */
@@ -84,8 +86,8 @@ class ModelCompileIntegrationIT extends BaseIntegrationTest {
         String classA = "http://ex/A/Paper";
         String classB = "http://ex/B/Article";
 
-        graphStore.stage(datasetA, sourceGraph(datasetA, classA, "SELECT * FROM ${SNAPSHOT}"));
-        graphStore.stage(datasetB, sourceGraph(datasetB, classB, "SELECT * FROM ${SNAPSHOT}"));
+        graphStore.stageSource(datasetA, sourceGraph(datasetA, classA, "SELECT * FROM ${SNAPSHOT}"));
+        graphStore.stageSource(datasetB, sourceGraph(datasetB, classB, "SELECT * FROM ${SNAPSHOT}"));
 
         // Enrol both datasets — seeds model_source rows from the staged graphs.
         assertThat(modelService.addSource(tenant, projectId, datasetA)).hasSize(1);
@@ -111,10 +113,10 @@ class ModelCompileIntegrationIT extends BaseIntegrationTest {
         Model m = ModelFactory.createDefaultModel();
         Resource cls = m.createResource(classIri);
         m.add(cls, RDF.type, RDFS.Class);
-        m.add(cls, m.createProperty("http://www.essi.upc.edu/DTIM/NextiaDI/format"), "CSV");
-        m.add(cls, m.createProperty("http://www.essi.upc.edu/DTIM/NextiaDI/iterator"), "row");
-        m.add(cls, m.createProperty("http://www.essi.upc.edu/DTIM/NextiaDI/wrapperSql"), wrapperSql);
-        m.add(cls, m.createProperty("http://www.essi.upc.edu/DTIM/NextiaDI/provenance"), datasetId.toString());
+        m.add(cls, WrapperVocab.FORMAT, "CSV");
+        m.add(cls, WrapperVocab.ITERATOR, "row");
+        m.add(cls, WrapperVocab.WRAPPER_SQL, wrapperSql);
+        m.add(cls, WrapperVocab.PROVENANCE, datasetId.toString());
         return m;
     }
 }

@@ -1,6 +1,7 @@
 package edu.upc.dtak.aran.operators.queryengine.plan;
 
 import edu.upc.dtak.aran.core.domain.ColumnProfile;
+import edu.upc.dtak.aran.core.domain.ColumnProfiles;
 import edu.upc.dtak.aran.operators.queryengine.MappingCatalog;
 import org.apache.calcite.jdbc.JavaTypeFactoryImpl;
 import org.apache.calcite.rel.RelNode;
@@ -12,7 +13,6 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -44,16 +44,8 @@ class WrapperExpansionTest {
 
     /** A profile carrying only the fields {@link SrcTable} reads — mirrors WrapperStatisticTest. */
     private static ColumnProfile profile(String columnName, long cardinality, double incompleteness) {
-        return new ColumnProfile(
-                UUID.randomUUID(), UUID.randomUUID(), columnName, 0, "VARCHAR",
-                cardinality, null, 0.0, incompleteness,
-                0.0, 0L, 0L, 0.0, 0.0,
-                0.0, 0.0, 0.0, 0.0,
-                0, 0, 0.0,
-                0L, 0, 0, 0.0, 0.0,
-                null, null,
-                false, false,
-                List.of(), List.of());
+        return ColumnProfiles.column(columnName).cardinality(cardinality)
+                .incompleteness(incompleteness).build();
     }
 
     // ── (a) a generated-style pure projection expands ──────────────────────────
@@ -250,17 +242,8 @@ class WrapperExpansionTest {
         // OPAQUE class (MappingCatalogOperator's selection rule). Those describe the WRAPPER'S
         // OUTPUT relation, not the raw src_ relation this table models — mistaking one for the
         // other would feed the expansion probe evidence about the wrong physical shape.
-        ColumnProfile wrapperOutput = new ColumnProfile(
-                UUID.randomUUID(), UUID.randomUUID(), "http://ex/amount", 0, "VARCHAR",
-                999, null, 1.0, 0.0,
-                0.0, 0L, 0L, 0.0, 0.0,
-                0.0, 0.0, 0.0, 0.0,
-                0, 0, 0.0,
-                0L, 0, 0, 0.0, 0.0,
-                null, null,
-                false, false,
-                List.of(), List.of(),
-                "WRAPPER_OUTPUT", "http://ex/SomeClass");
+        ColumnProfile wrapperOutput = ColumnProfiles.column("http://ex/amount")
+                .cardinality(999).uniqueness(1.0).wrapperOutput("http://ex/SomeClass").build();
 
         var sv = new MappingCatalog.SourceView(
                 "ds12", "SELECT 1", Map.of(), 100L,

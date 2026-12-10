@@ -40,4 +40,17 @@ class SingerTapRepositoryTest {
         assertThat(repo("exchangeratesapi", null).configJson()).isEqualTo("{}");
         assertThat(repo("exchangeratesapi", "  ").configJson()).isEqualTo("{}");
     }
+
+    @Test
+    @DisplayName("toString does not contain the tap's settings: any of them may be a secret")
+    void toStringRedactsTheSettings() {
+        SingerTapRepository repo = new SingerTapRepository(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),
+                "rates", "", "tap-rates", "{\"api_key\":\"KEY-SENTINEL-VALUE\"}");
+
+        assertThat(repo.toString())
+                .doesNotContain("KEY-SENTINEL-VALUE")
+                .contains("configJson=***")
+                .contains("tap-rates")
+                .contains("rates");
+    }
 }

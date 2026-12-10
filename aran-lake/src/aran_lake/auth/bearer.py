@@ -44,17 +44,9 @@ class CallerIdentity:
     caller_id: str
 
 
-def _settings_dep() -> Settings:
-    """
-    Indirection so tests can override the settings dependency via FastAPI's
-    ``app.dependency_overrides`` without monkey-patching ``get_settings``.
-    """
-    return get_settings()
-
-
 def require_bearer(
     authorization: str | None = Header(default=None),
-    settings: Annotated[Settings, Depends(_settings_dep)] = ...,  # type: ignore[assignment]
+    settings: Annotated[Settings, Depends(get_settings)] = ...,  # type: ignore[assignment]
 ) -> CallerIdentity:
     """
     FastAPI dependency. Returns the authenticated :class:`CallerIdentity`,

@@ -29,6 +29,21 @@ final class QueryHarness implements AutoCloseable {
                    DuckDbExecutor.QueryResult result, Planning planning) {}
 
     private final List<Path> tempFiles = new ArrayList<>();
+    private final boolean joinElimination;
+
+    /** The shipped planner: join elimination off. */
+    QueryHarness() {
+        this(false);
+    }
+
+    private QueryHarness(boolean joinElimination) {
+        this.joinElimination = joinElimination;
+    }
+
+    /** A planner with the opt-in join-elimination rule installed. */
+    static QueryHarness withJoinElimination() {
+        return new QueryHarness(true);
+    }
 
     /** Write a JSON array fixture to a temp file, tracked for cleanup. */
     Path writeJson(String prefix, String json) throws IOException {
@@ -49,7 +64,7 @@ final class QueryHarness implements AutoCloseable {
      */
     Outcome plan(MappingCatalog catalog, Map<String, List<String>> enforced, String oql) {
         RelNode logical = new OqlPlanner(catalog, enforced).lower(OqlParser.parse(oql));
-        PlanExecutor.Optimized o = PlanExecutor.optimize(logical, PlannerBudget.DEFAULT);
+        PlanExecutor.Optimized o = PlanExecutor.optimize(logical, PlannerBudget.DEFAULT, joinElimination);
         RelNode optimized = o.plan();
         return new Outcome(
                 PlanExecutor.toSqlFromOptimized(optimized),
@@ -71,7 +86,7 @@ final class QueryHarness implements AutoCloseable {
     Outcome run(MappingCatalog catalog, DuckDbExecutor.SnapshotResolver resolver,
                 Map<String, List<String>> enforced, String oql) throws Exception {
         RelNode logical = new OqlPlanner(catalog, enforced).lower(OqlParser.parse(oql));
-        PlanExecutor.Optimized o = PlanExecutor.optimize(logical, PlannerBudget.DEFAULT);
+        PlanExecutor.Optimized o = PlanExecutor.optimize(logical, PlannerBudget.DEFAULT, joinElimination);
         RelNode optimized = o.plan();
         String sql = PlanExecutor.toSqlFromOptimized(optimized);
         String planStr = PlanExecutor.planString(optimized);

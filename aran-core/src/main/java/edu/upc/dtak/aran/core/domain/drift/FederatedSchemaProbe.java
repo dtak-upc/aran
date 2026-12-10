@@ -9,8 +9,8 @@ import org.jspecify.annotations.NullMarked;
 /**
  * The shape of a <em>live</em> federated table, as a fingerprint the drift service can compare.
  *
- * <p>Federated datasets are the drift case with no ingest to hook: a {@code postgres_scan} or an
- * attached MySQL catalog reads the remote table at query time, so nothing ever re-bootstraps and
+ * <p>Federated datasets are the drift case with no ingest to hook: an attached Postgres or MySQL
+ * catalog reads the remote table at query time, so nothing ever re-bootstraps and
  * no snapshot is ever taken. A column that changes type there produces silently wrong aggregates
  * — {@code MAX(year)} over a string is lexicographic — with no error anywhere. The only way to
  * notice is to go and look.

@@ -2,10 +2,13 @@ package edu.upc.dtak.aran.app.jdbc;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.MissingNode;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.RemovalCause;
 import edu.upc.dtak.aran.app.identity.CurrentUserResolver;
+import edu.upc.dtak.aran.app.products.ProductRegistry;
+import edu.upc.dtak.aran.core.service.QueryFailedException;
 import edu.upc.dtak.aran.core.domain.DataProduct;
 import edu.upc.dtak.aran.core.domain.DataProductStatus;
 import edu.upc.dtak.aran.core.domain.ProductAccessMode;
@@ -35,27 +38,31 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
-import java.util.Collections;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 
 /**
- * Aran's Avatica {@link org.apache.calcite.avatica.Meta} — a JDBC face on two query paths.
+ * Aran's Avatica {@link org.apache.calcite.avatica.Meta} — a JDBC face on three query paths.
  *
- * <h2>Three schemas, one connection</h2>
+ * <h2>One catalog per project, three schemas in each</h2>
  *
- * <p>The tree a client browses has one catalog, {@code aran}, and three schemas:
+ * <p>The tree a client browses has one catalog per project the caller can read, named by the
+ * project's handle ({@code ProjectHandles}), and three schemas in each:
  *
  * <ul>
- *   <li><b>{@code graph}</b> — the integrated classes of the active schema version. A statement
+ *   <li><b>{@code graph}</b> — the integrated classes of the project's live schema. A statement
  *       here is <b>OQL</b>, and goes to the query engine's {@code materialize-oql}:
  *       {@code OqlParser → OqlPlanner → PlanExecutor → DuckDB}, the GAV rewrite in full.</li>
- *   <li><b>{@code products}</b> — the tenant's materialized data products, one table each. A
- *       statement here is <b>plain SQL</b> and goes to {@code materialize-product-sql}, which
- *       scans the products' parquet snapshots directly. No mapping catalog, no wrappers, no
- *       rewrite: a data product is already the answer to a query.</li>
+ *   <li><b>{@code products}</b> — the project's data products, one table each. A statement here
+ *       is <b>plain SQL</b> and goes to {@code materialize-product-sql}. A MATERIALIZED product is
+ *       scanned from its parquet snapshot directly — no mapping catalog, no wrappers, no rewrite:
+ *       it is already the answer to a query. A VIRTUAL product has no snapshot, so its stored OQL
+ *       is expanded through the {@code graph} tier's pipeline at read time, against the active
+ *       schema.</li>
  *   <li><b>{@code sources}</b> — the per-source wrapper views under their {@code SourceCatalog}
  *       names, one table per bootstrapped source class. A statement here is <b>plain SQL</b> and
  *       goes to {@code materialize-source-sql}: the user writes their own joins over
@@ -63,11 +70,18 @@ import java.util.regex.Pattern;
  *       enforced in the {@code graph} tier's views, not here.</li>
  * </ul>
  *
+ * <p>A statement reads one project, the one engine call it makes names that project, and the
+ * engine knows no other: the project is the catalog the statement's tables name
+ * ({@code handle.graph.X}, {@code handle.products.t}), else the connection's catalog, else the only
+ * project the caller can read ({@link #projectOf}). A catalog the caller cannot read is refused in
+ * the words of one that does not exist.
+ *
  * <p>Nothing here parses or validates any language — that is the engine's job, and duplicating
  * any of it would create a second dialect that drifts from the first. The one thing this class
- * decides is <em>which</em> engine operation a statement goes to; see {@link #routeOf}. Its one
- * edit to a statement is removing the {@code graph.} qualifier that chose the route
- * ({@link #withoutGraphQualifiers}), since OQL has no schema level to read it as.
+ * decides is <em>which</em> project and <em>which</em> engine operation a statement goes to; see
+ * {@link #routeOf}. Its only edits to a statement are removing the catalog qualifier that chose
+ * the project ({@link #catalogQualified}) and the {@code graph.} qualifier that chose the route
+ * ({@link #withoutGraphQualifiers}): the engine serves one project and OQL has no schema level.
  *
  * <p>All three languages begin with {@code SELECT}, so the routing cannot be a keyword sniff and
  * is not a guess: a statement naming the {@code products} or {@code sources} schema takes that
@@ -80,10 +94,12 @@ import java.util.regex.Pattern;
  * <h2>Tenancy</h2>
  *
  * <p>Every method runs on the HTTP request thread of the Avatica call that triggered it, so the
- * caller is resolved from the security context per request, exactly as a controller would. The
- * tenant that opened a statement is recorded with it and re-checked on every fetch: a statement
- * handle is a guessable integer, and without the check a leaked handle would read another tenant's
- * rows.
+ * caller is resolved from the security context per request, exactly as a controller would. A
+ * connection's settings and its open statements are kept under the user who made the call, so
+ * a connection or statement id sent by anyone else — another organization or a colleague in the
+ * same one — finds nothing: a statement id is a guessable integer, and a connection id is whatever
+ * the client sent, so without the owner in the key a leaked id would read, or close, someone
+ * else's rows.
  *
  * <h2>Statement state, and the single-node assumption</h2>
  *
@@ -105,13 +121,20 @@ public class AranMeta extends ReadOnlyMeta {
     private static final String MATERIALIZE = "materialize-oql";
     private static final String MATERIALIZE_PRODUCT = "materialize-product-sql";
     private static final String MATERIALIZE_SOURCE = "materialize-source-sql";
-    private static final String CATALOG = "catalog";
+    private static final String ENGINE_CATALOG = "catalog";
+    /**
+     * The tree reads names, columns and joins, never a dataset's name, access mode or copy age, and
+     * every metadata request asks for the catalog: without this the engine makes up to three
+     * Postgres reads per dataset on each {@code getTables}/{@code getColumns}/{@code getImportedKeys}
+     * for facts this class drops.
+     */
+    static final Map<String, String> CATALOG_PARAMS = Map.of("enrich", "false");
 
-    /** Aran exposes one catalog. It is named, and it is not selectable. */
-    static final String CATALOG_NAME = "aran";
+    /** What a JDBC client calls a project, in the sentences that refuse one. */
+    static final String CATALOG = "catalog";
     /** The mediated schema: integrated classes, queried with OQL. */
     static final String GRAPH_SCHEMA = "graph";
-    /** The passthrough schema: materialized data products, queried with SQL. */
+    /** The product schema: data products, MATERIALIZED or VIRTUAL, queried with SQL. */
     static final String PRODUCTS_SCHEMA = "products";
     /** The source tier: per-source wrapper views under their SourceCatalog names, queried with SQL. */
     static final String SOURCES_SCHEMA = "sources";
@@ -120,26 +143,23 @@ public class AranMeta extends ReadOnlyMeta {
     /** The registry table inside {@code products}. Its name and shape are the engine's. */
     static final String PRODUCT_REGISTRY_TABLE = "_products";
 
-    /** {@code products._products}'s columns, in order — mirrors {@code ProductSqlExecutor}. */
-    private static final Map<String, Integer> PRODUCT_REGISTRY_COLUMNS = registryColumns();
-
-    private static Map<String, Integer> registryColumns() {
-        Map<String, Integer> columns = new LinkedHashMap<>();
-        columns.put("product", Types.VARCHAR);
-        columns.put("status", Types.VARCHAR);
-        // MATERIALIZED or VIRTUAL (Phase 5) — must stay aligned with the VALUES tuple
-        // ProductSqlExecutor.createRegistryView builds; see that method's comment.
-        columns.put("access", Types.VARCHAR);
-        columns.put("last_refreshed", Types.TIMESTAMP);
-        columns.put("row_count", Types.BIGINT);
-        columns.put("project_id", Types.VARCHAR);
-        columns.put("oql", Types.VARCHAR);
-        // Insertion-ordered, not Map.copyOf: ORDINAL_POSITION is the order they are declared in.
-        return Collections.unmodifiableMap(columns);
-    }
+    /**
+     * {@code products._products}'s columns, in order — mirrors {@code ProductSqlExecutor}.
+     * ORDINAL_POSITION is the order they are declared in.
+     */
+    private static final List<ProductColumn> PRODUCT_REGISTRY_COLUMNS = List.of(
+            new ProductColumn("product", "VARCHAR", Types.VARCHAR),
+            new ProductColumn("status", "VARCHAR", Types.VARCHAR),
+            // MATERIALIZED or VIRTUAL (Phase 5) — must stay aligned with the VALUES tuple
+            // ProductSqlExecutor.createRegistryView builds; see that method's comment.
+            new ProductColumn("access", "VARCHAR", Types.VARCHAR),
+            new ProductColumn("last_refreshed", "TIMESTAMP", Types.TIMESTAMP),
+            new ProductColumn("row_count", "BIGINT", Types.BIGINT),
+            new ProductColumn("project_id", "VARCHAR", Types.VARCHAR),
+            new ProductColumn("oql", "VARCHAR", Types.VARCHAR));
 
     /**
-     * Which of the two paths a statement takes. The names are the schema names a client sees,
+     * Which of the three paths a statement takes. The names are the schema names a client sees,
      * because that is the only place the distinction is visible from outside.
      */
     enum Route { GRAPH, PRODUCTS, SOURCES }
@@ -150,9 +170,8 @@ public class AranMeta extends ReadOnlyMeta {
      *
      * <p>Matched on the text rather than on a parse, because the two languages need different
      * parsers and this decision comes before either. The lookbehind stops a longer word
-     * ({@code subproducts.x}) from matching while still allowing the catalog-qualified form
-     * ({@code aran.products.sales}), and requiring the identifier to follow the dot immediately
-     * stops ordinary prose ({@code 'see products. it explains'}) from matching at all.
+     * ({@code subproducts.x}) from matching, and requiring the identifier to follow the dot
+     * immediately stops ordinary prose ({@code 'see products. it explains'}) from matching at all.
      *
      * <p>It is still a text match, so a literal spelling out {@code 'products.sales'} inside an
      * OQL statement routes that statement to the products path, where it fails to parse — and so
@@ -175,14 +194,29 @@ public class AranMeta extends ReadOnlyMeta {
     private static final String OQL_NAME = "(?:[A-Za-z_]\\w*|\"(?:[^\"]|\"\")+\")";
 
     /**
-     * A {@code graph.} or {@code aran.graph.} qualifier at the head of a dotted name — the escape
-     * hatch for a class genuinely called {@code products} or {@code sources}, which the two
-     * patterns above would otherwise route away from the graph tier (S10-2). The lookbehind keeps
+     * A {@code graph.} qualifier at the head of a dotted name — the escape hatch for a class
+     * genuinely called {@code products} or {@code sources}, which the two patterns above would
+     * otherwise route away from the graph tier (S10-2). The lookbehind keeps
      * it to the head of a chain, so in {@code graph.graph.x} only the first {@code graph} is a
      * qualifier. Whether a match really is one is decided by {@link #graphQualifiers}.
      */
     private static final Pattern GRAPH_QUALIFIER = Pattern.compile(
-            "(?<![\\w\".])(?:\"?aran\"?\\s*\\.\\s*)?\"?graph\"?\\s*\\.\\s*(?=" + OQL_NAME + ")",
+            "(?<![\\w\".])\"?graph\"?\\s*\\.\\s*(?=" + OQL_NAME + ")",
+            Pattern.CASE_INSENSITIVE);
+
+    /**
+     * A catalog qualifier: a name, then a dot, at the head of a dotted name whose next part is one
+     * of the three schemas and is itself followed by a dot — {@code handle.products.sales},
+     * {@code "handle".graph.Paper}. The match is the {@code handle.} part, which is what is removed.
+     *
+     * <p>A three-part name is read by its middle word, so a catalog called {@code graph},
+     * {@code products} or {@code sources} is not one ({@link #catalogQualified} skips those): that
+     * is how {@code graph.products.price}, a graph class called {@code products}, keeps its
+     * meaning, and why no project's handle is one of those words.
+     */
+    private static final Pattern CATALOG_QUALIFIER = Pattern.compile(
+            "(?<![\\w\".])(?<catalog>\"[A-Za-z0-9_]+\"|[A-Za-z_]\\w*)\\s*\\.\\s*"
+                    + "(?=\"?(?:graph|products|sources)\"?\\s*\\.\\s*[A-Za-z_\"])",
             Pattern.CASE_INSENSITIVE);
 
     /** What follows a qualifier when it heads a three-part {@code graph.Class.prop} reference. */
@@ -201,14 +235,15 @@ public class AranMeta extends ReadOnlyMeta {
     private final ProductRegistry products;
 
     /**
-     * The schema each open connection is on, when it is not the default.
+     * The schema and catalog each open connection is on, when they are not the defaults.
      *
      * <p>Avatica connections are client-chosen ids on a stateless HTTP endpoint, so this is the
-     * only place a {@code setSchema} can be remembered — and it has to be remembered, because it
-     * is half of the routing decision. Absent means {@link #GRAPH_SCHEMA}: a client that never
-     * sets a schema gets the mediated path, which is what every existing connection string does.
+     * only place a {@code setSchema} or {@code setCatalog} can be remembered — and both have to be,
+     * because they decide where a statement goes. Absent means {@link #GRAPH_SCHEMA} and no
+     * catalog: a client that never sets either gets the mediated path of its only project.
      */
-    private final ConcurrentHashMap<String, String> connectionSchemas = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<ConnectionKey, ConnectionState> connections =
+            new ConcurrentHashMap<>();
 
     private final Cache<StatementKey, OpenStatement> statements = Caffeine.newBuilder()
             .expireAfterAccess(STATEMENT_TTL)
@@ -238,14 +273,25 @@ public class AranMeta extends ReadOnlyMeta {
         this.products = products;
     }
 
-    private record StatementKey(String connectionId, int statementId) {
-        @Override public String toString() {
-            return connectionId + "/" + statementId;
+    /** A connection id as one user sent it: the same id from another user is another key. */
+    private record ConnectionKey(UUID tenantId, UUID userId, String connectionId) {
+        static ConnectionKey of(AuthenticatedUser caller, String connectionId) {
+            return new ConnectionKey(caller.tenantId(), caller.userId(), connectionId);
         }
     }
 
-    /** An executed statement: its cursor, and the tenant allowed to read from it. */
-    private record OpenStatement(String tenantId, @Nullable AranCursor cursor) {
+    private record ConnectionState(String schema, @Nullable String catalog) {
+        static final ConnectionState DEFAULT = new ConnectionState(GRAPH_SCHEMA, null);
+    }
+
+    private record StatementKey(ConnectionKey connection, int statementId) {
+        @Override public String toString() {
+            return connection.connectionId() + "/" + statementId;
+        }
+    }
+
+    /** An executed statement's cursor. Who may read it is in its key. */
+    private record OpenStatement(@Nullable AranCursor cursor) {
         void close() {
             if (cursor != null) {
                 cursor.close();
@@ -261,43 +307,71 @@ public class AranMeta extends ReadOnlyMeta {
         // client-side bookkeeping id. Rejecting unknown properties here would break drivers that
         // send their own defaults.
         //
-        // The one property that is read is `schema`, from the connection string: it is how a tool
-        // that cannot issue setSchema — or a user who would rather write it once — starts a
-        // session on `products`.
+        // Two properties are read. `schema` is how a tool that cannot issue setSchema starts a
+        // session on `products` (the real Avatica driver keeps `schema` to itself, so in practice
+        // this is for other clients). `catalog` names the project: the driver forwards the
+        // properties it is handed — not those written into the URL string — so a client's
+        // connection-property setting is how a connection starts on one.
         if (info != null) {
-            rememberSchema(ch.id, info.get("schema"));
+            ConnectionKey key = ConnectionKey.of(currentUser.require(), ch.id);
+            rememberCatalog(key, info.get("catalog"));
+            rememberSchema(key, info.get("schema"));
         }
     }
 
     @Override
     public void closeConnection(ConnectionHandle ch) {
-        closeStatementsOf(ch.id);
-        connectionSchemas.remove(ch.id);
+        ConnectionKey key = ConnectionKey.of(currentUser.require(), ch.id);
+        closeStatementsOf(key);
+        connections.remove(key);
     }
 
-    /** The schema this connection is on. {@link #GRAPH_SCHEMA} unless the client changed it. */
+    /** The schema the caller's connection is on. {@link #GRAPH_SCHEMA} unless they changed it. */
     String schemaOf(String connectionId) {
-        return connectionSchemas.getOrDefault(connectionId, GRAPH_SCHEMA);
+        return stateOf(ConnectionKey.of(currentUser.require(), connectionId)).schema();
     }
 
-    private void rememberSchema(String connectionId, @Nullable String requested) {
+    private ConnectionState stateOf(ConnectionKey key) {
+        return connections.getOrDefault(key, ConnectionState.DEFAULT);
+    }
+
+    private void rememberSchema(ConnectionKey key, @Nullable String requested) {
         if (requested == null || requested.isBlank()) {
             return;
         }
         String schema = requested.trim();
-        if (schema.equalsIgnoreCase(PRODUCTS_SCHEMA)) {
-            connectionSchemas.put(connectionId, PRODUCTS_SCHEMA);
-        } else if (schema.equalsIgnoreCase(SOURCES_SCHEMA)) {
-            connectionSchemas.put(connectionId, SOURCES_SCHEMA);
-        } else if (schema.equalsIgnoreCase(GRAPH_SCHEMA)) {
-            connectionSchemas.put(connectionId, GRAPH_SCHEMA);
-        } else {
+        String known = schema.equalsIgnoreCase(PRODUCTS_SCHEMA) ? PRODUCTS_SCHEMA
+                : schema.equalsIgnoreCase(SOURCES_SCHEMA) ? SOURCES_SCHEMA
+                : schema.equalsIgnoreCase(GRAPH_SCHEMA) ? GRAPH_SCHEMA
+                : null;
+        if (known == null) {
             // A schema Aran does not have. Ignored rather than refused: clients set a schema from
             // a remembered workspace, and failing the connection over a stale name would lock a
             // user out of a tree they could otherwise fix from.
             log.debug("JDBC connection {} asked for unknown schema '{}' — staying on {}",
-                    connectionId, schema, schemaOf(connectionId));
+                    key.connectionId(), schema, stateOf(key).schema());
+            return;
         }
+        connections.compute(key, (k, state) ->
+                new ConnectionState(known, state == null ? null : state.catalog()));
+    }
+
+    /**
+     * Put the connection on a project. Unlike an unknown schema, an unknown catalog is not
+     * ignored: staying where it was would run the next statement against a project the user did
+     * not choose. It is recorded as asked and refused by the next statement that relies on it
+     * ({@link #projectOf}), in the words {@link ProductRegistry#resolve} gives a catalog that does
+     * not exist, also for one that exists and is not the caller's to read. Refused here instead,
+     * the real driver would hand {@code setCatalog}'s next call an unchecked exception rather
+     * than a {@link SQLException}.
+     */
+    private void rememberCatalog(ConnectionKey key, @Nullable String requested) {
+        if (requested == null || requested.isBlank()) {
+            return;
+        }
+        String catalog = requested.trim().toLowerCase(Locale.ROOT);
+        connections.compute(key, (k, state) ->
+                new ConnectionState(state == null ? GRAPH_SCHEMA : state.schema(), catalog));
     }
 
     @Override
@@ -308,30 +382,44 @@ public class AranMeta extends ReadOnlyMeta {
     @Override
     public void closeStatement(StatementHandle h) {
         // invalidate() fires the removal listener, which closes the cursor and deletes its file.
-        statements.invalidate(new StatementKey(h.connectionId, h.id));
+        // Keyed by the caller, so closing someone else's statement id closes nothing.
+        statements.invalidate(statementKey(currentUser.require(), h));
     }
 
-    private void closeStatementsOf(String connectionId) {
+    private static StatementKey statementKey(AuthenticatedUser caller, StatementHandle h) {
+        return new StatementKey(ConnectionKey.of(caller, h.connectionId), h.id);
+    }
+
+    private void closeStatementsOf(ConnectionKey connection) {
         List<StatementKey> owned = statements.asMap().keySet().stream()
-                .filter(key -> key.connectionId().equals(connectionId))
+                .filter(key -> key.connection().equals(connection))
                 .toList();
         statements.invalidateAll(owned);
     }
 
     /**
      * Read-only, autocommit, one isolation level — those are answered with the truth rather than
-     * echoed back. The <b>schema</b> is different: it is the one connection property that changes
-     * what Aran does, because it routes a statement between the mediated and passthrough paths.
-     * A {@code setSchema} is therefore recorded here, and the reply says which schema the
-     * connection is actually on.
+     * echoed back. The <b>catalog</b> and <b>schema</b> are different: they change what Aran
+     * does, because they choose the project and the path a statement takes. A {@code setCatalog}
+     * or {@code setSchema} is therefore recorded here, and the reply says where the connection
+     * actually is — with no catalog set, the only project the caller can read, if there is one.
      */
     @Override
     public ConnectionProperties connectionSync(ConnectionHandle ch, ConnectionProperties connProps) {
+        AuthenticatedUser caller = currentUser.require();
+        ConnectionKey key = ConnectionKey.of(caller, ch.id);
         if (connProps != null) {
-            rememberSchema(ch.id, connProps.getSchema());
+            rememberCatalog(key, connProps.getCatalog());
+            rememberSchema(key, connProps.getSchema());
+        }
+        ConnectionState state = stateOf(key);
+        String catalog = state.catalog();
+        if (catalog == null) {
+            List<ProductRegistry.ReadableProject> readable = products.readableProjects(caller);
+            catalog = readable.size() == 1 ? readable.get(0).handle() : null;
         }
         return new ConnectionPropertiesImpl(true, true, java.sql.Connection.TRANSACTION_NONE,
-                CATALOG_NAME, schemaOf(ch.id));
+                catalog, state.schema());
     }
 
     // ── Execution ───────────────────────────────────────────────────────────────
@@ -365,10 +453,14 @@ public class AranMeta extends ReadOnlyMeta {
         if (statement.isEmpty()) {
             throw new IllegalArgumentException("Query is empty.");
         }
-        Route route = routeOf(statement, schemaOf(h.connectionId));
+        ConnectionKey connection = ConnectionKey.of(caller, h.connectionId);
+        Qualified qualified = catalogQualified(statement);
+        ProductRegistry.ReadableProject project = projectOf(caller, connection, qualified.catalogs());
+        String unqualified = qualified.statement();
+        Route route = routeOf(unqualified, stateOf(connection).schema());
 
-        Path result = materialize(caller,
-                route == Route.GRAPH ? withoutGraphQualifiers(statement) : statement, route);
+        Path result = materialize(caller, project.id(),
+                route == Route.GRAPH ? withoutGraphQualifiers(unqualified) : unqualified, route);
         AranCursor cursor;
         try {
             cursor = AranCursor.open(result, statement);
@@ -376,11 +468,11 @@ public class AranMeta extends ReadOnlyMeta {
             throw new IllegalStateException("could not read the query result: " + e.getMessage(), e);
         }
 
-        StatementKey key = new StatementKey(h.connectionId, h.id);
+        StatementKey key = new StatementKey(connection, h.id);
         // A client that reuses a statement handle without closing it leaves the previous cursor
         // behind; invalidate first so its file is deleted rather than orphaned.
         statements.invalidate(key);
-        statements.put(key, new OpenStatement(caller.tenantId().toString(), cursor));
+        statements.put(key, new OpenStatement(cursor));
 
         Frame first;
         try {
@@ -409,8 +501,8 @@ public class AranMeta extends ReadOnlyMeta {
         throw noPreparedStatements();
     }
 
-    private static UnsupportedOperationException noPreparedStatements() {
-        return new UnsupportedOperationException(
+    private static QueryFailedException noPreparedStatements() {
+        return new QueryFailedException(UNSUPPORTED_STATEMENT,
                 "Aran's JDBC endpoint does not support prepared statements: OQL has no parameter "
                         + "markers. Use a plain Statement.");
     }
@@ -418,18 +510,11 @@ public class AranMeta extends ReadOnlyMeta {
     @Override
     public Frame fetch(StatementHandle h, long offset, int fetchMaxRowCount)
             throws NoSuchStatementException, MissingResultsException {
-        StatementKey key = new StatementKey(h.connectionId, h.id);
-        OpenStatement open = statements.getIfPresent(key);
+        // The statement handle is a small integer the client chooses to send. It is looked up
+        // under the caller, so a handle someone else opened is a statement that does not exist.
+        OpenStatement open = statements.getIfPresent(statementKey(currentUser.require(), h));
         if (open == null || open.cursor() == null) {
             throw new MissingResultsException(h);
-        }
-        // The statement handle is a small integer the client chooses to send; without this check a
-        // handle from another session would read rows the caller is not entitled to.
-        AuthenticatedUser caller = currentUser.require();
-        if (!open.tenantId().equals(caller.tenantId().toString())) {
-            log.warn("JDBC fetch for statement {} came from tenant {}, which did not open it",
-                    key, caller.tenantId());
-            throw new NoSuchStatementException(h);
         }
 
         AranCursor cursor = open.cursor();
@@ -443,6 +528,59 @@ public class AranMeta extends ReadOnlyMeta {
         } catch (SQLException e) {
             throw new IllegalStateException("could not read the query result: " + e.getMessage(), e);
         }
+    }
+
+    /** A statement with its catalog qualifiers removed, and the catalogs they named, lower case. */
+    record Qualified(String statement, java.util.Set<String> catalogs) {
+    }
+
+    /**
+     * The project a statement reads: the catalog it names, else the connection's, else the only
+     * project the caller can read. Two catalogs in one statement are refused, since one engine
+     * call serves one project.
+     */
+    private ProductRegistry.ReadableProject projectOf(AuthenticatedUser caller,
+                                                      ConnectionKey connection,
+                                                      java.util.Set<String> named) {
+        if (named.size() > 1) {
+            throw new IllegalArgumentException("The statement names the catalogs "
+                    + String.join(" and ", new java.util.TreeSet<>(named))
+                    + ", and one statement reads one project only.");
+        }
+        String catalog = named.isEmpty() ? stateOf(connection).catalog() : named.iterator().next();
+        return products.resolve(caller, catalog, CATALOG);
+    }
+
+    /**
+     * The statement without its catalog qualifiers, and the catalogs they named.
+     *
+     * <p>Removed rather than passed on because the engine serves one project and has no catalog
+     * level to read them as; the catalog has already chosen the project by then. Matched against
+     * {@link #maskForQualifiers}, like the {@code graph.} qualifier, because removing text from a
+     * literal would change the answer.
+     */
+    static Qualified catalogQualified(String statement) {
+        String masked = maskForQualifiers(statement);
+        java.util.regex.Matcher m = CATALOG_QUALIFIER.matcher(masked);
+        java.util.Set<String> catalogs = new java.util.LinkedHashSet<>();
+        StringBuilder out = new StringBuilder(statement.length());
+        int copied = 0;
+        while (m.find()) {
+            String name = m.group("catalog");
+            if (name.startsWith("\"")) {
+                name = name.substring(1, name.length() - 1);
+            }
+            name = name.toLowerCase(java.util.Locale.ROOT);
+            if (name.equals(GRAPH_SCHEMA) || name.equals(PRODUCTS_SCHEMA)
+                    || name.equals(SOURCES_SCHEMA)) {
+                continue;
+            }
+            catalogs.add(name);
+            out.append(statement, copied, m.start());
+            copied = m.end();
+        }
+        out.append(statement, copied, statement.length());
+        return new Qualified(out.toString(), java.util.Set.copyOf(catalogs));
     }
 
     /**
@@ -564,14 +702,17 @@ public class AranMeta extends ReadOnlyMeta {
         return false;
     }
 
-    /** Quoted, these still name a catalog or schema, so the mask leaves them readable. */
-    private static final java.util.Set<String> QUALIFIER_NAMES =
-            java.util.Set.of(CATALOG_NAME, GRAPH_SCHEMA, PRODUCTS_SCHEMA, SOURCES_SCHEMA);
+    /**
+     * A quoted identifier that is one plain word may be a quoted catalog or schema name
+     * ({@code "my_project"}, {@code "graph"}), so the mask leaves it readable. Anything else in
+     * double quotes holds no dot or quote a qualifier could be read from.
+     */
+    private static final Pattern PLAIN_WORD = Pattern.compile("[A-Za-z0-9_]+");
 
     /**
      * {@code statement} with the inside of every single-quoted literal, and of every double-quoted
-     * identifier other than a quoted catalog or schema name, replaced by spaces. The length is
-     * unchanged, so a match's offsets are the statement's own. {@code 'graph.x.y'} is data and
+     * identifier that is not one plain word, replaced by spaces. The length is unchanged, so a
+     * match's offsets are the statement's own. {@code 'graph.x.y'} is data and
      * {@code "graph.x.y"} is one column's name; neither is a qualifier.
      */
     private static String maskForQualifiers(String statement) {
@@ -597,8 +738,8 @@ public class AranMeta extends ReadOnlyMeta {
             }
             // An unterminated quote masks to the end of the statement.
             int end = Math.min(close, chars.length);
-            boolean schemaName = quote == '"' && QUALIFIER_NAMES.contains(
-                    statement.substring(i + 1, end).toLowerCase(java.util.Locale.ROOT));
+            boolean schemaName = quote == '"'
+                    && PLAIN_WORD.matcher(statement.substring(i + 1, end)).matches();
             if (!schemaName) {
                 java.util.Arrays.fill(chars, i + 1, end, ' ');
             }
@@ -610,11 +751,12 @@ public class AranMeta extends ReadOnlyMeta {
     /**
      * Run the statement through the engine and return the parquet file holding its whole result.
      *
-     * <p>The two routes differ only in which operation runs and what the parameter is called; both
-     * are uncapped, both hand back a file, and both are metered as one JDBC event. That symmetry
-     * is the point of doing the split in the engine rather than here.
+     * <p>The three routes differ only in which operation runs and the parameters it takes; all
+     * are uncapped, all hand back a file, and each is metered as one JDBC event. That symmetry is
+     * the point of doing the split in the engine rather than here.
      */
-    private Path materialize(AuthenticatedUser caller, String statement, Route route) {
+    private Path materialize(AuthenticatedUser caller, UUID projectId, String statement,
+                             Route route) {
         // A JDBC statement hands its whole result to the client, so it is egress like an export.
         // Checked here, before the query runs, rather than per fetched frame: refusing halfway
         // through a result set leaves a SQL client with silently partial data.
@@ -622,6 +764,7 @@ public class AranMeta extends ReadOnlyMeta {
 
         long started = System.currentTimeMillis();
         Map<String, String> params = new LinkedHashMap<>();
+        params.put("projectId", projectId.toString());
         String operation;
         switch (route) {
             case PRODUCTS -> {
@@ -643,10 +786,9 @@ public class AranMeta extends ReadOnlyMeta {
                 caller.tenantId().toString(), caller.userId(), operation, params));
 
         if (!result.success()) {
-            // The engine's own message — a mistyped column reads the same in DBeaver as it does in
-            // the workbench.
-            throw new IllegalArgumentException(result.errorMessage() != null
-                    ? result.errorMessage() : "query failed");
+            // The engine's own message and code — a mistyped column reads the same in DBeaver as it
+            // does in the workbench, and the error frame carries the code a client branches on.
+            throw QueryFailedException.of(result);
         }
         String path = result.data().get("path");
         if (path == null || path.isBlank()) {
@@ -655,10 +797,33 @@ public class AranMeta extends ReadOnlyMeta {
         // A JDBC statement is one usage event, not one per fetched frame: the cost is the query,
         // and counting frames would make a client's page size look like consumption.
         Path parquet = Path.of(path);
-        usage.record(caller, edu.upc.dtak.aran.core.domain.UsageKind.JDBC,
-                System.currentTimeMillis() - started,
-                Long.parseLong(result.data().getOrDefault("rowCount", "0")), sizeOrNull(parquet));
+        long rows = Long.parseLong(result.data().getOrDefault("rowCount", "0"));
+        UUID readProduct = route == Route.PRODUCTS
+                ? soleProductRead(caller, projectId, result.data().get("products")) : null;
+        if (readProduct != null) {
+            // The product's page counts this statement among its readers (V49, UI Tier C1).
+            usage.recordForProduct(caller, edu.upc.dtak.aran.core.domain.UsageKind.JDBC, readProduct,
+                    System.currentTimeMillis() - started, rows, sizeOrNull(parquet));
+        } else {
+            usage.record(caller, edu.upc.dtak.aran.core.domain.UsageKind.JDBC,
+                    System.currentTimeMillis() - started, rows, sizeOrNull(parquet));
+        }
         return parquet;
+    }
+
+    /**
+     * The one product a products-tier statement read, from the engine's own list of the tables it
+     * bound ({@code products}, comma-separated SQL names). A statement that read several is metered
+     * once, with none: its rows and bytes cannot be split between them, and counting them under
+     * each would multiply the tenant's egress on the admin screen. Null when it cannot be told.
+     */
+    private @Nullable UUID soleProductRead(AuthenticatedUser caller, UUID projectId,
+                                           @Nullable String read) {
+        if (read == null || read.isBlank() || read.contains(",")) {
+            return null;
+        }
+        return productCatalog(caller, projectId).byName(read.trim())
+                .map(t -> t.product().id()).orElse(null);
     }
 
     // ── Catalog ─────────────────────────────────────────────────────────────────
@@ -684,11 +849,16 @@ public class AranMeta extends ReadOnlyMeta {
         return properties;
     }
 
+    /** One catalog per project the caller can read, named by the project's handle. */
     @Override
     public MetaResultSet getCatalogs(ConnectionHandle ch) {
         List<ColumnMetaData> columns = List.of(
                 MetaImpl.columnMetaData("TABLE_CAT", 0, String.class, false));
-        return resultSet(ch, columns, List.of(List.of(CATALOG_NAME)));
+        List<Object> rows = new ArrayList<>();
+        for (ProductRegistry.ReadableProject project : products.readableProjects(currentUser.require())) {
+            rows.add(List.of(project.handle()));
+        }
+        return resultSet(ch, columns, rows);
     }
 
     @Override
@@ -697,12 +867,29 @@ public class AranMeta extends ReadOnlyMeta {
                 MetaImpl.columnMetaData("TABLE_SCHEM", 0, String.class, false),
                 MetaImpl.columnMetaData("TABLE_CATALOG", 1, String.class, true));
         List<Object> rows = new ArrayList<>();
-        for (String schema : List.of(GRAPH_SCHEMA, PRODUCTS_SCHEMA, SOURCES_SCHEMA)) {
-            if (matches(schemaPattern, schema)) {
-                rows.add(List.of(schema, CATALOG_NAME));
+        for (ProductRegistry.ReadableProject project : catalogsNamed(catalog)) {
+            for (String schema : List.of(GRAPH_SCHEMA, PRODUCTS_SCHEMA, SOURCES_SCHEMA)) {
+                if (matches(schemaPattern, schema)) {
+                    rows.add(List.of(schema, project.handle()));
+                }
             }
         }
         return resultSet(ch, columns, rows);
+    }
+
+    /**
+     * The projects a metadata call covers: every one the caller can read when the client names
+     * no catalog, else the one it names. JDBC's {@code ""} ("without a catalog") and a catalog the
+     * caller cannot read cover nothing — a client browsing gets an empty branch, the same for a
+     * project that exists and one that does not.
+     */
+    private List<ProductRegistry.ReadableProject> catalogsNamed(@Nullable String catalog) {
+        List<ProductRegistry.ReadableProject> readable =
+                products.readableProjects(currentUser.require());
+        if (catalog == null) {
+            return readable;
+        }
+        return readable.stream().filter(p -> p.handle().equalsIgnoreCase(catalog.trim())).toList();
     }
 
     @Override
@@ -713,8 +900,9 @@ public class AranMeta extends ReadOnlyMeta {
     }
 
     /**
-     * The tables of both schemas: integrated classes under {@code graph}, data products —
-     * MATERIALIZED or VIRTUAL (Phase 5) — under {@code products}.
+     * The tables of the three schemas: integrated classes under {@code graph}, data products —
+     * MATERIALIZED or VIRTUAL (Phase 5) — under {@code products}, source tables under
+     * {@code sources}.
      *
      * <p>A class is named by its <em>local</em> name, which is what OQL names it — a client that
      * double-clicks {@code Paper} in a tree and gets {@code SELECT Paper.…} to run is the point.
@@ -740,37 +928,42 @@ public class AranMeta extends ReadOnlyMeta {
             return resultSet(ch, columns, List.of());
         }
 
+        AuthenticatedUser caller = currentUser.require();
         List<Object> rows = new ArrayList<>();
-        if (matches(schemaPattern, GRAPH_SCHEMA)) {
-            for (JsonNode cls : classes()) {
-                String name = cls.path("name").asText("");
-                if (matches(tableNamePattern, name)) {
-                    rows.add(List.of(CATALOG_NAME, GRAPH_SCHEMA, name, TABLE_TYPE,
-                            cls.path("iri").asText("")));
+        for (ProductRegistry.ReadableProject project : catalogsNamed(catalog)) {
+            String cat = project.handle();
+            CatalogFetch engineCatalog = new CatalogFetch(caller, project.id());
+            if (matches(schemaPattern, GRAPH_SCHEMA)) {
+                for (JsonNode cls : classes(engineCatalog.payload())) {
+                    String name = cls.path("name").asText("");
+                    if (matches(tableNamePattern, name)) {
+                        rows.add(List.of(cat, GRAPH_SCHEMA, name, TABLE_TYPE,
+                                cls.path("iri").asText("")));
+                    }
                 }
             }
-        }
-        if (matches(schemaPattern, PRODUCTS_SCHEMA)) {
-            for (ProductTable table : productCatalog().tables()) {
-                if (matches(tableNamePattern, table.sqlName())) {
-                    rows.add(List.of(CATALOG_NAME, PRODUCTS_SCHEMA, table.sqlName(), TABLE_TYPE,
-                            productRemarks(table)));
+            if (matches(schemaPattern, PRODUCTS_SCHEMA)) {
+                for (ProductTable table : productCatalog(caller, project.id()).tables()) {
+                    if (matches(tableNamePattern, table.sqlName())) {
+                        rows.add(List.of(cat, PRODUCTS_SCHEMA, table.sqlName(), TABLE_TYPE,
+                                productRemarks(table)));
+                    }
+                }
+                if (matches(tableNamePattern, PRODUCT_REGISTRY_TABLE)) {
+                    rows.add(List.of(cat, PRODUCTS_SCHEMA, PRODUCT_REGISTRY_TABLE, TABLE_TYPE,
+                            "Every data product of this project with its status, row count, last"
+                                    + " refresh and originating OQL — including those never"
+                                    + " materialized, which have no table of their own."));
                 }
             }
-            if (matches(tableNamePattern, PRODUCT_REGISTRY_TABLE)) {
-                rows.add(List.of(CATALOG_NAME, PRODUCTS_SCHEMA, PRODUCT_REGISTRY_TABLE, TABLE_TYPE,
-                        "Every data product of this tenant with its status, row count, last refresh"
-                                + " and originating OQL — including those never materialized, which"
-                                + " have no table of their own."));
-            }
-        }
-        if (matches(schemaPattern, SOURCES_SCHEMA)) {
-            for (Map.Entry<String, JsonNode> table : sourceTables().entrySet()) {
-                if (matches(tableNamePattern, table.getKey())) {
-                    rows.add(List.of(CATALOG_NAME, SOURCES_SCHEMA, table.getKey(), TABLE_TYPE,
-                            "Source table over dataset " + table.getValue().path("datasetId").asText("")
-                                    + " — rows as the wrapper emits them; denial constraints are"
-                                    + " enforced in the graph tier, not here."));
+            if (matches(schemaPattern, SOURCES_SCHEMA)) {
+                for (Map.Entry<String, JsonNode> table : sourceTables(engineCatalog.payload()).entrySet()) {
+                    if (matches(tableNamePattern, table.getKey())) {
+                        rows.add(List.of(cat, SOURCES_SCHEMA, table.getKey(), TABLE_TYPE,
+                                "Source table over dataset " + table.getValue().path("datasetId").asText("")
+                                        + " — rows as the wrapper emits them; denial constraints are"
+                                        + " enforced in the graph tier, not here."));
+                    }
                 }
             }
         }
@@ -783,9 +976,9 @@ public class AranMeta extends ReadOnlyMeta {
      * each of them with the same name, so the first claim wins; sorted so the tree's order does
      * not depend on payload order.
      */
-    private Map<String, JsonNode> sourceTables() {
+    private static Map<String, JsonNode> sourceTables(JsonNode catalog) {
         Map<String, JsonNode> tables = new java.util.TreeMap<>(String.CASE_INSENSITIVE_ORDER);
-        for (JsonNode cls : classes()) {
+        for (JsonNode cls : classes(catalog)) {
             for (JsonNode source : cls.path("sources")) {
                 String name = source.path("sourceTable").asText("");
                 if (!name.isEmpty()) {
@@ -846,13 +1039,14 @@ public class AranMeta extends ReadOnlyMeta {
     }
 
     /**
-     * The columns of both schemas: an integrated class's global properties, a data product's
-     * recorded output columns.
+     * The columns of the three schemas: an integrated class's global properties, a data
+     * product's recorded output columns, a source table's wrapper columns.
      *
-     * <p>A <b>class</b>'s columns are all reported as VARCHAR. The catalog records which properties
-     * a class has, not what type each carries — types are only known once a query runs and DuckDB
-     * describes its result — so a specific type here would be a guess presented as metadata. The
-     * types on an actual {@code ResultSet} are real, and come from the parquet the query wrote.
+     * <p>A <b>class</b>'s columns are all reported as VARCHAR. That is a choice, not a gap in the
+     * catalog: the engine's catalog carries each column's widened SQL type ({@code sqlType}), but
+     * this tree does not surface it yet, and changing a reported type changes the JDBC metadata
+     * every connected client has already read. The types on an actual {@code ResultSet} are real,
+     * and come from the parquet the query wrote.
      *
      * <p>A <b>product</b>'s columns are typed, because they are recorded as {@code output_schema}
      * (V29) at definition time — described off the parquet once a MATERIALIZED product's snapshot
@@ -875,9 +1069,22 @@ public class AranMeta extends ReadOnlyMeta {
                 MetaImpl.columnMetaData("REMARKS", 8, String.class, true),
                 MetaImpl.columnMetaData("ORDINAL_POSITION", 9, Integer.class, false));
 
+        AuthenticatedUser caller = currentUser.require();
         List<Object> rows = new ArrayList<>();
+        for (ProductRegistry.ReadableProject project : catalogsNamed(catalog)) {
+            columnsOf(project, new CatalogFetch(caller, project.id()), caller, schemaPattern,
+                    tableNamePattern, columnNamePattern, rows);
+        }
+        return resultSet(ch, columns, rows);
+    }
+
+    /** {@link #getColumns}' rows for one project's catalog. */
+    private void columnsOf(ProductRegistry.ReadableProject project, CatalogFetch engineCatalog,
+                           AuthenticatedUser caller, Pat schemaPattern, Pat tableNamePattern,
+                           Pat columnNamePattern, List<Object> rows) {
+        String cat = project.handle();
         if (matches(schemaPattern, GRAPH_SCHEMA)) {
-            for (JsonNode cls : classes()) {
+            for (JsonNode cls : classes(engineCatalog.payload())) {
                 String table = cls.path("name").asText("");
                 if (!matches(tableNamePattern, table)) {
                     continue;
@@ -896,14 +1103,14 @@ public class AranMeta extends ReadOnlyMeta {
                     if (!matches(columnNamePattern, property.getKey())) {
                         continue;
                     }
-                    rows.add(List.of(CATALOG_NAME, GRAPH_SCHEMA, table, property.getKey(),
+                    rows.add(List.of(cat, GRAPH_SCHEMA, table, property.getKey(),
                             Types.VARCHAR, "VARCHAR", Integer.MAX_VALUE,
                             java.sql.DatabaseMetaData.columnNullable, property.getValue(), ordinal));
                 }
             }
         }
         if (matches(schemaPattern, PRODUCTS_SCHEMA)) {
-            for (ProductTable table : productCatalog().tables()) {
+            for (ProductTable table : productCatalog(caller, project.id()).tables()) {
                 if (!matches(tableNamePattern, table.sqlName())) {
                     continue;
                 }
@@ -915,31 +1122,29 @@ public class AranMeta extends ReadOnlyMeta {
                     }
                     // Real types, unlike the graph's: a product's columns were described by DuckDB
                     // when the snapshot was written, and that description is in the registry.
-                    rows.add(List.of(CATALOG_NAME, PRODUCTS_SCHEMA, table.sqlName(), column.name(),
+                    rows.add(List.of(cat, PRODUCTS_SCHEMA, table.sqlName(), column.name(),
                             column.jdbcType(), column.typeName(), Integer.MAX_VALUE,
                             java.sql.DatabaseMetaData.columnNullable, "", ordinal));
                 }
             }
             if (matches(tableNamePattern, PRODUCT_REGISTRY_TABLE)) {
                 int ordinal = 0;
-                for (Map.Entry<String, Integer> column : PRODUCT_REGISTRY_COLUMNS.entrySet()) {
+                for (ProductColumn column : PRODUCT_REGISTRY_COLUMNS) {
                     ordinal++;
-                    if (!matches(columnNamePattern, column.getKey())) {
+                    if (!matches(columnNamePattern, column.name())) {
                         continue;
                     }
-                    rows.add(List.of(CATALOG_NAME, PRODUCTS_SCHEMA, PRODUCT_REGISTRY_TABLE,
-                            column.getKey(), column.getValue(),
-                            typeNameOf(column.getValue()), Integer.MAX_VALUE,
+                    rows.add(List.of(cat, PRODUCTS_SCHEMA, PRODUCT_REGISTRY_TABLE,
+                            column.name(), column.jdbcType(), column.typeName(), Integer.MAX_VALUE,
                             java.sql.DatabaseMetaData.columnNullable, "", ordinal));
                 }
             }
         }
         if (matches(schemaPattern, SOURCES_SCHEMA)) {
-            // VARCHAR like the graph's, and for the same reason: the catalog records which
-            // columns a wrapper exposes, not their types — a specific type here would be a guess
-            // presented as metadata. The REMARKS carry the source property IRI, which is the
-            // column's identity in the schema graph.
-            for (Map.Entry<String, JsonNode> table : sourceTables().entrySet()) {
+            // VARCHAR like the graph's, and by the same choice: the catalog carries each source
+            // column's XSD type, but this tree does not map it to a JDBC type yet. The REMARKS
+            // carry the source property IRI, which is the column's identity in the schema graph.
+            for (Map.Entry<String, JsonNode> table : sourceTables(engineCatalog.payload()).entrySet()) {
                 if (!matches(tableNamePattern, table.getKey())) {
                     continue;
                 }
@@ -949,13 +1154,12 @@ public class AranMeta extends ReadOnlyMeta {
                     if (!matches(columnNamePattern, column.getKey())) {
                         continue;
                     }
-                    rows.add(List.of(CATALOG_NAME, SOURCES_SCHEMA, table.getKey(), column.getKey(),
+                    rows.add(List.of(cat, SOURCES_SCHEMA, table.getKey(), column.getKey(),
                             Types.VARCHAR, "VARCHAR", Integer.MAX_VALUE,
                             java.sql.DatabaseMetaData.columnNullable, column.getValue(), ordinal));
                 }
             }
         }
-        return resultSet(ch, columns, rows);
     }
 
     // ── Join metadata (sources tier) ────────────────────────────────────────────
@@ -975,16 +1179,17 @@ public class AranMeta extends ReadOnlyMeta {
     @Override
     public MetaResultSet getImportedKeys(ConnectionHandle ch, String catalog, String schema,
                                          String table) {
-        return keysResultSet(ch, schema, key -> table.equals(key.get(6)));
+        return keysResultSet(ch, catalog, schema, key -> table.equals(key.get(6)));
     }
 
     @Override
     public MetaResultSet getExportedKeys(ConnectionHandle ch, String catalog, String schema,
                                          String table) {
-        return keysResultSet(ch, schema, key -> table.equals(key.get(2)));
+        return keysResultSet(ch, catalog, schema, key -> table.equals(key.get(2)));
     }
 
-    private MetaResultSet keysResultSet(ConnectionHandle ch, @Nullable String schema,
+    private MetaResultSet keysResultSet(ConnectionHandle ch, @Nullable String catalog,
+                                        @Nullable String schema,
                                         java.util.function.Predicate<List<Object>> keep) {
         List<ColumnMetaData> columns = List.of(
                 MetaImpl.columnMetaData("PKTABLE_CAT", 0, String.class, true),
@@ -1005,26 +1210,27 @@ public class AranMeta extends ReadOnlyMeta {
             // Only the sources tier reports keys; graph and products stay empty as before.
             return resultSet(ch, columns, List.of());
         }
+        AuthenticatedUser caller = currentUser.require();
         List<Object> rows = new ArrayList<>();
-        for (List<Object> key : sourceJoinKeys()) {
-            if (keep.test(key)) {
-                rows.add(key);
+        for (ProductRegistry.ReadableProject project : catalogsNamed(catalog)) {
+            for (List<Object> key : sourceJoinKeys(catalogPayload(caller, project.id()),
+                    project.handle())) {
+                if (keep.test(key)) {
+                    rows.add(key);
+                }
             }
         }
         return resultSet(ch, columns, rows);
     }
 
     /** Every join edge as (PK side = right class's sources, FK side = left class's sources). */
-    private List<List<Object>> sourceJoinKeys() {
-        List<JsonNode> classes = classes();
+    private static List<List<Object>> sourceJoinKeys(JsonNode catalog, String cat) {
         Map<String, JsonNode> byName = new LinkedHashMap<>();
-        for (JsonNode cls : classes) {
+        for (JsonNode cls : classes(catalog)) {
             byName.putIfAbsent(cls.path("name").asText(""), cls);
         }
-        // Re-read the payload for joinProperties; classes() already parsed it once per call, so
-        // reuse its nodes and fetch the joins from the same catalog JSON.
         List<List<Object>> keys = new ArrayList<>();
-        for (JsonNode join : joinProperties()) {
+        for (JsonNode join : catalog.path("joinProperties")) {
             JsonNode left = byName.get(join.path("leftClass").asText(""));
             JsonNode right = byName.get(join.path("rightClass").asText(""));
             if (left == null || right == null) {
@@ -1045,8 +1251,8 @@ public class AranMeta extends ReadOnlyMeta {
                     if (pkTable.isEmpty() || pkColumn == null) {
                         continue;
                     }
-                    keys.add(List.of(CATALOG_NAME, SOURCES_SCHEMA, pkTable, pkColumn,
-                            CATALOG_NAME, SOURCES_SCHEMA, fkTable, fkColumn,
+                    keys.add(List.of(cat, SOURCES_SCHEMA, pkTable, pkColumn,
+                            cat, SOURCES_SCHEMA, fkTable, fkColumn,
                             1, java.sql.DatabaseMetaData.importedKeyNoAction,
                             java.sql.DatabaseMetaData.importedKeyNoAction, joinName, "",
                             java.sql.DatabaseMetaData.importedKeyNotDeferrable));
@@ -1069,48 +1275,17 @@ public class AranMeta extends ReadOnlyMeta {
         return null;
     }
 
-    /** The active schema's join properties, from the same engine catalog payload as {@link #classes}. */
-    private List<JsonNode> joinProperties() {
-        AuthenticatedUser caller = currentUser.require();
-        OperatorResult result = orchestrator.execute(QUERY_ENGINE, new OperatorRequest(
-                caller.tenantId().toString(), caller.userId(), CATALOG, Map.of()));
-        if (!result.success()) {
-            return List.of();
-        }
-        String json = result.data().get("catalog");
-        if (json == null || json.isBlank()) {
-            return List.of();
-        }
-        try {
-            List<JsonNode> list = new ArrayList<>();
-            mapper.readTree(json).path("joinProperties").forEach(list::add);
-            return list;
-        } catch (Exception e) {
-            log.warn("could not read the query-engine catalog payload", e);
-            return List.of();
-        }
-    }
-
-    private static String typeNameOf(int jdbcType) {
-        return switch (jdbcType) {
-            case Types.BIGINT -> "BIGINT";
-            case Types.TIMESTAMP -> "TIMESTAMP";
-            default -> "VARCHAR";
-        };
-    }
-
     /**
-     * The tenant's data products as SQL tables.
+     * The project's data products as SQL tables.
      *
      * <p>Read from the registry — {@code data_product} rows — and never from the lake: expanding a
      * schema tree must not download a snapshot per table. That is what the recorded output schema
      * (V29) buys. A product materialized before V29 lists with no columns rather than not at all;
      * it is still queryable, because {@code SELECT *} reads the parquet's own header.
      */
-    private ProductCatalog productCatalog() {
-        AuthenticatedUser caller = currentUser.require();
+    private ProductCatalog productCatalog(AuthenticatedUser caller, UUID projectId) {
         try {
-            return products.catalogFor(caller);
+            return products.catalogFor(caller, projectId);
         } catch (Exception e) {
             // Same bargain the mediated catalog makes: a client asking what tables exist is
             // browsing, and an empty branch it can recover from beats a failed connection.
@@ -1120,28 +1295,60 @@ public class AranMeta extends ReadOnlyMeta {
     }
 
     /** The active schema's integrated classes, from the query engine's own catalog view. */
-    private List<JsonNode> classes() {
-        AuthenticatedUser caller = currentUser.require();
+    private static List<JsonNode> classes(JsonNode catalog) {
+        List<JsonNode> list = new ArrayList<>();
+        catalog.path("classes").forEach(list::add);
+        return list;
+    }
+
+    /**
+     * The query engine's catalog payload for one project the caller can read: the integrated
+     * classes, their sources and the join properties, in one document. A failed or unreadable
+     * lookup is a missing node, so every branch reading it comes out empty.
+     */
+    private JsonNode catalogPayload(AuthenticatedUser caller, UUID projectId) {
+        Map<String, String> params = new LinkedHashMap<>(CATALOG_PARAMS);
+        params.put("projectId", projectId.toString());
         OperatorResult result = orchestrator.execute(QUERY_ENGINE, new OperatorRequest(
-                caller.tenantId().toString(), caller.userId(), CATALOG, Map.of()));
+                caller.tenantId().toString(), caller.userId(), ENGINE_CATALOG, params));
         if (!result.success()) {
             // A client asking what tables exist is browsing, not querying; an empty tree it can
             // recover from beats a failed connection it cannot.
             log.warn("JDBC catalog lookup failed: {}", result.errorMessage());
-            return List.of();
+            return MissingNode.getInstance();
         }
         String json = result.data().get("catalog");
         if (json == null || json.isBlank()) {
-            return List.of();
+            return MissingNode.getInstance();
         }
         try {
-            JsonNode classes = mapper.readTree(json).path("classes");
-            List<JsonNode> list = new ArrayList<>();
-            classes.forEach(list::add);
-            return list;
+            return mapper.readTree(json);
         } catch (Exception e) {
             log.warn("could not read the query-engine catalog payload", e);
-            return List.of();
+            return MissingNode.getInstance();
+        }
+    }
+
+    /**
+     * One metadata call's view of {@link #catalogPayload}: fetched on first use, then reused, so
+     * a call reading both the graph and sources tiers asks the engine once, and a call whose
+     * schema pattern names neither never asks at all.
+     */
+    private final class CatalogFetch {
+        private final AuthenticatedUser caller;
+        private final UUID projectId;
+        private @Nullable JsonNode payload;
+
+        CatalogFetch(AuthenticatedUser caller, UUID projectId) {
+            this.caller = caller;
+            this.projectId = projectId;
+        }
+
+        JsonNode payload() {
+            if (payload == null) {
+                payload = catalogPayload(caller, projectId);
+            }
+            return payload;
         }
     }
 

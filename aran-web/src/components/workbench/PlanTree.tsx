@@ -1,5 +1,14 @@
 import { useState } from 'react';
 import type { PlanShapeNode } from '../../services/types';
+import { accessLabel } from '@/lib/sourcesRead';
+
+/**
+ * What a scan reads, in the user's terms (audit §4.3 S6): how the relation reaches its rows ("source
+ * member through its wrapper (opaque)", "raw snapshot (expanded wrapper)", or the demo plans'
+ * "whole class") and the dataset behind it, resolved from the plan's `scans` — never parsed out of
+ * the view name.
+ */
+export type ScanDescriber = (view: string) => { label: string; dataset?: string | null } | null;
 
 const NODE_COLORS: { pattern: RegExp; color: string }[] = [
   { pattern: /Scan|Source|Values/i,           color: '#5E9CE8' },
@@ -19,11 +28,11 @@ function nodeColor(kind: string): string {
 }
 
 /**
- * Defensive JSON.parse: `planShape` is a wire string on both callers (see
+ * Defensive: `planShape` is a JSON string from an Explain and a nested object from a run (see
  * `types.ts`'s `OqlRewriteResult`/`QueryRunResult` docs on the STRING-vs-nested-object
- * asymmetry — the caller normalizes to one string before this component sees it), and
- * an old demo fixture or a future backend change could omit or garble it. A garbled or
- * shape-mismatched value must fall back to raw text, never a half-built or crashing tree.
+ * asymmetry), and an old demo fixture or a future backend change could omit or garble either.
+ * Both forms are checked node by node: a garbled or shape-mismatched value must fall back to raw
+ * text, never a half-built or crashing tree.
  */
 function isPlanShapeNode(value: unknown): value is PlanShapeNode {
   if (!value || typeof value !== 'object') return false;
@@ -36,28 +45,29 @@ function isPlanShapeNode(value: unknown): value is PlanShapeNode {
   );
 }
 
-function parsePlanShape(raw: string | undefined): PlanShapeNode | null {
+function parsePlanShape(raw: PlanShapeNode | string | undefined): PlanShapeNode | null {
   if (!raw) return null;
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (isPlanShapeNode(parsed)) {
-      return parsed;
+  let parsed: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return null; // the caller renders the raw text instead
     }
-  } catch {
-    // fall through — the caller renders the raw text instead
   }
-  return null;
+  return isPlanShapeNode(parsed) ? parsed : null;
 }
 
-function PlanShapeNodeView({ node }: { node: PlanShapeNode }) {
+function PlanShapeNodeView({ node, describe }: { node: PlanShapeNode; describe?: ScanDescriber }) {
   const [open, setOpen] = useState(true);
   const color = nodeColor(node.kind);
   const hasChildren = node.inputs.length > 0;
 
   // A SCAN's detail is "<table>, access=MODE" where annotated (PlanShape.java) — split it
-  // so the table name reads as plain text and the access mode gets its own chip. MIXED
-  // is not cosmetic (§9): it flags a class whose member sources disagree on placement, so
-  // it earns a visually distinct chip rather than blending in with FEDERATED/MATERIALIZED.
+  // so the table name reads as plain text and the access mode gets its own chip. The engine
+  // annotates each member on its own and never writes MIXED; a plan that did carry it would be
+  // saying its sources disagree on placement, so it keeps a chip distinct from FEDERATED and
+  // MATERIALIZED.
   let detail = node.detail;
   let access: string | null = null;
   if (node.kind === 'SCAN') {
@@ -68,6 +78,8 @@ function PlanShapeNodeView({ node }: { node: PlanShapeNode }) {
       detail = detail.slice(0, idx);
     }
   }
+
+  const described = node.kind === 'SCAN' && describe ? describe(detail) : null;
 
   return (
     <div className="pn">
@@ -94,12 +106,19 @@ function PlanShapeNodeView({ node }: { node: PlanShapeNode }) {
           {node.kind}
         </span>
         {detail && <span className="pn-attrs">{detail}</span>}
+        {described && (
+          <span className="pn-scan" data-testid="plan-scan-label">
+            {described.dataset ? <><b>{described.dataset}</b> · </> : null}{described.label}
+          </span>
+        )}
         <div style={{ flex: 1 }} />
         {access && (
+          // The chip speaks the user's words (Live / Snapshot / Mixed); `data-access` above keeps
+          // the engine's, which is what the e2e page object and the tests read.
           <span
             className={`pn-badge access${access === 'MIXED' ? ' access-mixed' : ''}`}
-            title="Access mode"
-          >{access}</span>
+            title={`How this relation is read: ${access}`}
+          >{accessLabel(access) === 'Unknown' ? access : accessLabel(access)}</span>
         )}
         {hasChildren && (
           <span className="pn-toggle" style={{ color }}>{open ? '▾' : '▸'}</span>
@@ -107,7 +126,7 @@ function PlanShapeNodeView({ node }: { node: PlanShapeNode }) {
       </div>
       {open && hasChildren && (
         <div className="pn-children" style={{ borderLeftColor: `${color}50` }}>
-          {node.inputs.map((c, i) => <PlanShapeNodeView key={i} node={c} />)}
+          {node.inputs.map((c, i) => <PlanShapeNodeView key={i} node={c} describe={describe} />)}
         </div>
       )}
     </div>
@@ -117,13 +136,16 @@ function PlanShapeNodeView({ node }: { node: PlanShapeNode }) {
 interface PlanTreeProps {
   logicalPlan: string;
   optimizedPlan: string;
-  /** JSON-encoded `PlanShapeNode` — see `parsePlanShape`. Absent/unparseable degrades to
-   *  `planShapeText`/raw `optimizedPlan` text, never a crash and never a guessed tree. */
-  planShape?: string;
+  /** A `PlanShapeNode`, or one JSON-encoded (an Explain's) — see `parsePlanShape`. Absent,
+   *  unparseable or misshapen degrades to `planShapeText`/raw `optimizedPlan` text, never a crash
+   *  and never a guessed tree. */
+  planShape?: PlanShapeNode | string;
   planShapeText?: string;
+  /** Labels each SCAN in user terms; the tree's attributes (`data-detail`) stay the raw view. */
+  describeScan?: ScanDescriber;
 }
 
-export function PlanTree({ logicalPlan, optimizedPlan, planShape, planShapeText }: PlanTreeProps) {
+export function PlanTree({ logicalPlan, optimizedPlan, planShape, planShapeText, describeScan }: PlanTreeProps) {
   const hasOptimized = optimizedPlan.trim().length > 0;
   const hasLogical = logicalPlan.trim().length > 0;
   const hasBoth = hasOptimized && hasLogical;
@@ -156,7 +178,7 @@ export function PlanTree({ logicalPlan, optimizedPlan, planShape, planShapeText 
         <pre className="plan-pre">{logicalPlan}</pre>
       ) : shapeRoot ? (
         <div className="pn-root" data-testid="oql-plan-tree">
-          <PlanShapeNodeView node={shapeRoot} />
+          <PlanShapeNodeView node={shapeRoot} describe={describeScan} />
         </div>
       ) : (
         <div className="plan-tree-unstructured">

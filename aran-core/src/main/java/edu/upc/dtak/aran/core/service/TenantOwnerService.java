@@ -1,5 +1,6 @@
 package edu.upc.dtak.aran.core.service;
 
+import edu.upc.dtak.aran.core.domain.IdentityProviderPort;
 import edu.upc.dtak.aran.core.domain.Membership;
 import edu.upc.dtak.aran.core.domain.TenantRepository;
 import edu.upc.dtak.aran.core.domain.TenantRole;
@@ -40,12 +41,15 @@ public class TenantOwnerService {
     private final LicenseService licensing;
     private final AuditService audit;
     private final MemberDepartureService departures;
+    private final IdentityProviderPort identityProvider;
 
     public TenantOwnerService(TenantRepository tenants, UserRepository users,
                               LicenseService licensing, AuditService audit,
-                              MemberDepartureService departures) {
+                              MemberDepartureService departures,
+                              IdentityProviderPort identityProvider) {
         this.tenants = tenants;
         this.users = users;
+        this.identityProvider = identityProvider;
         this.licensing = licensing;
         this.audit = audit;
         this.departures = departures;
@@ -60,8 +64,9 @@ public class TenantOwnerService {
     public Membership addMember(AuthenticatedUser caller, String subject, TenantRole role) {
         licensing.requireMutationsAllowed(caller);
         if (!caller.canAdministerTenant()) {
-            throw new AccessDeniedException("only tenant OWNERs may add members");
+            throw new AccessDeniedException("only an organization owner may add members");
         }
+        TenantMemberService.refuseDemonstrationAccount(identityProvider, subject, "This account");
         licensing.requireWithinUserLimit(caller);
 
         User user = users.findBySubject(subject)
@@ -101,7 +106,7 @@ public class TenantOwnerService {
             long otherOwners = tenants.countOwners(caller.tenantId()) - 1;
             if (otherOwners <= 0) {
                 throw new AccessDeniedException(
-                        "you are the last OWNER of this tenant; promote another " +
+                        "you are the last owner of this organization; promote another " +
                         "OWNER before leaving, or contact platform support");
             }
         }

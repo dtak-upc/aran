@@ -38,8 +38,14 @@ public final class ParquetConnector implements SourceConnector {
 
     @Override
     public SourceSchema introspect(SourceDescriptor source) throws IOException {
-        byte[] bytes = Objects.requireNonNull(source.bytes(), "Parquet connector requires file bytes");
         String snapshotId = Objects.requireNonNull(source.snapshotId(), "Parquet connector requires a snapshotId");
+        java.nio.file.Path file = source.file();
+        if (file != null) {
+            // Read in place: a lake import's parquet can be far larger than the heap.
+            return new SourceSchema(
+                    parquet.bootstrap(source.datasetId(), source.datasetName(), snapshotId, file));
+        }
+        byte[] bytes = Objects.requireNonNull(source.bytes(), "Parquet connector requires file bytes");
         return new SourceSchema(
                 parquet.bootstrap(source.datasetId(), source.datasetName(), snapshotId, bytes));
     }

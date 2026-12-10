@@ -2,6 +2,7 @@ package edu.upc.dtak.aran.app;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import edu.upc.dtak.aran.core.testing.RepoRoot;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -42,12 +43,7 @@ class PublishedImagesTest {
 
     @BeforeAll
     static void locateRepository() {
-        Path dir = Path.of(System.getProperty("user.dir")).toAbsolutePath();
-        while (dir != null && !Files.exists(dir.resolve("settings.gradle"))) {
-            dir = dir.getParent();
-        }
-        assertThat(dir).as("repository root above " + System.getProperty("user.dir")).isNotNull();
-        root = dir;
+        root = RepoRoot.find();
     }
 
     @Test

@@ -1,5 +1,6 @@
 package edu.upc.dtak.aran.core.util;
 
+import edu.upc.dtak.aran.core.domain.NxVocab;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -27,21 +28,9 @@ import org.jspecify.annotations.Nullable;
  * IRIs, and a second private copy of a subClassOf/subPropertyOf walk is exactly the drifted-copy
  * hazard {@code Names}' javadoc warns about — so this extraction is the reuse, not a rewrite.
  * {@code IntegrationModelService} now delegates here instead of carrying its own copy.
- *
- * <p>The vocabulary constants are inlined rather than imported from {@code
- * edu.upc.dtak.aran.operators.schemaintegration.IntegrationVocab} for the same layering reason
- * {@code IntegrationModelService} already documented: aran-core cannot depend on
- * schema-integration, which owns that class and both reads and writes these triples back
- * (alignment rules, {@code MappingCatalogOperator}'s QUERY 1). Keep in sync with
- * {@code IntegrationVocab} if either drifts.
  */
 @NullMarked
 public final class IntegrationLinks {
-
-    private static final String NS = "http://www.essi.upc.edu/DTIM/NextiaDI/";
-    private static final String NX_SUB_CLASS_OF = NS + "subClassOf";
-    private static final String NX_SUB_PROPERTY_OF = NS + "subPropertyOf";
-    private static final String NX_INTEGRATED_RESOURCE = NS + "IntegratedResource";
 
     private IntegrationLinks() {}
 
@@ -60,7 +49,7 @@ public final class IntegrationLinks {
      */
     public static @Nullable String resolveIntegratedClass(Model active, String srcClassIri) {
         Resource srcClass = active.getResource(srcClassIri);
-        for (Property subClassOf : List.of(RDFS.subClassOf, active.createProperty(NX_SUB_CLASS_OF))) {
+        for (Property subClassOf : List.of(RDFS.subClassOf, active.createProperty(NxVocab.SUB_CLASS_OF))) {
             StmtIterator it = srcClass.listProperties(subClassOf);
             while (it.hasNext()) {
                 RDFNode obj = it.next().getObject();
@@ -80,7 +69,7 @@ public final class IntegrationLinks {
      */
     public static String resolveTargetProperty(Model active, String srcPropIri) {
         Resource srcProp = active.getResource(srcPropIri);
-        for (Property subPropertyOf : List.of(RDFS.subPropertyOf, active.createProperty(NX_SUB_PROPERTY_OF))) {
+        for (Property subPropertyOf : List.of(RDFS.subPropertyOf, active.createProperty(NxVocab.SUB_PROPERTY_OF))) {
             StmtIterator it = srcProp.listProperties(subPropertyOf);
             while (it.hasNext()) {
                 RDFNode obj = it.next().getObject();
@@ -109,7 +98,7 @@ public final class IntegrationLinks {
      * class is gone" — see {@code ModelDtos.ModelConstraintDto}.
      */
     public static Set<String> servedIntegratedClasses(Model active) {
-        Property wrapperSql = active.createProperty(NS + "wrapperSql");
+        Property wrapperSql = active.createProperty(NxVocab.WRAPPER_SQL);
         Set<String> out = new LinkedHashSet<>();
         StmtIterator it = active.listStatements(null, wrapperSql, (RDFNode) null);
         while (it.hasNext()) {
@@ -133,6 +122,6 @@ public final class IntegrationLinks {
     }
 
     private static boolean isIntegratedResource(Model active, Resource r) {
-        return active.contains(r, RDF.type, active.createResource(NX_INTEGRATED_RESOURCE));
+        return active.contains(r, RDF.type, active.createResource(NxVocab.INTEGRATED_RESOURCE));
     }
 }

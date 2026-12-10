@@ -17,10 +17,7 @@ import edu.upc.dtak.aran.core.domain.FileSystemRepository;
 import edu.upc.dtak.aran.core.domain.LakeClient;
 import edu.upc.dtak.aran.core.domain.RelationalDatabaseRepository;
 import edu.upc.dtak.aran.core.domain.TenantRole;
-import edu.upc.dtak.aran.core.fake.RecordingUsageEventRepository;
-import edu.upc.dtak.aran.core.fake.UncappedLicenses;
 import edu.upc.dtak.aran.core.identity.AuthenticatedUser;
-import edu.upc.dtak.aran.core.operator.OperatorOrchestrator;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -28,12 +25,13 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 /**
- * UI-OD8 (audit J2-F6): a dataset read live names its source table, so its name is not a label —
- * renaming one points every query over its class at a table that does not exist. The rename is
- * refused with a 409 that says so; an upload's rename still goes through (the UI warns that the
- * next re-bootstrap is refused as BREAKING drift, which d1-schema-drift depends on).
+ * UI-OD8 (audit J2-F6): a dataset's name is its identifier — a dataset read live names its source
+ * table with it, and every class and property IRI is minted from it — so it does not change after
+ * registration. Renaming a live dataset is refused as it was in Tier A ({@code
+ * LIVE_DATASET_RENAME}); since C3 an upload's identifier is refused too ({@code
+ * DATASET_IDENTIFIER_IMMUTABLE}), because the display label is the thing a person renames.
  */
-@DisplayName("DatasetService — renaming a dataset read live is refused (UI-OD8)")
+@DisplayName("DatasetService — the identifier is immutable, the display label is free (UI-OD8)")
 class DatasetServiceRenameTest {
 
     private final DatasetRepository datasetRepository = mock(DatasetRepository.class);
@@ -49,17 +47,12 @@ class DatasetServiceRenameTest {
             new AuthenticatedUser(UUID.randomUUID(), "subject", tenantId, TenantRole.MEMBER);
 
     private DatasetService service() {
-        return new DatasetService(
-                datasetRepository, repositoryService, mock(LakeClient.class),
-                new OperatorOrchestrator(List.of()), mock(JobService.class),
-                new UsageService(new RecordingUsageEventRepository()),
-                UncappedLicenses.create(),
-                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(),
-                mock(IntegrationModelService.class), Optional.empty());
+        return DatasetServiceFixture.over(datasetRepository, repositoryService, mock(LakeClient.class)).build();
     }
 
     private void given(DataRepository repository, String currentName) {
-        when(repositoryService.getRepository(caller, projectId, repositoryId)).thenReturn(repository);
+        when(repositoryService.getRepository(eq(caller), eq(projectId), eq(repositoryId),
+                any())).thenReturn(repository);
         when(datasetRepository.findById(any(), eq(datasetId))).thenReturn(Optional.of(new Dataset(
                 datasetId, repositoryId, currentName, "old description", null, List.of(), null,
                 DatasetStatus.READY)));
@@ -68,6 +61,14 @@ class DatasetServiceRenameTest {
 
     private Dataset edit(String name, String description) {
         return new Dataset(datasetId, repositoryId, name, description, null, List.of(), null, null);
+    }
+
+    private Dataset edit(String name, String description, String label) {
+        return new Dataset(datasetId, repositoryId, name, description, null, List.of(), null, null, label);
+    }
+
+    private FileSystemRepository uploads() {
+        return new FileSystemRepository(repositoryId, projectId, tenantId, "files", "");
     }
 
     private RelationalDatabaseRepository federatedPostgres() {
@@ -81,7 +82,7 @@ class DatasetServiceRenameTest {
         given(federatedPostgres(), "orders");
 
         assertThatThrownBy(() -> service().updateDataset(caller, projectId, repositoryId, edit("orders_v2", "x")))
-                .isInstanceOfSatisfying(StateConflictException.class, e -> {
+                .isInstanceOfSatisfying(ConflictException.class, e -> {
                     assertThat(e.errorCode()).isEqualTo(DatasetService.LIVE_DATASET_RENAME);
                     assertThat(e.getMessage()).contains("orders").contains("read live");
                 });
@@ -106,7 +107,8 @@ class DatasetServiceRenameTest {
         // renamed. The dataset must belong to the repository the path names — and so, through
         // getRepository's own check, to a project the caller can see.
         given(federatedPostgres(), "orders");
-        when(repositoryService.getRepository(caller, projectId, otherRepositoryId)).thenReturn(
+        when(repositoryService.getRepository(eq(caller), eq(projectId), eq(otherRepositoryId),
+                any())).thenReturn(
                 new FileSystemRepository(otherRepositoryId, projectId, tenantId, "files", ""));
 
         assertThatThrownBy(() -> service().updateDataset(caller, projectId, otherRepositoryId, edit("orders_v2", "x")))
@@ -115,12 +117,63 @@ class DatasetServiceRenameTest {
     }
 
     @Test
-    @DisplayName("an upload can still be renamed — d1-schema-drift's drift trigger")
-    void anUploadCanBeRenamed() {
-        given(new FileSystemRepository(repositoryId, projectId, tenantId, "files", ""), "acm");
+    @DisplayName("an upload's identifier is refused too — DATASET_IDENTIFIER_IMMUTABLE, nothing saved, the label named as the way")
+    void anUploadsIdentifierIsImmutable() {
+        // Until C3 this went through and the next re-bootstrap re-minted every IRI under the new
+        // name, held as BREAKING drift (d1-schema-drift used it as its drift trigger).
+        given(uploads(), "acm");
 
-        Dataset saved = service().updateDataset(caller, projectId, repositoryId, edit("acm-renamed", "x"));
+        assertThatThrownBy(() -> service().updateDataset(caller, projectId, repositoryId, edit("acm-renamed", "x")))
+                .isInstanceOfSatisfying(ConflictException.class, e -> {
+                    assertThat(e.errorCode()).isEqualTo(DatasetService.DATASET_IDENTIFIER_IMMUTABLE);
+                    assertThat(e.getMessage()).contains("acm").contains("display label");
+                });
+        verify(datasetRepository, never()).save(any(), any());
+        verify(datasetRepository, never()).relabel(any(), any(), any());
+    }
 
-        assertThat(saved.name()).isEqualTo("acm-renamed");
+    @Test
+    @DisplayName("a label is set through relabel, trimmed, and the identifier stays as it was")
+    void aLabelIsSetThroughRelabel() {
+        given(uploads(), "acm");
+        when(datasetRepository.relabel(any(), eq(datasetId), eq("ACM papers (2026)"))).thenReturn(Optional.of(
+                new Dataset(datasetId, repositoryId, "acm", "x", null, List.of(), null, DatasetStatus.READY,
+                        "ACM papers (2026)")));
+
+        Dataset saved = service().updateDataset(caller, projectId, repositoryId,
+                edit("acm", "x", "  ACM papers (2026)  "));
+
+        assertThat(saved.name()).isEqualTo("acm");
+        assertThat(saved.displayLabel()).isEqualTo("ACM papers (2026)");
+        assertThat(saved.shownName()).isEqualTo("ACM papers (2026)");
+        verify(datasetRepository).relabel(any(), eq(datasetId), eq("ACM papers (2026)"));
+    }
+
+    @Test
+    @DisplayName("a live dataset can be relabelled — its label is not its table")
+    void aLiveDatasetCanBeRelabelled() {
+        given(federatedPostgres(), "orders");
+        when(datasetRepository.relabel(any(), eq(datasetId), eq("Orders (prod)"))).thenReturn(Optional.of(
+                new Dataset(datasetId, repositoryId, "orders", "x", null, List.of(), null, DatasetStatus.READY,
+                        "Orders (prod)")));
+
+        Dataset saved = service().updateDataset(caller, projectId, repositoryId, edit("orders", "x", "Orders (prod)"));
+
+        assertThat(saved.shownName()).isEqualTo("Orders (prod)");
+    }
+
+    @Test
+    @DisplayName("a blank label clears it: the identifier shows again")
+    void aBlankLabelClearsIt() {
+        given(uploads(), "acm");
+        when(datasetRepository.findById(any(), eq(datasetId))).thenReturn(Optional.of(new Dataset(
+                datasetId, repositoryId, "acm", "x", null, List.of(), null, DatasetStatus.READY, "ACM papers")));
+        when(datasetRepository.relabel(any(), eq(datasetId), eq(null))).thenReturn(Optional.of(
+                new Dataset(datasetId, repositoryId, "acm", "x", null, List.of(), null, DatasetStatus.READY, null)));
+
+        Dataset saved = service().updateDataset(caller, projectId, repositoryId, edit("acm", "x", "   "));
+
+        assertThat(saved.shownName()).isEqualTo("acm");
+        verify(datasetRepository).relabel(any(), eq(datasetId), eq(null));
     }
 }

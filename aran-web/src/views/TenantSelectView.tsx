@@ -1,13 +1,16 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import useAuthStore from '@/stores/authStore';
-import { api, ApiError } from '@/services/api';
+import { ApiError } from '@/services/api';
+import { useLicense } from '@/hooks/queries';
 import type { LicenseSummary, TenantMembership } from '@/services/types';
 import { Shield, Sparkles, ArrowRight, Copy, Check } from 'lucide-react';
 import { errorMessage } from '@/lib/errors';
 import { copyText } from '@/lib/clipboard';
-import { isUnlimited, planLabel, quotaLabel } from '@/lib/licenseDisplay';
+import { isUnlimited, planLabel, quotaLabel } from '@/lib/licence';
 
+import { formatDate } from '@/lib/format';
+import { Chip, type ChipTone } from '@/components/ui/Chip';
 /**
  * Account › Organization. A user belongs to exactly one organization (V23,
  * `uq_membership_user`), so this is an account fact — name, role, a copyable ID, the licence —
@@ -21,11 +24,11 @@ const pct = (current: number, max: number) => {
   return Math.min(100, Math.round((current / max) * 100));
 };
 
-const planBadgeColor = (plan: string) => {
+const planBadgeTone = (plan: string): ChipTone => {
   const p = plan.toUpperCase();
-  if (p === 'ENTERPRISE') return 'bg-amber-500/15 text-amber-400 border-amber-500/30';
-  if (p === 'PRO') return 'bg-sky-500/15 text-sky-400 border-sky-500/30';
-  return 'bg-neutral-500/15 text-muted-foreground border-border';
+  if (p === 'ENTERPRISE') return 'warning';
+  if (p === 'PRO') return 'info';
+  return 'neutral';
 };
 
 /** Name, role and a copyable ID for the one organization the user belongs to. */
@@ -57,15 +60,9 @@ export const OrganizationSummary: React.FC<{ tenant: TenantMembership }> = ({ te
           {copied === false && <span role="status">couldn’t copy — select it</span>}
         </div>
       </div>
-      <span
-        className={`font-mono text-[10px] uppercase tracking-wider font-extrabold border px-2 py-0.5 rounded-sm shrink-0 ${
-          isOwner
-            ? 'bg-amber-500/10 text-amber-400 border-amber-500/35'
-            : 'bg-indigo-500/10 text-indigo-400 border-indigo-500/35'
-        }`}
-      >
+      <Chip tone={isOwner ? 'warning' : 'info'} className="shrink-0">
         {tenant.role}
-      </span>
+      </Chip>
     </div>
   );
 };
@@ -79,7 +76,7 @@ const Quota: React.FC<{ label: string; current: number; max: number }> = ({ labe
     {!isUnlimited(max) && (
       <div className="h-1.5 w-full bg-border/40 rounded-full overflow-hidden">
         <div
-          className={`h-full transition-all duration-300 ${pct(current, max) >= 80 ? 'bg-amber-500' : 'bg-primary'}`}
+          className={`h-full transition-all duration-300 ${pct(current, max) >= 80 ? 'bg-warning' : 'bg-primary'}`}
           style={{ width: `${pct(current, max)}%` }}
         />
       </div>
@@ -97,9 +94,9 @@ export const LicensePanel: React.FC<{ license: LicenseSummary }> = ({ license })
         <h3 className="font-mono text-xs uppercase tracking-widest text-foreground font-semibold">
           License
         </h3>
-        <span className={`font-mono text-[10px] tracking-wide font-bold border px-2 py-0.5 rounded-sm ml-auto ${planBadgeColor(license.plan)}`}>
+        <Chip tone={planBadgeTone(license.plan)} className="ml-auto">
           {plan}
-        </span>
+        </Chip>
         {!license.mutationsAllowed && (
           <span
             title="License is suspended or expired. Reads still work."
@@ -138,7 +135,7 @@ export const LicensePanel: React.FC<{ license: LicenseSummary }> = ({ license })
         <p className="font-mono text-[11px] text-muted-foreground border-t border-border/40 pt-2.5">
           Expires{' '}
           <span className="text-foreground/80 font-medium">
-            {new Date(license.expiresAt).toLocaleDateString()}
+            {formatDate(license.expiresAt)}
           </span>
         </p>
       )}
@@ -153,32 +150,19 @@ export const TenantSelectView: React.FC = () => {
   const activeTenantId = useAuthStore((s) => s.activeTenantId);
   const navigate = useNavigate();
 
-  const [license, setLicense] = useState<LicenseSummary | null>(null);
-  const [licenseError, setLicenseError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
-
-  useEffect(() => {
-    const fetchLicense = async () => {
-      if (!activeTenantId) return;
-      setLoading(true);
-      setLicenseError(null);
-      try {
-        const res = await api.getLicense(activeTenantId);
-        setLicense(res);
-      } catch (e: unknown) {
-        setLicenseError(e instanceof ApiError ? errorMessage(e) : 'failed to load license');
-      } finally {
-        setLoading(false);
-      }
-    };
-
-    fetchLicense();
-  }, [activeTenantId]);
+  // The same cached read the shell's LicenseBanner makes, so the two share one document and its
+  // re-read policy.
+  const licenseQuery = useLicense(activeTenantId);
+  const loading = licenseQuery.isPending && !!activeTenantId;
+  const license = licenseQuery.data ?? null;
+  const licenseError = licenseQuery.error
+    ? licenseQuery.error instanceof ApiError ? errorMessage(licenseQuery.error) : 'failed to load license'
+    : null;
 
   const tenant = tenants.find((t) => t.tenantId === activeTenantId) ?? tenants[0] ?? null;
 
   return (
-    <div className="flex-grow max-w-4xl mx-auto w-full px-6 py-10 font-sans space-y-8 animate-in">
+    <div className="flex-grow max-w-4xl mx-auto w-full px-4 sm:px-6 py-10 font-sans space-y-8 animate-in">
       <div className="space-y-1">
         <h2 className="text-xl font-bold tracking-tight text-foreground">Organization</h2>
         <p className="text-xs text-muted-foreground">
@@ -225,5 +209,3 @@ export const TenantSelectView: React.FC = () => {
     </div>
   );
 };
-
-export default TenantSelectView;

@@ -48,7 +48,8 @@ export const CONCEPTS = {
   denialConstraint:
     'A rule stating what must never hold in the data (e.g. a rating above 5). Enforcing one ' +
     'filters violating rows out of the integrated views every query reads — the rows land in a ' +
-    'quarantine view instead of silently disappearing. Discovered candidates are display-only ' +
+    'quarantine view, and so does a row the rule cannot decide because of a NULL. Discovered ' +
+    'candidates are display-only ' +
     'suggestions until a person authors the constraint by hand.',
 
   alignment:
@@ -88,5 +89,3 @@ export const CONCEPTS = {
     'following join properties with -[property]-> hops. You never name a physical table — the ' +
     'engine rewrites the query into SQL over whichever sources back each class.',
 } as const;
-
-export type ConceptKey = keyof typeof CONCEPTS;

@@ -2,8 +2,6 @@ package edu.upc.dtak.aran.operators.queryengine.plan;
 
 import edu.upc.dtak.aran.operators.queryengine.DuckDbExecutor;
 import edu.upc.dtak.aran.operators.queryengine.MappingCatalog;
-import edu.upc.dtak.aran.operators.queryengine.oql.OqlParser;
-import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.Filter;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexInputRef;
@@ -17,6 +15,8 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 
+import static edu.upc.dtak.aran.operators.queryengine.plan.PlannerTestSupport.firstFilter;
+import static edu.upc.dtak.aran.operators.queryengine.plan.PlannerTestSupport.lower;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -64,24 +64,6 @@ class OqlPlannerHavingBindingTest {
                     + "{\"title\":\"B\",\"year\":1990,\"price\":5000}]");
         }
         return snapshot;
-    }
-
-    private static RelNode lower(MappingCatalog catalog, String oql) {
-        return new OqlPlanner(catalog, Map.of()).lower(OqlParser.parse(oql));
-    }
-
-    /** First {@link Filter} in {@code rel}, depth-first — the HAVING filter over the aggregate. */
-    private static Filter firstFilter(RelNode rel) {
-        if (rel instanceof Filter f) {
-            return f;
-        }
-        for (RelNode input : rel.getInputs()) {
-            Filter found = firstFilter(input);
-            if (found != null) {
-                return found;
-            }
-        }
-        return null;
     }
 
     private static List<String> runFirstColumn(MappingCatalog catalog, File snapshot, String oql)

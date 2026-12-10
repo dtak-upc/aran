@@ -7,7 +7,8 @@ Sessions are injected into request handlers via FastAPI's dependency system.
 The engine + session_factory live as module-level state because FastAPI's
 DI container is per-request — we want the connection pool to be shared
 across requests. ``init_engine`` is called once from the lifespan; tests
-override via ``override_engine_for_tests``.
+init and dispose it per test, repository-level tests through the
+``db_engine`` fixture and endpoint tests through the app's lifespan.
 """
 from __future__ import annotations
 
@@ -25,11 +26,10 @@ _engine: AsyncEngine | None = None
 _session_factory: async_sessionmaker[AsyncSession] | None = None
 
 
-def init_engine(database_url: str, *, echo: bool = False) -> None:
+def init_engine(database_url: str) -> None:
     """
     Create the process-wide async engine and session factory.
-    Idempotent — safe to call multiple times in tests; the second call
-    disposes the first engine.
+    A second call raises: await ``dispose_engine`` first.
     """
     global _engine, _session_factory
     if _engine is not None:
@@ -40,7 +40,6 @@ def init_engine(database_url: str, *, echo: bool = False) -> None:
         )
     _engine = create_async_engine(
         database_url,
-        echo=echo,
         pool_pre_ping=True,
         pool_size=10,
         max_overflow=10,
@@ -70,8 +69,8 @@ def get_session_factory() -> async_sessionmaker[AsyncSession]:
 @asynccontextmanager
 async def session_scope() -> AsyncIterator[AsyncSession]:
     """
-    Context-managed session for use outside the FastAPI request lifecycle —
-    notably the background job runner.
+    Context-managed session: the background job runner and handlers use it
+    directly, and ``get_session`` wraps it for the request lifecycle.
 
     Commits on exit; rolls back on exception. Closes either way.
     """
@@ -87,14 +86,8 @@ async def session_scope() -> AsyncIterator[AsyncSession]:
 
 async def get_session() -> AsyncIterator[AsyncSession]:
     """
-    FastAPI dependency: per-request session, auto-committed on success
-    and auto-rolled-back on exception (mirroring ``session_scope``).
+    FastAPI dependency: per-request session from ``session_scope``,
+    auto-committed on success and auto-rolled-back on exception.
     """
-    factory = get_session_factory()
-    async with factory() as session:
-        try:
-            yield session
-            await session.commit()
-        except Exception:
-            await session.rollback()
-            raise
+    async with session_scope() as session:
+        yield session

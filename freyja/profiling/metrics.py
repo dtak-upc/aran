@@ -1,27 +1,22 @@
 """
-Refactored metric query builders.
-
-The big change vs ``app/core/profiling/metrics.py``:
+Metric query builders.
 
 * ``ScalarMetrics`` builds **one SELECT for every scalar metric across
-  every column of the table**. Used to be 8 queries per column; now
-  it's 1 query for the table — or, for a table too wide to state in one
+  every column of the table** — or, for a table too wide to state in one
   query the lake will accept, as few as the byte budget allows (see the
   class docstring; the profiler stitches the chunks back together).
 
 * ``DistributionAndCommonMetrics`` builds **one CTE-based query per
   column** that computes distribution stats, the top-10 common values
   *and* the bottom-k value-hash sample from the same value-frequency
-  CTE — one DuckDB pass per column, where before there were two.
+  CTE — one DuckDB pass per column.
 
-The metric *registry* (``MetricProperties``, the per-metric ``active``
-/ ``normalize`` / ``distance_pattern`` flags) is unchanged in spirit —
-the research-side definitions are the right artifact, we just moved
-the SQL composition into bulk form.
+The metric *registry* (``METRICS``) holds each metric's ``normalize`` and
+``distance_pattern`` flags (see the registry below).
 
 Cleaning is inlined: every read of a string column uses
-``_clean_str("col")`` instead of bare ``"col"``. This is the
-``UPDATE``-replacement called out in §1.4 of the revision document.
+``_clean_str("col")`` instead of bare ``"col"``, so no cleaning pass
+rewrites the data before it is measured.
 
 Column-name handling: the **original** name is the SQL-quoted
 identifier; the **alias** is a deterministic safe key built from the
@@ -30,7 +25,6 @@ case-sensitivity headaches.
 """
 from __future__ import annotations
 
-import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -70,9 +64,6 @@ SCALAR_STATEMENT_BUDGET_BYTES = 32 * 1024
 def _q(identifier: str) -> str:
     """Double-quote an SQL identifier, escaping internal quotes."""
     return '"' + identifier.replace('"', '""') + '"'
-
-
-_ALIAS_SAFE = re.compile(r"[^a-zA-Z0-9_]")
 
 
 def _alias_for(index: int) -> str:
@@ -482,18 +473,21 @@ FROM freq
 
 
 # -------------------------------------------------------------------- #
-# MetricProperties — the metric registry (mostly unchanged in spirit)
+# The metric registry
 # -------------------------------------------------------------------- #
 
 # The metric *flags* (which are normalized, which use what distance
-# pattern) are unchanged from the original ``metrics.py``. They drive
-# the downstream distance and normalization steps. We just centralize
-# them as plain data instead of a class hierarchy.
+# pattern) are carried over from the research pipeline. Only
+# ``distance_pattern`` is consumed, through DISTANCE_PATTERNS, by the
+# /distance endpoint, which compares raw values.
 
 @dataclass(frozen=True, slots=True)
 class MetricDef:
     name: str
-    normalize: bool             # included in Z-score normalization
+    # Kept unread because it records which metrics the original research
+    # pipeline Z-score normalized — what a normalizing /distance would need —
+    # and the training script that could say so was not kept.
+    normalize: bool
     distance_pattern: str       # "substraction" | "containment" | "levenshtein"
 
 
@@ -550,5 +544,4 @@ METRICS: tuple[MetricDef, ...] = (
 
 # Lookup helpers — built once on import.
 
-METRICS_TO_NORMALIZE: tuple[str, ...] = tuple(m.name for m in METRICS if m.normalize)
 DISTANCE_PATTERNS: Mapping[str, str] = {m.name: m.distance_pattern for m in METRICS}

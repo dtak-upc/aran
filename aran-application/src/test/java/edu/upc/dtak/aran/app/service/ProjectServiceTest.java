@@ -30,7 +30,7 @@ import static org.mockito.Mockito.when;
  * Unit tests for {@link ProjectService} authorization invariants.
  *
  * <p>These tests focus on the rules that are hard to exercise through the HTTP
- * layer: the tenant-OWNER check on {@code addMember}, the cross-tenant
+ * layer: the role check on {@code addMember}, the cross-tenant
  * isolation check, and the licensing gates.
  */
 @ExtendWith(MockitoExtension.class)
@@ -69,44 +69,54 @@ class ProjectServiceTest {
     @DisplayName("addMember")
     class AddMember {
 
+        private Project project() {
+            return new Project(PROJECT_ID, TENANT_ID, "Test", "", USER_ID, java.time.Instant.now());
+        }
+
         @Test
-        @DisplayName("throws AccessDeniedException when caller is MEMBER, not OWNER")
+        @DisplayName("a tenant member who is not in the project is told the project does not exist, and nothing is read about the target")
         void throws_for_member_caller() {
             doNothing().when(licenseService).requireMutationsAllowed(any());
+            when(projectRepository.findById(any(), any())).thenReturn(Optional.of(project()));
+            when(projectRepository.findMember(any(), any(), any())).thenReturn(Optional.empty());
 
             assertThatThrownBy(() ->
-                    projectService.addMember(member(), PROJECT_ID, TARGET_ID))
-                    .isInstanceOf(AccessDeniedException.class)
-                    .hasMessageContaining("OWNER");
+                    projectService.addMember(member(), PROJECT_ID, TARGET_ID, ProjectRole.VIEWER))
+                    .isInstanceOf(ResourceNotFoundException.class);
 
-            // The project and tenant repositories should never be touched
-            // when the role check fails early.
-            verify(projectRepository, never()).findVisibleToUser(any(), any(), any());
             verify(tenantRepository, never()).findMembership(any(), any());
+            verify(projectRepository, never()).addMember(any(), any());
+        }
+
+        @Test
+        @DisplayName("an editor of the project is refused with the admin role named")
+        void throws_for_editor_caller() {
+            doNothing().when(licenseService).requireMutationsAllowed(any());
+            when(projectRepository.findById(any(), any())).thenReturn(Optional.of(project()));
+            when(projectRepository.findMember(any(), any(), any())).thenReturn(Optional.of(
+                    new ProjectMember(UUID.randomUUID(), PROJECT_ID, USER_ID, java.time.Instant.now(),
+                            ProjectRole.EDITOR)));
+
+            assertThatThrownBy(() ->
+                    projectService.addMember(member(), PROJECT_ID, TARGET_ID, ProjectRole.VIEWER))
+                    .isInstanceOf(AccessDeniedException.class)
+                    .hasMessageContaining("admin role");
+
+            verify(projectRepository, never()).addMember(any(), any());
         }
 
         @Test
         @DisplayName("throws ResourceNotFoundException when target has no tenant membership")
         void throws_when_target_not_tenant_member() {
             doNothing().when(licenseService).requireMutationsAllowed(any());
-
-            // Set up: caller can see the project
-            var tenant = new TenantContext(TENANT_ID.toString());
-            var project = new Project(
-                    PROJECT_ID, TENANT_ID, "Test", "",
-                    USER_ID, java.time.Instant.now());
-            when(projectRepository.findVisibleToUser(any(), any(), any()))
-                    .thenReturn(Optional.of(project));
-
-            // Target user has no membership in this tenant
-            when(tenantRepository.findMembership(TARGET_ID, TENANT_ID))
-                    .thenReturn(Optional.empty());
+            when(projectRepository.findById(any(), any())).thenReturn(Optional.of(project()));
+            when(projectRepository.findMember(any(), any(), any())).thenReturn(Optional.empty());
+            when(tenantRepository.findMembership(TARGET_ID, TENANT_ID)).thenReturn(Optional.empty());
 
             assertThatThrownBy(() ->
-                    projectService.addMember(owner(), PROJECT_ID, TARGET_ID))
+                    projectService.addMember(owner(), PROJECT_ID, TARGET_ID, ProjectRole.VIEWER))
                     .isInstanceOf(ResourceNotFoundException.class);
 
-            // Should never reach the addMember port call
             verify(projectRepository, never()).addMember(any(), any());
         }
 
@@ -114,27 +124,21 @@ class ProjectServiceTest {
         @DisplayName("succeeds when caller is OWNER and target is a tenant member")
         void succeeds_for_valid_addition() {
             doNothing().when(licenseService).requireMutationsAllowed(any());
-
-            var project = new Project(
-                    PROJECT_ID, TENANT_ID, "Test", "",
-                    USER_ID, java.time.Instant.now());
-            when(projectRepository.findVisibleToUser(any(), any(), any()))
-                    .thenReturn(Optional.of(project));
-
+            when(projectRepository.findById(any(), any())).thenReturn(Optional.of(project()));
+            when(projectRepository.findMember(any(), any(), any())).thenReturn(Optional.empty());
             var membership = new Membership(
                     UUID.randomUUID(), TARGET_ID, TENANT_ID,
                     TenantRole.MEMBER, java.time.Instant.now());
             when(tenantRepository.findMembership(TARGET_ID, TENANT_ID))
                     .thenReturn(Optional.of(membership));
-
             var addedMember = new ProjectMember(
-                    UUID.randomUUID(), PROJECT_ID, TARGET_ID, java.time.Instant.now());
+                    UUID.randomUUID(), PROJECT_ID, TARGET_ID, java.time.Instant.now(), ProjectRole.VIEWER);
             when(projectRepository.addMember(any(), any())).thenReturn(addedMember);
 
-            var result = projectService.addMember(owner(), PROJECT_ID, TARGET_ID);
+            var result = projectService.addMember(owner(), PROJECT_ID, TARGET_ID, ProjectRole.VIEWER);
 
             org.assertj.core.api.Assertions.assertThat(result.userId()).isEqualTo(TARGET_ID);
-            verify(auditService).projectMemberAdded(any(), any(), any());
+            verify(auditService).projectMemberAdded(any(), any(), any(), any());
         }
     }
 }

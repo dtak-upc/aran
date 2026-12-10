@@ -159,4 +159,22 @@ class SourceCatalogTest {
         assertThat(catalog.byName("AcM")).isPresent();
         assertThat(catalog.byName("nope")).isEmpty();
     }
+
+    @Test
+    @DisplayName("lookup by source finds the table for the exact (dataset, class) pair and nothing else")
+    void lookupByRefMatchesThePair() {
+        SourceCatalog catalog = SourceCatalog.of(List.of(
+                new SourceRef(DS_ACM, iri(DS_ACM, "acm")),
+                new SourceRef(DS_SEMANTIC, iri(DS_SEMANTIC, "acm"))));
+
+        assertThat(catalog.byRef(DS_SEMANTIC, iri(DS_SEMANTIC, "acm")))
+                .map(SourceCatalog.SourceTable::sqlName)
+                .isEqualTo(catalog.tables().stream()
+                        .filter(t -> t.datasetId().equals(DS_SEMANTIC))
+                        .map(SourceCatalog.SourceTable::sqlName)
+                        .findFirst());
+        // The other dataset's class, and a view that recorded no source class, name no table.
+        assertThat(catalog.byRef(DS_SEMANTIC, iri(DS_ACM, "acm"))).isEmpty();
+        assertThat(catalog.byRef(DS_ACM, "")).isEmpty();
+    }
 }

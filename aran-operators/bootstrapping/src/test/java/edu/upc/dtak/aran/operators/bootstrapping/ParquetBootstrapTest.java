@@ -98,6 +98,31 @@ class ParquetBootstrapTest {
         assertThat(sql).doesNotContain("read_parquet");
     }
 
+    @Test
+    @DisplayName("a column name with spaces around it is recorded as written, and its wrapper runs")
+    void padded_column_name() throws Exception {
+        Path parquet = Files.createTempFile("aran-test-padded-", ".parquet");
+        try {
+            String path = parquet.toAbsolutePath().toString().replace("'", "''");
+            try (Connection conn = DriverManager.getConnection("jdbc:duckdb:");
+                 Statement stmt = conn.createStatement()) {
+                stmt.execute("COPY (SELECT 7 AS \" padded \") TO '" + path + "' (FORMAT PARQUET)");
+            }
+            Model m = engine.bootstrap(DATASET_ID, DS_NAME, SNAPSHOT_ID, Files.readAllBytes(parquet));
+
+            var cls = m.createResource(BootstrapEngine.sourceClassIri(DATASET_ID, DS_NAME));
+            assertThat(m.listSubjectsWithProperty(RDFS.domain, cls).toList())
+                    .singleElement()
+                    .satisfies(p -> assertThat(p.getProperty(WrapperVocab.SOURCE_REF).getString())
+                            .isEqualTo(" padded "));
+            // A trimmed name is a column the wrapper cannot bind: the query fails.
+            assertThat(CsvBootstrapTest.runWrapper(m, parquet, "PARQUET"))
+                    .containsExactly(java.util.List.of("7"));
+        } finally {
+            Files.deleteIfExists(parquet);
+        }
+    }
+
     // ── S4-8: the INTERVAL prefix collision ──────────────────────────────────
 
     @Test

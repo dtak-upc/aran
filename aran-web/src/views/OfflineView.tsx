@@ -5,6 +5,7 @@ import { INITIAL_SYSTEMS, outageCount, systemsFromProbes, type SystemRow } from 
 import { DiagnosticsList } from '../components/DiagnosticsList';
 import { conditionCleared, diagnose, offlineHeadline, type Diagnosis, type OfflineReason } from '../lib/offlineDiagnosis';
 import { sameOriginPath } from '../lib/samePath';
+import { useDocumentTitle } from '../hooks/useDocumentTitle';
 
 export const OfflineView: React.FC = () => {
   const location = useLocation();
@@ -37,6 +38,8 @@ export const OfflineView: React.FC = () => {
 
   const cleared = diagnosis !== null && conditionCleared(reason, diagnosis);
   const headline = offlineHeadline(reason, diagnosis);
+  // Reached by an in-app redirect, it would otherwise keep the last page's title (C4 review).
+  useDocumentTitle(`${headline.kicker} · Aran`);
 
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -56,7 +59,7 @@ export const OfflineView: React.FC = () => {
   return (
     <div className="relative flex items-center justify-center min-h-screen bg-background text-foreground overflow-y-auto px-4 py-8 font-sans">
       {/* Decorative dot grid background */}
-      <svg className="absolute inset-0 w-full h-full text-muted-foreground/5 opacity-40 pointer-events-none" xmlns="http://www.w3.org/2000/svg">
+      <svg className="absolute inset-0 w-full h-full text-muted-foreground opacity-5 pointer-events-none" xmlns="http://www.w3.org/2000/svg">
         <defs>
           <pattern id="nf-dots" width="22" height="22" patternUnits="userSpaceOnUse">
             <circle cx="1" cy="1" r="1" fill="currentColor" />
@@ -67,7 +70,7 @@ export const OfflineView: React.FC = () => {
 
       <div className="relative max-w-lg w-full text-center space-y-6 z-10">
         {/* SVG Illustration */}
-        <svg className="w-60 h-36 mx-auto text-muted-foreground/30 select-none" viewBox="0 0 320 180" xmlns="http://www.w3.org/2000/svg">
+        <svg className="w-60 h-36 mx-auto text-muted-foreground opacity-30 select-none" viewBox="0 0 320 180" xmlns="http://www.w3.org/2000/svg">
           {/* Connection Lines */}
           <line x1="60" y1="45" x2="60" y2="135" stroke="currentColor" strokeWidth="1.5" opacity="0.15" />
           <line x1="260" y1="45" x2="260" y2="135" stroke="currentColor" strokeWidth="1.5" opacity="0.15" />
@@ -99,7 +102,7 @@ export const OfflineView: React.FC = () => {
         <div className="space-y-2">
           <div
             data-testid="offline-kicker"
-            className={`font-mono text-[10px] uppercase tracking-widest font-bold ${headline.outage ? 'text-rose-500' : 'text-muted-foreground'}`}
+            className={`font-mono text-[10px] uppercase tracking-widest font-bold ${headline.outage ? 'text-error' : 'text-muted-foreground'}`}
           >
             {headline.kicker}
           </div>
@@ -154,5 +157,3 @@ export const OfflineView: React.FC = () => {
     </div>
   );
 };
-
-export default OfflineView;

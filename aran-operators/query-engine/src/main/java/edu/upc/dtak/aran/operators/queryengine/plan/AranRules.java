@@ -152,16 +152,25 @@ final class AranRules {
             JoinUnionTransposeRule.Config.LEFT
                     .withOperandFor(LogicalJoin.class, LogicalUnion.class, true).toRule(),
             JoinUnionTransposeRule.Config.RIGHT
-                    .withOperandFor(LogicalJoin.class, LogicalUnion.class, false).toRule(),
+                    .withOperandFor(LogicalJoin.class, LogicalUnion.class, false).toRule());
 
-            // ── Trust-tier-gated join elimination (Phase 4B) ─────────────────
-            // A ⋈ B → σ(fk NOT NULL)(A), but ONLY when a DECLARED/VERIFIED referential edge backs
-            // the join, B's referenced key is a verified (exact) unique key, and no B column is
-            // projected above the join. Never fires on a HYPOTHESIS (accepted-but-unverified join):
-            // that is the correctness spine, not a heuristic. Calcite core has no inner-join-removal
-            // rule and its outer-join ones carry no tier, so this is bespoke. Every non-eliminable
-            // case returns without transforming, leaving the plan byte-identical.
-            AranJoinRemoveRule.INSTANCE);
+    /**
+     * Trust-tier-gated join elimination (Phase 4B): A ⋈ B → σ(fk NOT NULL)(A), but only when a
+     * DECLARED/VERIFIED referential edge backs the join, B's referenced key is a verified (exact)
+     * unique key, no B column is projected above the join and B hands over every row of its
+     * snapshot. Never fires on a HYPOTHESIS (accepted-but-unverified join): that is the
+     * correctness spine, not a heuristic. Calcite core has no inner-join-removal rule and its
+     * outer-join ones carry no tier, so this is bespoke.
+     *
+     * <p><b>Not in {@link #LOGICAL}: a deployment opts in</b>
+     * ({@code aran.query.planner.join-elimination}, off by default). A declared foreign key is
+     * the source database's statement about its own tables. A query reads lake copies of those
+     * tables, each taken by its own import, and nothing checks the key on the two copies in
+     * front of it — with the copies out of step the rewrite returns rows the join would have
+     * dropped, silently. Until an edge is checked on the copies a version fixes, a correct
+     * answer wins over a cheaper plan.
+     */
+    static final RelOptRule JOIN_ELIMINATION = AranJoinRemoveRule.INSTANCE;
 
     /**
      * The structural subset of {@link #LOGICAL} — what a query is planned with when the budget
@@ -173,14 +182,14 @@ final class AranRules {
      * and a Hep program applies every match it finds with no cost to stop it. The output is the
      * query's own join order with filters pushed as far as they go — never costed, always correct,
      * and always reported as {@code STRUCTURAL_FALLBACK} so nobody mistakes it for a chosen plan.
-     * {@code AranJoinRemoveRule} is left out too: elimination is a costed decision by design.
+     * {@link #JOIN_ELIMINATION} is never part of it, enabled or not: elimination is a costed
+     * decision by design.
      */
     static final List<RelOptRule> STRUCTURAL = LOGICAL.stream()
             .filter(r -> !(r == CoreRules.JOIN_COMMUTE
                     || r == JoinPushThroughJoinRule.LEFT
                     || r == JoinPushThroughJoinRule.RIGHT
-                    || r instanceof JoinUnionTransposeRule
-                    || r == AranJoinRemoveRule.INSTANCE))
+                    || r instanceof JoinUnionTransposeRule))
             .toList();
 
     /**
@@ -236,13 +245,17 @@ final class AranRules {
 
     /**
      * Empties {@code planner} of Calcite's default preparation rules and installs
-     * {@link #LOGICAL} + {@link #PHYSICAL}. Must be called before {@code setRoot}: {@code clear()}
+     * {@link #LOGICAL} + {@link #PHYSICAL}, and {@link #JOIN_ELIMINATION} when the deployment
+     * asked for it. Must be called before {@code setRoot}: {@code clear()}
      * discards registered {@code RelSet}s as well as rules (it leaves the planner's trait defs
      * alone, which is what keeps the converter rule registrable).
      */
-    static void install(VolcanoPlanner planner) {
+    static void install(VolcanoPlanner planner, boolean joinElimination) {
         planner.clear();
         LOGICAL.forEach(planner::addRule);
+        if (joinElimination) {
+            planner.addRule(JOIN_ELIMINATION);
+        }
         PHYSICAL.forEach(planner::addRule);
     }
 }

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { createModelSession, type ModelSessionApi } from './modelSession'
 import { wrapperSeedSelection, type AggregatedDataset } from './types'
 import type { IntegrationModelBundle, ModelSource, QueryCatalog } from '@/services/types'
+import { deferred } from '@/test/async'
 
 /**
  * Third review of UA2 (MAJOR, J4-F11): a wrapper save of one dataset that answered while another
@@ -18,18 +19,11 @@ const DBLP_CLASS = 'https://example.org/dblp#Article'
 function dataset(id: string): AggregatedDataset {
   return {
     id, name: id, repositoryId: 'repo-1', snapshotId: 'snap-1', bootstrapStatus: 'READY', idx: '01',
-    projectName: 'ACM', projectColor: '#8b5cf6', repoName: 'local', repoType: 'LOCAL_FILE', projectId: 'p1',
+    projectName: 'ACM', projectColor: '#8b5cf6', repoName: 'local', repoType: 'FILE_SYSTEM', projectId: 'p1',
   } as AggregatedDataset
 }
 const acm = dataset('acm')
 const dblp = dataset('dblp')
-
-function deferred<T>() {
-  let resolve!: (value: T) => void
-  let reject!: (err: unknown) => void
-  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej })
-  return { promise, resolve, reject }
-}
 
 const timeout = () => Object.assign(
   new Error('This is still working on the server — the page stopped waiting after 150 s. Check the result before trying again.'),
@@ -68,6 +62,21 @@ function session() {
   return { server, notify, store, state: () => store.getState() }
 }
 
+describe('a wrapper save that answers on its own dataset', () => {
+  // The save changes the model, not what queries read: a toast fades in four seconds, so the tab's
+  // status row keeps the sentence while the class stays selected.
+  it('says on the tab that queries use it only after the next rebuild and promote', async () => {
+    const { notify, state } = session()
+    await state().open(acm)
+    state().setWrapperText('SELECT title FROM ${SNAPSHOT}')
+    await state().saveWrapper()
+
+    const check = state().saveChecks[wrapperSeedSelection('acm', ACM_CLASS)!]?.check
+    expect(check).toEqual({ kind: 'saved', message: 'Wrapper saved. Queries use it after the next rebuild and promote.' })
+    expect(notify).toHaveBeenCalledWith('Wrapper saved. Queries use it after the next rebuild and promote.', 'success')
+  })
+})
+
 describe('a wrapper save that answers after another dataset was opened', () => {
   it('leaves the open dataset\'s class list, selection and editor exactly as they were', async () => {
     const { server, notify, store, state } = session()
@@ -91,7 +100,7 @@ describe('a wrapper save that answers after another dataset was opened', () => {
     expect(state().selectedWrapperClass).toBe(DBLP_CLASS)
     expect(state().wrapperText).toBe('SELECT id, title FROM ${SNAPSHOT}')
     expect(state().seededSelection).toBe(wrapperSeedSelection('dblp', DBLP_CLASS))
-    expect(notify).toHaveBeenCalledWith('acm: Wrapper SQL saved to the integration model.', 'success')
+    expect(notify).toHaveBeenCalledWith('acm: Wrapper saved. Queries use it after the next rebuild and promote.', 'success')
     expect(store.getState().savingWrappers).toEqual({})
   })
 
@@ -391,5 +400,25 @@ describe('a re-read of a model already on screen', () => {
     retry.resolve(server.bundle())
     await retrying
     expect(state().modelLoading).toBe(false)
+  })
+})
+
+describe('a save the server refused (UI Tier C1, J4-F13)', () => {
+  it('pins the refusal under its selection with the SQL it refused, until a save of that class lands', async () => {
+    const { server, store, state } = session()
+    await state().open(acm)
+    state().setWrapperText('SELECT title AS renamed FROM ${SNAPSHOT}')
+    server.api.setModelWrapper.mockRejectedValueOnce(new Error('the wrapper no longer outputs 1 column(s) its class reads: title'))
+    await state().saveWrapper()
+
+    const key = wrapperSeedSelection('acm', ACM_CLASS)!
+    expect(store.getState().saveRefusals[key]).toEqual({
+      sql: 'SELECT title AS renamed FROM ${SNAPSHOT}',
+      message: 'the wrapper no longer outputs 1 column(s) its class reads: title',
+    })
+
+    state().setWrapperText('SELECT * FROM ${SNAPSHOT}')
+    await state().saveWrapper()
+    expect(store.getState().saveRefusals[key]).toBeUndefined()
   })
 })

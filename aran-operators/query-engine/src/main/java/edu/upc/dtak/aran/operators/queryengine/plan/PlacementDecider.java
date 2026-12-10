@@ -138,7 +138,7 @@ public final class PlacementDecider {
     /**
      * The distinct dataset ids behind this plan's leaves — what the operator probes for
      * dual-access candidacy, so the placement pass costs work proportional to the QUERY, not the
-     * tenant (adversarial-review finding: the first cut probed every dataset in the tenant's
+     * tenant (review finding: the first cut probed every dataset in the tenant's
      * graph per statement).
      */
     public static java.util.Set<String> leafDatasets(RelNode optimized) {

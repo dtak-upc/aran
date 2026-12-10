@@ -44,7 +44,7 @@ class WrapperShapeTest {
             return new IcebergTable("s3://lake/db/researchers/metadata/00003.metadata.json",
                     List.of(new IcebergField("id", "long", true),
                             new IcebergField("name", "string", false),
-                            new IcebergField("score", "double", false)));
+                            new IcebergField("score", "double", false)), List.of(), List.of());
         }
     }
 

@@ -15,8 +15,8 @@ import org.springframework.stereotype.Component;
  *
  * <p>It claims a descriptor by the presence of {@link SourceDescriptor#objectStorage} rather than by
  * a content type or a filename, so it is mutually exclusive with the file connectors (which need
- * bytes) and {@link JdbcConnector} (which needs a connection) by construction — {@code
- * SourceConnectors} enforces that exclusivity at startup.
+ * bytes) and {@link JdbcConnector} (which needs a connection) by construction; a descriptor two
+ * connectors claim anyway is refused when it is resolved ({@code SourceConnectors.forSource}).
  *
  * <p>Introspection is metadata-only ({@code DESCRIBE} over the object). Whether a dataset is then
  * read in place or from a lake copy is {@code SourceAccess}'s per-dataset decision, not this

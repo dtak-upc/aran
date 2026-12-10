@@ -8,7 +8,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import org.jspecify.annotations.NullMarked;
-import org.jspecify.annotations.Nullable;
 
 /**
  * Compares two {@link SchemaFingerprint}s.
@@ -18,7 +17,8 @@ import org.jspecify.annotations.Nullable;
  *
  * <p><b>Matching.</b> Classes match on iterator and properties on {@code sourceRef}, never on IRI
  * — see {@link SchemaFingerprint} for why. An IRI difference under a matched pair is therefore a
- * finding in its own right ({@link SchemaChangeKind#CLASS_IRI_CHANGED}) rather than a mismatch.
+ * finding in its own right ({@link SchemaChangeKind#CLASS_IRI_CHANGED}, and for a property
+ * {@link SchemaChangeKind#COLUMN_IRI_CHANGED}) rather than a mismatch.
  */
 @NullMarked
 public final class SchemaDiff {
@@ -89,7 +89,13 @@ public final class SchemaDiff {
             SchemaFingerprint.PropertyShape survivor = newProps.get(entry.getKey());
             if (survivor == null) {
                 removed.add(entry.getValue());
-            } else if (!Objects.equals(entry.getValue().range(), survivor.range())) {
+                continue;
+            }
+            if (!tail(entry.getValue().iri(), oldClass.iri()).equals(tail(survivor.iri(), newClass.iri()))) {
+                changes.add(SchemaChange.columnIriChanged(oldClass.iri(), entry.getValue().iri(),
+                        survivor.iri(), entry.getKey()));
+            }
+            if (!Objects.equals(entry.getValue().range(), survivor.range())) {
                 changes.add(SchemaChange.typeChanged(oldClass.iri(), entry.getValue().iri(),
                         entry.getKey(), entry.getValue().range(), survivor.range()));
             }
@@ -188,6 +194,16 @@ public final class SchemaDiff {
         return previous[b.length()];
     }
 
+    /**
+     * A property IRI relative to its class, so that a re-minted class IRI, which is one
+     * {@link SchemaChangeKind#CLASS_IRI_CHANGED}, does not also report every column as moved.
+     */
+    private static String tail(String propertyIri, String classIri) {
+        return propertyIri.startsWith(classIri + "/")
+                ? propertyIri.substring(classIri.length() + 1)
+                : propertyIri.substring(propertyIri.lastIndexOf('/') + 1);
+    }
+
     private static Map<String, SchemaFingerprint.ClassShape> byIterator(SchemaFingerprint fingerprint) {
         Map<String, SchemaFingerprint.ClassShape> out = new LinkedHashMap<>();
         for (SchemaFingerprint.ClassShape c : fingerprint.classes()) {
@@ -202,10 +218,5 @@ public final class SchemaDiff {
             out.put(p.sourceRef(), p);
         }
         return out;
-    }
-
-    /** @return whether any change is present — the caller's cheap "is there drift?" question. */
-    public static boolean isEmpty(@Nullable List<SchemaChange> changes) {
-        return changes == null || changes.isEmpty();
     }
 }

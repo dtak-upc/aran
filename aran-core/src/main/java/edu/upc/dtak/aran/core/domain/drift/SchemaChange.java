@@ -72,11 +72,31 @@ public record SchemaChange(
                 "Column '" + oldRef + "' looks renamed to '" + newRef + "' (" + basis + ").");
     }
 
+    /**
+     * {@code replacementIri} is null on purpose: a repair rewrites renames one after another, so
+     * a swap of two identifiers would be rewritten onto itself. {@code before} and {@code after}
+     * are the old and the new local names.
+     */
+    public static SchemaChange columnIriChanged(String classIri, String oldPropertyIri, String newPropertyIri,
+                                                String sourceRef) {
+        String before = localName(oldPropertyIri);
+        String after = localName(newPropertyIri);
+        return new SchemaChange(SchemaChangeKind.COLUMN_IRI_CHANGED, classIri, oldPropertyIri, null,
+                before, after, null,
+                "Column '" + sourceRef + "' is now identified as '" + after + "' instead of '" + before
+                        + "', because another column with a similar name moved; anything that names it"
+                        + " by identifier reads a different column.");
+    }
+
     public static SchemaChange typeChanged(String classIri, String propertyIri, String sourceRef,
                                            @Nullable String before, @Nullable String after) {
         return new SchemaChange(SchemaChangeKind.TYPE_CHANGED, classIri, propertyIri, null, before, after, null,
                 "Column '" + sourceRef + "' changed type from " + shortName(before) + " to " + shortName(after)
                         + " — queries keep running, but comparisons and aggregates may mean something else.");
+    }
+
+    private static String localName(String iri) {
+        return iri.substring(iri.lastIndexOf('/') + 1);
     }
 
     private static String shortName(@Nullable String iri) {

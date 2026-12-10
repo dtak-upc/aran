@@ -8,18 +8,19 @@ import static org.mockito.Mockito.when;
 
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.spi.ILoggingEvent;
-import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import edu.upc.dtak.aran.core.domain.Dataset;
 import edu.upc.dtak.aran.core.domain.DatasetRepository;
 import edu.upc.dtak.aran.core.domain.ModelConstraint;
 import edu.upc.dtak.aran.core.fake.FakeGraphStore;
 import edu.upc.dtak.aran.core.fake.InMemoryIntegrationModelRepository;
+import edu.upc.dtak.aran.core.fake.StubOperator;
 import edu.upc.dtak.aran.core.operator.Operator;
 import edu.upc.dtak.aran.core.operator.OperatorOrchestrator;
 import edu.upc.dtak.aran.core.operator.OperatorRequest;
 import edu.upc.dtak.aran.core.operator.OperatorResult;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
+import edu.upc.dtak.aran.core.testing.LogCapture;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
@@ -34,7 +35,6 @@ import org.apache.jena.vocabulary.RDFS;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
-import org.slf4j.LoggerFactory;
 
 /**
  * Task 5 (phase 3B): {@link IntegrationModelService#discoverConstraints} drives LIMA denial
@@ -113,70 +113,18 @@ class IntegrationModelServiceDiscoverConstraintsTest {
     private final List<OperatorRequest> discoveryRequests = new CopyOnWriteArrayList<>();
 
     private Operator capturingDiscoveryOperator(OperatorResult toReturn) {
-        return new Operator() {
-            @Override public String getOperatorId() { return "constraint-discovery"; }
-            @Override public String getDisplayName() { return "capturing"; }
-            @Override public OperatorResult execute(OperatorRequest request) {
-                discoveryRequests.add(request);
-                return toReturn;
-            }
-        };
+        return StubOperator.of("constraint-discovery", request -> {
+            discoveryRequests.add(request);
+            return toReturn;
+        });
     }
 
     private IntegrationModelService service(OperatorResult discoveryResult) {
         OperatorOrchestrator orchestrator = new OperatorOrchestrator(
-                List.of(capturingDiscoveryOperator(discoveryResult)));
+                List.of(capturingDiscoveryOperator(discoveryResult),
+                        StubOperator.queryEngineAcceptingConstraints()));
         return new IntegrationModelService(repo, graphStore, orchestrator, objectMapper, datasetRepository,
                 org.mockito.Mockito.mock(DataProductService.class));
-    }
-
-    /** Runs {@code body} with {@link IntegrationModelService}'s WARNs captured. */
-    private static List<ILoggingEvent> capturingWarnings(Runnable body) {
-        ch.qos.logback.classic.Logger logger =
-                (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(IntegrationModelService.class);
-        ListAppender<ILoggingEvent> captured = new ListAppender<>();
-        captured.start();
-        logger.addAppender(captured);
-        try {
-            body.run();
-        } finally {
-            logger.detachAppender(captured);
-            captured.stop();
-        }
-        return captured.list;
-    }
-
-    /**
-     * Like {@link #capturingWarnings}, but with the logger's level forced to INFO for the
-     * duration. V43's refusal is logged at INFO on purpose — a candidate that states a real
-     * dependency the product cannot yet express is not a fault, and WARNing it would train
-     * operators to ignore the level that carries genuine problems — and logback filters by level
-     * before it ever reaches an appender, so capturing it needs the level set rather than only
-     * the appender attached.
-     */
-    private static List<ILoggingEvent> capturingLogs(Runnable body) {
-        ch.qos.logback.classic.Logger logger =
-                (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(IntegrationModelService.class);
-        ch.qos.logback.classic.Level previous = logger.getLevel();
-        ListAppender<ILoggingEvent> captured = new ListAppender<>();
-        captured.start();
-        logger.setLevel(ch.qos.logback.classic.Level.INFO);
-        logger.addAppender(captured);
-        try {
-            body.run();
-        } finally {
-            logger.detachAppender(captured);
-            logger.setLevel(previous);
-            captured.stop();
-        }
-        return captured.list;
-    }
-
-    private static void assertWarned(List<ILoggingEvent> events, String... fragments) {
-        assertThat(events).anySatisfy(event -> {
-            assertThat(event.getLevel()).isEqualTo(Level.WARN);
-            assertThat(event.getFormattedMessage()).contains(fragments);
-        });
     }
 
     private void stageActiveClass(String wrapperSql, @Nullable String expansionStatus) {
@@ -332,14 +280,14 @@ class IntegrationModelServiceDiscoverConstraintsTest {
         IntegrationModelService service = service(
                 OperatorResult.success(Map.of("constraints", constraintsJson(LIMA_FD))));
 
-        List<ILoggingEvent> events = capturingWarnings(() -> {
+        List<ILoggingEvent> events = LogCapture.capture(IntegrationModelService.class, () -> {
             Map<String, String> summary = service.discoverConstraints(tenant, projectId, datasetId, classIri);
             assertThat(summary).containsEntry("discovered", "0").containsEntry("persisted", "0");
         });
 
         assertThat(discoveryRequests).as("never reaches the orchestrator").isEmpty();
         assertThat(repo.load(tenant, projectId).constraints()).isEmpty();
-        assertWarned(events, classIri, "not subClassOf any integrated class");
+        LogCapture.assertWarned(events, classIri, "not subClassOf any integrated class");
     }
 
     @Test
@@ -370,13 +318,13 @@ class IntegrationModelServiceDiscoverConstraintsTest {
         IntegrationModelService service = service(
                 OperatorResult.success(Map.of("constraints", constraintsJson(malicious))));
 
-        List<ILoggingEvent> events = capturingWarnings(() -> {
+        List<ILoggingEvent> events = LogCapture.capture(IntegrationModelService.class, () -> {
             Map<String, String> summary = service.discoverConstraints(tenant, projectId, datasetId, classIri);
             assertThat(summary).containsEntry("screened", "1").containsEntry("persisted", "0");
         });
 
         assertThat(repo.load(tenant, projectId).constraints()).isEmpty();
-        assertWarned(events, "Dropped a discovered constraint candidate", "forbidden");
+        LogCapture.assertWarned(events, "Dropped a discovered constraint candidate", "forbidden");
     }
 
     @Test
@@ -388,13 +336,13 @@ class IntegrationModelServiceDiscoverConstraintsTest {
         IntegrationModelService service = service(
                 OperatorResult.success(Map.of("constraints", constraintsJson(unknownColumn))));
 
-        List<ILoggingEvent> events = capturingWarnings(() -> {
+        List<ILoggingEvent> events = LogCapture.capture(IntegrationModelService.class, () -> {
             Map<String, String> summary = service.discoverConstraints(tenant, projectId, datasetId, classIri);
             assertThat(summary).containsEntry("screened", "1").containsEntry("persisted", "0");
         });
 
         assertThat(repo.load(tenant, projectId).constraints()).isEmpty();
-        assertWarned(events, "Dropped a discovered constraint candidate", "could not translate");
+        LogCapture.assertWarned(events, "Dropped a discovered constraint candidate", "could not translate");
     }
 
     @Test
@@ -417,13 +365,13 @@ class IntegrationModelServiceDiscoverConstraintsTest {
         // Nothing staged for this (datasetId, classIri) — the active graph is empty.
         IntegrationModelService service = service(OperatorResult.success(Map.of()));
 
-        List<ILoggingEvent> events = capturingWarnings(() -> {
+        List<ILoggingEvent> events = LogCapture.capture(IntegrationModelService.class, () -> {
             Map<String, String> summary = service.discoverConstraints(tenant, projectId, datasetId, classIri);
             assertThat(summary).containsEntry("discovered", "0").containsEntry("persisted", "0");
         });
 
         assertThat(discoveryRequests).isEmpty();
-        assertWarned(events, classIri, "no wrapperSql");
+        LogCapture.assertWarned(events, classIri, "no wrapperSql");
     }
 
     @Test
@@ -435,13 +383,13 @@ class IntegrationModelServiceDiscoverConstraintsTest {
         IntegrationModelService service = service(
                 OperatorResult.success(Map.of("constraints", constraintsJson(LIMA_FD))));
 
-        List<ILoggingEvent> events = capturingWarnings(() -> {
+        List<ILoggingEvent> events = LogCapture.capture(IntegrationModelService.class, () -> {
             Map<String, String> summary = service.discoverConstraints(tenant, projectId, datasetId, classIri);
             assertThat(summary).containsEntry("persisted", "0");
         });
 
         assertThat(discoveryRequests).isEmpty();
-        assertWarned(events, classIri, "no recorded snapshot");
+        LogCapture.assertWarned(events, classIri, "no recorded snapshot");
     }
 
     @Test
@@ -452,11 +400,11 @@ class IntegrationModelServiceDiscoverConstraintsTest {
         IntegrationModelService service = service(
                 OperatorResult.success(Map.of("constraints", constraintsJson(LIMA_FD))));
 
-        List<ILoggingEvent> events = capturingWarnings(
+        List<ILoggingEvent> events = LogCapture.capture(IntegrationModelService.class,
                 () -> service.discoverConstraints(tenant, projectId, datasetId, classIri));
 
         assertThat(discoveryRequests).isEmpty();
-        assertWarned(events, classIri, "forbidden");
+        LogCapture.assertWarned(events, classIri, "forbidden");
     }
 
     @Test
@@ -499,6 +447,7 @@ class IntegrationModelServiceDiscoverConstraintsTest {
                 service.setConstraintEnforced(tenant, projectId, candidateId, true))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("evidence only")
+                .hasMessageContaining("quarantine every NULL-bearing row")
                 .hasMessageContaining("Inter-tuple enforcement is not implemented");
 
         assertThat(repo.load(tenant, projectId).constraints()).singleElement().satisfies(c -> {
@@ -547,7 +496,7 @@ class IntegrationModelServiceDiscoverConstraintsTest {
         IntegrationModelService service = service(
                 OperatorResult.failure("DISCOVERY_FAILED", "LIMA blew up"));
 
-        List<ILoggingEvent> events = capturingWarnings(() -> {
+        List<ILoggingEvent> events = LogCapture.capture(IntegrationModelService.class, () -> {
             Map<String, String> summary = service.discoverConstraints(tenant, projectId, datasetId, classIri);
             assertThat(summary).containsEntry("persisted", "0")
                     .containsEntry("degraded", "true");
@@ -555,7 +504,7 @@ class IntegrationModelServiceDiscoverConstraintsTest {
         });
 
         assertThat(repo.load(tenant, projectId).constraints()).isEmpty();
-        assertWarned(events, classIri, "LIMA blew up");
+        LogCapture.assertWarned(events, classIri, "LIMA blew up");
     }
 
     @Test
@@ -639,6 +588,9 @@ class IntegrationModelServiceDiscoverConstraintsTest {
                 .contains("single row")
                 .contains("nothing was added");
         assertThat(message).doesNotContain("review candidates");
+        assertThat(message)
+                .as("the user reads this sentence; an internal register id means nothing to them")
+                .doesNotContain("V43");
     }
 
     @Test
@@ -688,7 +640,10 @@ class IntegrationModelServiceDiscoverConstraintsTest {
         IntegrationModelService service = service(
                 OperatorResult.success(Map.of("constraints", constraintsJson(LIMA_FD))));
 
-        List<ILoggingEvent> events = capturingLogs(() ->
+        // V43's refusal is logged at INFO on purpose — a candidate that states a real dependency the
+        // product cannot yet express is not a fault, and WARNing it would train operators to ignore
+        // the level that carries genuine problems — so the capture sets the logger to INFO to see it.
+        List<ILoggingEvent> events = LogCapture.capture(IntegrationModelService.class, Level.INFO, () ->
                 service.discoverConstraints(tenant, projectId, datasetId, classIri));
 
         assertThat(events).anySatisfy(e -> {

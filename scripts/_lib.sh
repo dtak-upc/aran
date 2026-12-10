@@ -6,7 +6,6 @@
 
 # Standard colors and formatting
 RED='\033[0;31m'
-NC='\033[0m' # No Color
 
 # truecolor/ansi color conventions from the Aran web app's theme
 PRIMARY="\033[38;2;139;92;246m"        # Purple / Violet (#8B5CF6)
@@ -15,7 +14,6 @@ SUCCESS="\033[38;2;61;206;160m"        # Neon Teal / Green (#3DCEA0)
 ACCENT="\033[38;2;232;179;57m"         # Gold / Yellow (#E8B339)
 MUTED="\033[38;2;126;126;138m"         # Muted Slate (#7E7E8A)
 BORDER="\033[38;2;50;50;65m"           # Cosmic dark border (#22222B)
-TEXT="\033[38;2;232;232;238m"          # Bright foreground text
 BOLD="\033[1m"
 RESET="\033[0m"
 
@@ -36,6 +34,11 @@ log_error() {
     echo -e "❌ ${RED}Error: $1${RESET}" >&2
 }
 
+# The major version of the `node` on PATH: 20 for v20.11.1.
+node_major() {
+    node -v | sed 's/v//' | cut -d. -f1
+}
+
 # TUI mode detection (allows environment override)
 if [ "${TUI_MODE:-}" = "" ]; then
     if [ -t 1 ]; then
@@ -47,6 +50,12 @@ fi
 
 # Track redraw states
 FIRST_DRAW=1
+
+# The box has a row per menu item (eight) or per step, whichever is more, plus four border lines.
+box_rows() {
+    local steps=$(( ${#STEP_DESC[@]} - 1 ))
+    if [ "$steps" -gt 8 ]; then echo "$steps"; else echo 8; fi
+}
 
 # Helper to calculate terminal column visual width (emojis ✅/⏳/❌ take 2 columns)
 get_visual_width() {
@@ -77,7 +86,9 @@ render_box() {
     fi
     
     local num_steps=$(( ${#STEP_DESC[@]} - 1 ))
-    local line_count=12
+    local rows
+    rows=$(box_rows)
+    local line_count=$(( rows + 4 ))
     
     # Restore cursor to top left of the box to redraw in-place
     if [ "$FIRST_DRAW" -eq 0 ]; then
@@ -102,8 +113,8 @@ render_box() {
         highlight_idx=$active_step
     fi
     
-    for i in {1..8}; do
-        local left_text=""
+    for ((i=1; i<=rows; i++)); do
+        local left_text="                      "
         case "$i" in
             1) left_text="  Home                " ;;
             2) left_text="  Projects            " ;;

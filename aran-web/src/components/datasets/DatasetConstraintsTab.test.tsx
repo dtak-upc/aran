@@ -52,6 +52,8 @@ interface DiscoveryOpts {
   orphanedConstraints?: ModelConstraint[]
   /** V43: the server's sentence about a discovery run that persisted nothing. */
   discoveryNotes?: Record<string, string>
+  /** Why the dataset's project is read-only to the caller. */
+  readOnlyReason?: string | null
 }
 
 function render(
@@ -78,7 +80,7 @@ function render(
       onDiscoverConstraints={noop}
       onDiscoverJobDone={noop}
       discoveryNotes={opts.discoveryNotes ?? {}}
-      isDark={false}
+      readOnlyReason={opts.readOnlyReason ?? null}
     />,
   )
 }
@@ -126,6 +128,11 @@ describe('DatasetConstraintsTab origin badge', () => {
 
     expect(html).toContain('data-testid="dataset-constraint-class-select"')
     expect(html).toContain('data-testid="dataset-discover-constraints"')
+  })
+
+  it('names the class picker, so a screen reader does not announce an unnamed combo box', () => {
+    const html = render([catalogClass()], [])
+    expect(html).toMatch(/<select[^>]*data-testid="dataset-constraint-class-select"[^>]*aria-label="Class the constraints apply to"/)
   })
 
   it('mirrors each row onto the attributes the e2e suite reads', () => {
@@ -255,7 +262,6 @@ describe('DatasetConstraintsTab when the model or catalog could not be read', ()
         onDiscoverConstraints={noop}
         onDiscoverJobDone={noop}
         discoveryNotes={{}}
-        isDark={false}
       />,
     )
     expect(html).toContain('data-testid="dataset-constraints-model-error"')
@@ -269,7 +275,7 @@ describe('DatasetConstraintsTab honest discovery emptiness (V43)', () => {
   const PAIR_ONLY =
     'Discovery found 2 dependencies that hold between PAIRS of rows, but none of them can be ' +
     'expressed as a constraint on a single row yet, so nothing was added. Support for row-pair ' +
-    'constraints is future work (V43).'
+    'constraints is future work.'
 
   it('shows the server\'s own sentence when a run persisted nothing', () => {
     // The empty-success this replaces: "discovery complete — review candidates below", with an
@@ -280,6 +286,14 @@ describe('DatasetConstraintsTab honest discovery emptiness (V43)', () => {
     expect(html).toContain('data-testid="discovery-empty-note"')
     expect(html).toContain('PAIRS of rows')
     expect(html).toContain('nothing was added')
+  })
+
+  it('does not promise, on the button, candidates this release never stores', () => {
+    const html = render([catalogClass()], [])
+    const button = html.match(/<button[^>]*data-testid="dataset-discover-constraints"[^>]*>/)?.[0] ?? ''
+
+    expect(button).toContain('title="Run constraint discovery for this class. This release reports what it found and stores no rule."')
+    expect(button).not.toContain('candidates land below')
   })
 
   it('shows no note at all before a run, or after one that produced candidates', () => {
@@ -379,5 +393,30 @@ describe('DatasetConstraintsTab — what enforcing does (J4-F4)', () => {
     const html = render([catalogClass()], [])
     expect(html).not.toContain('kept out of every query')
     expect(html).toContain('from the next query')
+  })
+})
+
+describe('DatasetConstraintsTab in a project the caller only reads', () => {
+  const count = (html: string, pattern: RegExp) => (html.match(pattern) ?? []).length
+
+  it('disables discovering, adding, enforcing and deleting, each naming the page\'s note', () => {
+    const reason = 'You are a viewer of this project. Ask one of its admins for the editor role.'
+    const html = render([catalogClass()], [constraint()], { readOnlyReason: reason })
+    expect(html).toMatch(/data-testid="dataset-discover-constraints"[^>]*disabled=""/)
+    // The expression box, Add, the enforce checkbox and the row's delete.
+    expect(count(html, /aria-describedby="dataset-read-only"/g)).toBeGreaterThanOrEqual(5)
+  })
+
+  it('names no note for someone who may change the project', () => {
+    const html = render([catalogClass()], [constraint()])
+    expect(html).not.toContain('aria-describedby="dataset-read-only"')
+  })
+})
+
+describe('DatasetConstraintsTab new-rule box', () => {
+  // A placeholder is not a name: once typed over, a screen reader announced the box as unlabelled.
+  it('names the expression box, keeping its example as the placeholder', () => {
+    const html = render([catalogClass()], [])
+    expect(html).toMatch(/<input[^>]*aria-label="New denial constraint"[^>]*placeholder="h_index &gt;= 0"/)
   })
 })

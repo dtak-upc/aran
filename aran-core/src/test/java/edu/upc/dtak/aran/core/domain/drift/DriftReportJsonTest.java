@@ -16,7 +16,7 @@ import org.junit.jupiter.api.Test;
  * controller, and controller → browser.
  *
  * <p>{@link DriftReport} carries derived accessors ({@code verdict()}, {@code breaking()},
- * {@code changes()}, {@code repairable()}) alongside its record components. If Jackson treats
+ * {@code changes()}) alongside its record components. If Jackson treats
  * those as properties on the way out but cannot bind them on the way in, the round-trip breaks
  * — and it breaks at the controller, at runtime, after the operator has already succeeded.
  */
@@ -69,7 +69,6 @@ class DriftReportJsonTest {
         assertThat(rename.reason()).contains("join");
         assertThat(rename.affected()).singleElement()
                 .satisfies(a -> assertThat(a.kind()).isEqualTo(MappingKinds.JOIN));
-        assertThat(rename.repairable()).isTrue();
     }
 
     @Test

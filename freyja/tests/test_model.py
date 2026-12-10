@@ -43,12 +43,15 @@ def test_model_loads_without_a_version_mismatch():
 
 
 def test_model_predicts_on_the_feature_vector_profile_api_builds():
-    """The 22 features, in the order profile_api sends them.
+    """The 22 features, in the order join_scoring.feature_frame sends them.
 
-    A model whose expected feature count drifts from this list fails here rather
-    than as a 500 from the sidecar mid-discovery.
+    The literal list is an independent pin on join_scoring.ML_FEATURES, which the
+    estimator reads by position: a reorder there, or a model whose expected feature
+    count drifts from this list, fails here rather than as wrong scores or a 500
+    from the sidecar mid-discovery.
     """
     import pandas as pd
+    from freyja.profiling import join_scoring
 
     features = [
         "name_dist", "frequency_max", "uniqueness", "first_word", "frequency_4qo",
@@ -57,6 +60,7 @@ def test_model_predicts_on_the_feature_vector_profile_api_builds():
         "entropy", "val_pct_std", "words_cnt_min", "cardinality", "words_cnt_sd",
         "val_pct_max", "len_min_word", "words_cnt_avg",
     ]
+    assert features == list(join_scoring.ML_FEATURES)
 
     model = joblib.load(MODEL_PATH)
     scores = model.predict(pd.DataFrame([{f: 0.0 for f in features}])[features])

@@ -1,9 +1,11 @@
 package edu.upc.dtak.aran.core.service;
 
 import edu.upc.dtak.aran.core.domain.ApiTokenScope;
+import edu.upc.dtak.aran.core.domain.IdentityProviderPort;
 import edu.upc.dtak.aran.core.domain.Membership;
 import edu.upc.dtak.aran.core.domain.Project;
 import edu.upc.dtak.aran.core.domain.ProjectMember;
+import edu.upc.dtak.aran.core.domain.ProjectRole;
 import edu.upc.dtak.aran.core.domain.TenantRole;
 import edu.upc.dtak.aran.core.fake.InMemoryApiTokenRepository;
 import edu.upc.dtak.aran.core.fake.InMemoryProjectRepository;
@@ -20,6 +22,7 @@ import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mock;
 
 /**
  * Leaving a tenant is removing yourself, so it ends what an owner's removal ends (UI-OD9): tokens
@@ -40,7 +43,8 @@ class TenantOwnerServiceLeaveTest {
     private final ApiTokenService tokens = new ApiTokenService(tokenStore, audit);
     private final TenantOwnerService service = new TenantOwnerService(tenants,
             new InMemoryUserRepository(), UncappedLicenses.create(), audit,
-            new MemberDepartureService(tenants, tokens, projects, audit));
+            new MemberDepartureService(tenants, tokens, projects, audit),
+            mock(IdentityProviderPort.class));
 
     private UUID enrol(TenantRole role) {
         UUID userId = UUID.randomUUID();
@@ -54,7 +58,7 @@ class TenantOwnerServiceLeaveTest {
         projects.save(CTX, new Project(projectId, TENANT, name, "", memberId, Instant.EPOCH,
                 "#000", "PRIVATE", "ACTIVE", 0));
         projects.addMember(CTX, new ProjectMember(UUID.randomUUID(), projectId, memberId,
-                Instant.EPOCH));
+                Instant.EPOCH, ProjectRole.ADMIN));
         return projectId;
     }
 

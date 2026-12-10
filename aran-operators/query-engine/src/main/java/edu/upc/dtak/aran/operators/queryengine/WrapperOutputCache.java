@@ -1,21 +1,19 @@
 package edu.upc.dtak.aran.operators.queryengine;
 
 import edu.upc.dtak.aran.core.util.Names;
-import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.sql.Statement;
+import java.util.HashMap;
 import java.util.HexFormat;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.locks.ReentrantLock;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
@@ -79,13 +77,13 @@ import org.springframework.stereotype.Component;
  *
  * <h2>Policy</h2>
  *
- * <p>Same discipline as {@link SnapshotCache}, deliberately: sha256 keys (nothing user-controlled
- * reaches a filesystem path), LRU by bytes with a {@code max-bytes / 4} per-entry ceiling,
- * fills written to a {@code .part} file and published with an atomic move, per-key locks so N
- * concurrent queries cause one fill, adoption of existing files on restart, and <b>every failure
- * returns {@link Optional#empty()}</b> — the caller keeps the logical wrapper view and the query
- * runs exactly as before this cache existed. A cache must not be able to break a query.
- * {@code max-bytes: 0} disables it.
+ * <p>Same discipline as {@link SnapshotCache}, deliberately, and the same {@link TenantFileLru}
+ * bookkeeping: sha256 keys (nothing user-controlled reaches a filesystem path), LRU by bytes with
+ * a {@code max-bytes / 4} per-entry ceiling, fills written to a {@code .part} file and published
+ * with an atomic move, per-key locks so N concurrent queries cause one fill, adoption of existing
+ * files on restart, and <b>every failure returns {@link Optional#empty()}</b> — the caller keeps
+ * the logical wrapper view and the query runs exactly as before this cache existed. A cache must
+ * not be able to break a query. {@code max-bytes: 0} disables it.
  *
  * <p>The one structural difference from the snapshot cache: the fill runs on the <em>caller's</em>
  * DuckDB statement ({@link #fillFrom}), because only the query's own connection has the
@@ -109,18 +107,7 @@ public final class WrapperOutputCache {
      */
     public record Spec(String datasetId, String key, List<String> sortColumns) {}
 
-    private final @Nullable Path root;
-    private final long maxBytes;
-    private final long maxEntryBytes;
-
-    /** Access-ordered LRU; guarded by {@code indexLock}, same shape as {@link SnapshotCache}. */
-    private final LinkedHashMap<String, Long> sizesByKey = new LinkedHashMap<>(16, 0.75f, true);
-    private final Object indexLock = new Object();
-    private long totalBytes;
-    private long hits;
-    private long misses;
-
-    private final ConcurrentHashMap<String, ReentrantLock> fillLocks = new ConcurrentHashMap<>();
+    private final TenantFileLru lru;
 
     /**
      * Keys whose fill was tried and refused — over the per-entry ceiling, or failed outright.
@@ -141,12 +128,7 @@ public final class WrapperOutputCache {
     public WrapperOutputCache(
             @Value("${aran.query.wrapper-cache.dir:}") String dir,
             @Value("${aran.query.wrapper-cache.max-bytes:1073741824}") long maxBytes) {
-        this.maxBytes = maxBytes;
-        this.maxEntryBytes = maxBytes / 4;
-        this.root = maxBytes <= 0 ? null : initRoot(dir);
-        if (root != null) {
-            adoptExistingFiles();
-        }
+        this.lru = new TenantFileLru(maxBytes <= 0 ? null : initRoot(dir), maxBytes, "wrapper-output");
     }
 
     /** A permanently disabled cache — what the convenience constructors wire when Spring is absent. */
@@ -167,15 +149,6 @@ public final class WrapperOutputCache {
         }
     }
 
-    private void adoptExistingFiles() {
-        Path dir = root;
-        if (dir == null) {
-            return;
-        }
-        SnapshotCache.adoptTenantDirectories(dir, "wrapper-output", this::record);
-        evictIfNeeded();
-    }
-
     /**
      * An engine-built key: {@code <tenant directory>/<entry>}, both sha256 hex. Anything else is
      * refused before it can become a path.
@@ -189,18 +162,7 @@ public final class WrapperOutputCache {
      * {@link SnapshotCache#tenantRoot}.
      */
     public Optional<Path> tenantRoot(UUID tenantId) {
-        Path dir = root;
-        if (dir == null) {
-            return Optional.empty();
-        }
-        Path tenantDir = dir.resolve(SnapshotCache.tenantDirectory(tenantId));
-        try {
-            Files.createDirectories(tenantDir);
-            return Optional.of(tenantDir);
-        } catch (IOException e) {
-            log.warn("Wrapper-output cache tenant directory {} could not be created", tenantDir, e);
-            return Optional.empty();
-        }
+        return lru.tenantRoot(tenantId);
     }
 
     /**
@@ -214,7 +176,7 @@ public final class WrapperOutputCache {
      */
     public static String key(UUID tenantId, String snapshotId, String wrapperSql,
                              List<String> sortColumns) {
-        return SnapshotCache.tenantDirectory(tenantId) + "/"
+        return TenantFileLru.tenantDirectory(tenantId) + "/"
                 + entryHash(tenantId, snapshotId, wrapperSql, sortColumns);
     }
 
@@ -242,21 +204,20 @@ public final class WrapperOutputCache {
      * owned by the cache: read it, never delete it.
      */
     public Optional<Path> get(String key) {
-        Path dir = root;
+        return get(key, null);
+    }
+
+    /** As {@link #get(String)}, leasing the file to the query holding {@code leases}. */
+    public Optional<Path> get(String key, @Nullable CacheLeases leases) {
+        Path dir = lru.root();
         if (dir == null || !KEY.matcher(key).matches()) {
             return Optional.empty();
         }
         Path target = dir.resolve(key + ".parquet");
-        if (Files.isReadable(target)) {
-            synchronized (indexLock) {
-                sizesByKey.get(key);   // access-order touch: this is the LRU update
-                hits++;
-            }
+        if (Files.isReadable(target) && hit(key, leases)) {
             return Optional.of(target);
         }
-        synchronized (indexLock) {
-            misses++;
-        }
+        lru.countMiss();
         return Optional.empty();
     }
 
@@ -271,7 +232,13 @@ public final class WrapperOutputCache {
      * the cache directory.
      */
     public Optional<Path> fillFrom(String key, Statement stmt, String selectSql) {
-        Path dir = root;
+        return fillFrom(key, stmt, selectSql, null);
+    }
+
+    /** As {@link #fillFrom(String, Statement, String)}, leasing the file to {@code leases}. */
+    public Optional<Path> fillFrom(String key, Statement stmt, String selectSql,
+                                   @Nullable CacheLeases leases) {
+        Path dir = lru.root();
         if (dir == null || !KEY.matcher(key).matches()) {
             return Optional.empty();
         }
@@ -281,15 +248,9 @@ public final class WrapperOutputCache {
             return Optional.empty();
         }
         Path target = dir.resolve(key + ".parquet");
-        ReentrantLock lock = fillLocks.computeIfAbsent(key, k -> new ReentrantLock());
-        lock.lock();
-        try {
+        return lru.withFillLock(key, () -> {
             // Another query may have filled it while we waited on the lock.
-            if (Files.isReadable(target)) {
-                synchronized (indexLock) {
-                    sizesByKey.get(key);
-                    hits++;
-                }
+            if (Files.isReadable(target) && hit(key, leases)) {
                 return Optional.of(target);
             }
             Path part = dir.resolve(key + ".part-" + UUID.randomUUID());   // beside its target
@@ -299,10 +260,10 @@ public final class WrapperOutputCache {
                         + Names.sqlLiteral(part.toAbsolutePath().toString())
                         + "' (FORMAT PARQUET)");
                 long size = Files.size(part);
-                if (size > maxEntryBytes) {
+                if (size > lru.maxEntryBytes()) {
                     log.info("Wrapper output for key {} is {} bytes, over the {} per-entry cache"
                             + " ceiling — not cached (remembered; this measurement is not"
-                            + " repeated)", key, size, maxEntryBytes);
+                            + " repeated)", key, size, lru.maxEntryBytes());
                     refuse(key);
                     return Optional.empty();
                 }
@@ -310,15 +271,22 @@ public final class WrapperOutputCache {
                 Files.move(part, target,
                         StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
                 part = null;
-                record(key, size);
-                evictIfNeeded();
+                if (leases == null) {
+                    lru.record(key, size);
+                } else {
+                    lru.record(key, size, leases);
+                }
+                lru.evictIfNeeded();
                 return Optional.of(target);
             } catch (Exception e) {
                 // The message can carry engine internals but never credentials: selectSql is the
                 // engine's own view reference, not a scan expression. A failed fill is remembered
                 // like an over-ceiling one: whatever made this COPY fail (a stale sort column, an
                 // unwritable directory) is not going to succeed on the next query's retry either,
-                // and the retry is a full wrapper execution.
+                // and the retry is a full wrapper execution. That includes a fill the prepare
+                // ceiling cancelled: forgotten, every later query started the same fill and was
+                // cancelled again, so a class whose output takes longer than the ceiling to write
+                // could never be read; remembered, the next query reads the logical wrapper view.
                 log.warn("Wrapper output for key {} could not be cached — query proceeds through"
                         + " the logical wrapper view: {}", key, e.getMessage());
                 refuse(key);
@@ -332,20 +300,15 @@ public final class WrapperOutputCache {
                     }
                 }
             }
-        } finally {
-            lock.unlock();
-            if (!lock.hasQueuedThreads()) {
-                fillLocks.remove(key, lock);
-            }
-        }
+        });
     }
 
-    /**
-     * The cache directory, every tenant's; empty when disabled. Never an allowlist entry — a
-     * query's lockdown names only its own {@link #tenantRoot}.
-     */
-    public Optional<Path> root() {
-        return Optional.ofNullable(root);
+    private boolean hit(String key, @Nullable CacheLeases leases) {
+        if (leases == null) {
+            lru.touchHit(key);
+            return true;
+        }
+        return lru.touchHit(key, leases);
     }
 
     private void refuse(String key) {
@@ -357,37 +320,8 @@ public final class WrapperOutputCache {
 
     /** Hit/miss/refusal counters, for tests and diagnostics. */
     public Map<String, Long> stats() {
-        synchronized (indexLock) {
-            return Map.of("hits", hits, "misses", misses,
-                    "entries", (long) sizesByKey.size(), "bytes", totalBytes,
-                    "refusedKeys", (long) refusedKeys.size());
-        }
-    }
-
-    private void record(String key, long size) {
-        synchronized (indexLock) {
-            Long previous = sizesByKey.put(key, size);
-            totalBytes += size - (previous == null ? 0 : previous);
-        }
-    }
-
-    private void evictIfNeeded() {
-        Path dir = root;
-        if (dir == null) {
-            return;
-        }
-        synchronized (indexLock) {
-            var it = sizesByKey.entrySet().iterator();
-            while (totalBytes > maxBytes && it.hasNext()) {
-                var eldest = it.next();
-                try {
-                    Files.deleteIfExists(dir.resolve(eldest.getKey() + ".parquet"));
-                } catch (IOException e) {
-                    log.debug("Could not evict cached wrapper output {}", eldest.getKey(), e);
-                }
-                totalBytes -= eldest.getValue();
-                it.remove();
-            }
-        }
+        Map<String, Long> stats = new HashMap<>(lru.stats());
+        stats.put("refusedKeys", (long) refusedKeys.size());
+        return Map.copyOf(stats);
     }
 }

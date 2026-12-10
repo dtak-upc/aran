@@ -6,12 +6,23 @@ DataFrame.
 ```python
 import aran_client as aran
 
-aran.connect("http://localhost:8080", token="aran_pat_…")
+aran.connect("http://localhost:8080", token="aran_pat_…", project_id="research")
 df = aran.query("SELECT Paper.title, Paper.year FROM Paper")
 ```
 
-`ARAN_URL` and `ARAN_TOKEN` are read from the environment, so `aran.connect()`
-with no arguments works and no token has to be typed into a cell.
+`ARAN_URL`, `ARAN_TOKEN` and `ARAN_PROJECT` are read from the environment, so
+`aran.connect()` with no arguments works and no token has to be typed into a cell.
+
+Each project has a schema of its own, so a query names the project whose schema it
+reads: the connection's `project_id`, or a query's own `project_id=`. A query with
+neither raises `AranConfigurationError` before anything is sent.
+
+`project_id` takes the project's id or its handle. The handle is the SQL-safe name the
+project's JDBC catalog and Iceberg warehouse carry (`research` for a project called
+Research); it is in the `handle` field of `GET /api/projects`. A handle is turned into
+the id once per connection, from the list of projects the token can read, and a handle
+that is not on that list raises `AranConfigurationError` naming the ones that are. The
+id is in the project's address in Aran (`/projects?project=…`).
 
 ## Install
 
@@ -33,25 +44,44 @@ avatar → **API Tokens**; `READ` scope is enough to query.
 
 | Call | Returns |
 |---|---|
-| `aran.connect(url, token)` | a `Connection`, also stored as the default |
+| `aran.connect(url, token, project_id=…)` | a `Connection`, also stored as the default; `project_id` is an id or a handle |
 | `aran.query(oql, into="pandas")` | DataFrame from the default connection |
-| `conn.query(oql, into=…)` | `"pandas"` (default), `"polars"`, `"arrow"` |
-| `conn.execute(oql)` | `QueryResult`: `.row_count`, `.raw`, `.arrow()`, `.to_pandas()` |
+| `conn.query(oql, into=…, project_id=…)` | `"pandas"` (default), `"polars"`, `"arrow"` |
+| `conn.execute(oql, project_id=…)` | `QueryResult`: `.row_count`, `.raw`, `.arrow()`, `.to_pandas()` |
 
 Use `execute()` when you need the row count more than the data. It reads the
 server's `X-Aran-Row-Count` header without decoding the body.
 
 ### Errors
 
-All inherit `AranError`. `AranQueryError` (400) carries the engine's own
+All inherit `AranError`. `AranQueryError` (a 400, or a query's 422) carries the engine's own
 message, so a bad column name reads the same here as in the workbench;
-`AranAuthError` (401/403) means the token, not the query.
+`AranAuthError` (401/403) means the token, not the query. Every HTTP error has
+`.error_code`, the server's code to branch on (`INVALID_OQL`, or `None` when it sent
+none), and `.error_data`, its structured detail (for `INVALID_OQL`: `stage`,
+`position`, `line`, `column`, `token`, `alternatives`). An `AranServerError` with
+`.error_code == "OPERATOR_EXECUTION_FAILURE"` is a failure on the server: trying
+again may work, and its message ends with the reference to give your administrator. A redirect is never a
+result: any 3xx raises `AranServerError` naming where it pointed. A query still running
+when the connection's read `timeout` (300 s by default) runs out raises `AranError`
+saying so; pass a larger `timeout` to `connect()`. "could not reach Aran" is kept for
+a server that did not answer at all. A job that ends FAILED or CANCELLED — what
+`wait_for_job`, `register_dataframe` and `profile_dataset` wait on — raises
+`AranJobError` with the job's own `.error_code` (for example `PROFILING_FAILED`) and
+`.job_id`.
+
+Every `AranError` has `.error_code` and `.status_code`, so one handler can read both
+whatever it caught; each is `None` when the failure has none, as when Aran could not be
+reached. A wrong argument (an empty query, an unknown `into=`) raises Python's own
+`ValueError` or `TypeError`.
 
 ## Behaviour
 
 There is no row cap. Queries go through `POST /api/query/export`, which runs the same
 `materialize-oql` operation a data product runs, with the same planner and the same
-constraint enforcement. The workbench's 1,000-row limit does not apply.
+constraint enforcement. The workbench's 1,000-row limit does not apply. The result
+body is written to a temporary file as it arrives and decoded from there, so a large
+answer is not held in memory twice; the file is deleted with its `QueryResult`.
 
 The tenant comes from the token. `connect()` takes no `tenant` argument: the
 server resolves the tenant from the token's owner and enforces it on every

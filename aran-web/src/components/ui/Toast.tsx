@@ -63,5 +63,3 @@ export const Toast: React.FC<{ toast: ToastMessage | null; onDismiss: () => void
     </div>
   );
 };
-
-export default Toast;

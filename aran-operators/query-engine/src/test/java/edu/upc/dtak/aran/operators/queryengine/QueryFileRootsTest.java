@@ -1,11 +1,5 @@
 package edu.upc.dtak.aran.operators.queryengine;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import edu.upc.dtak.aran.core.domain.DataProductRepository;
-import edu.upc.dtak.aran.core.domain.DataRepositoryRepository;
-import edu.upc.dtak.aran.core.domain.DatasetRepository;
-import edu.upc.dtak.aran.core.domain.GraphStore;
-import edu.upc.dtak.aran.core.domain.IntegrationModelRepository;
 import edu.upc.dtak.aran.core.domain.LakeClient;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -18,7 +12,6 @@ import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.List;
-import java.util.Optional;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -54,7 +47,7 @@ class QueryFileRootsTest {
         QueryEngineOperator operator = operator(snapshots, wrappers);
 
         try (QueryWorkspace workspace = QueryWorkspace.create()) {
-            List<Path> roots = operator.queryFileRoots(TENANT_A, workspace.dir());
+            List<Path> roots = operator.sourceResolver.queryFileRoots(TENANT_A, workspace.dir());
 
             assertThat(roots).containsExactlyInAnyOrder(workspace.dir(),
                     snapshots.tenantRoot(TENANT_A).orElseThrow(),
@@ -86,7 +79,7 @@ class QueryFileRootsTest {
                 try (Connection conn = DriverManager.getConnection("jdbc:duckdb:")) {
                     try (Statement st = conn.createStatement()) {
                         DuckDbExecutor.lockDownFilesystem(st,
-                                operator.queryFileRoots(TENANT_A, mine.dir()));
+                                operator.sourceResolver.queryFileRoots(TENANT_A, mine.dir()), List.of());
                     }
                     try (Statement st = conn.createStatement();
                          ResultSet rs = st.executeQuery(
@@ -148,7 +141,7 @@ class QueryFileRootsTest {
              Connection conn = DriverManager.getConnection("jdbc:duckdb:")) {
             try (Statement st = conn.createStatement()) {
                 DuckDbExecutor.lockDownFilesystem(st,
-                        operator.queryFileRoots(TENANT_A, workspace.dir()));
+                        operator.sourceResolver.queryFileRoots(TENANT_A, workspace.dir()), List.of());
             }
             try (Statement st = conn.createStatement();
                  ResultSet rs = st.executeQuery("SELECT v FROM read_csv('" + mine + "')")) {
@@ -167,9 +160,6 @@ class QueryFileRootsTest {
     }
 
     private static QueryEngineOperator operator(SnapshotCache snapshots, WrapperOutputCache wrappers) {
-        return new QueryEngineOperator(mock(GraphStore.class), mock(MappingCatalogOperator.class),
-                mock(LakeClient.class), new ObjectMapper(), mock(IntegrationModelRepository.class),
-                mock(DatasetRepository.class), mock(DataRepositoryRepository.class), snapshots,
-                mock(DataProductRepository.class), Optional.empty(), wrappers);
+        return QueryEngineFixtures.operator().snapshots(snapshots).wrapperCache(wrappers).build();
     }
 }

@@ -19,7 +19,6 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.security.SecureRandom;
 import java.time.Instant;
-import java.util.Optional;
 import java.util.UUID;
 
 /**
@@ -28,8 +27,8 @@ import java.util.UUID;
  *
  * <h2>The password depends on the profile, and only one half of that is convenience</h2>
  *
- * <p>In {@code dev} the credential is the published {@code alice}/{@code aran}, so
- * install-and-go costs nothing and the e2e suite keeps working.
+ * <p>In {@code dev} this class does nothing: the realm import seeds the published
+ * {@code alice}/{@code aran}, so install-and-go costs nothing and the e2e suite keeps working.
  *
  * <p>Everywhere else the password is generated and printed <b>once</b> to the log, and Keycloak is
  * told to force a change at first login. Forcing the change alone would not have been enough: a
@@ -41,8 +40,7 @@ import java.util.UUID;
  * <h2>Idempotent across two systems</h2>
  *
  * <p>Runs only when there is no tenant at all. The Keycloak account is looked up before being
- * created, because on a dev machine the realm import already contains it and creating blindly
- * would fail on every restart.
+ * created, because the realm import may already contain it and creating it blindly would fail.
  *
  * <p>The seeded owner is an ordinary row: once a real admin exists, it can be deleted from the
  * admin UI like anyone else.
@@ -57,9 +55,6 @@ public class AdminBootstrap implements ApplicationRunner {
             "abcdefghijkmnpqrstuvwxyzACDEFGHJKLMNPQRSTUVWXYZ23456789";
     private static final int PASSWORD_LENGTH = 20;
     private static final SecureRandom RANDOM = new SecureRandom();
-
-    /** The dev credential, matching the realm import. Never used outside the dev profile. */
-    private static final String DEV_PASSWORD = "aran";
 
     private final TenantRepository tenants;
     private final UserRepository users;
@@ -118,31 +113,21 @@ public class AdminBootstrap implements ApplicationRunner {
     }
 
     private Provisioned provisionAdminAccount() {
-        Optional<String> existing = identityProvider.findSubjectByUsername(adminUsername);
-        if (existing.isPresent()) {
-            // Outside dev this branch only runs on an empty database — a fresh install — and
-            // there an already-existing account is the realm import's seed, carrying the
-            // PUBLISHED dev password. Leaving it valid is exactly the window the class javadoc
-            // says must not exist, so the credential is rotated to a generated (or configured)
-            // one and printed once, the same as a created account. This branch used to keep
-            // the existing credential; V8's first live run showed what that actually shipped.
-            String subject = existing.get();
-            String password = choosePassword();
-            identityProvider.setTemporaryPassword(subject, password);
-            return new Provisioned(subject, password);
-        }
-
-        String subject = identityProvider.createUser(adminUsername, adminEmail, adminDisplayName);
+        // This only runs outside dev on an empty database — a fresh install — and there an
+        // already-existing account is the realm import's seed, carrying the PUBLISHED dev
+        // password. Leaving it valid is exactly the window the class javadoc says must not exist,
+        // so an adopted account's credential is rotated to a generated (or configured) one and
+        // printed once, the same as a created account's. Adopting used to keep the existing
+        // credential; V8's first live run showed what that actually shipped.
+        String subject = identityProvider.findSubjectByUsername(adminUsername)
+                .orElseGet(() -> identityProvider.createUser(adminUsername, adminEmail, adminDisplayName));
         String password = choosePassword();
         identityProvider.setTemporaryPassword(subject, password);
         return new Provisioned(subject, password);
     }
 
     private String choosePassword() {
-        if (!configuredPassword.isBlank()) {
-            return configuredPassword;
-        }
-        return isDev() ? DEV_PASSWORD : generatePassword();
+        return configuredPassword.isBlank() ? generatePassword() : configuredPassword;
     }
 
     private boolean isDev() {
@@ -159,12 +144,7 @@ public class AdminBootstrap implements ApplicationRunner {
      * no caller — this runs at startup, before anyone can be logged in to be told.
      */
     private void announce(Provisioned provisioned) {
-        if (provisioned.password() == null) {
-            log.info("Bootstrapped tenant '{}' and made the existing account '{}' its owner.",
-                    tenantSlug, adminUsername);
-            return;
-        }
-        if (isDev() || !configuredPassword.isBlank()) {
+        if (!configuredPassword.isBlank()) {
             log.info("Bootstrapped tenant '{}' with owner '{}'.", tenantSlug, adminUsername);
             return;
         }
@@ -190,6 +170,5 @@ public class AdminBootstrap implements ApplicationRunner {
         return sb.toString();
     }
 
-    /** @param password {@code null} when the account already existed and was left alone. */
-    private record Provisioned(String subject, @org.jspecify.annotations.Nullable String password) {}
+    private record Provisioned(String subject, String password) {}
 }

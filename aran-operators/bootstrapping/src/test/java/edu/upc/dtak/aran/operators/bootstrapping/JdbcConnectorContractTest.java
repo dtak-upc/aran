@@ -100,10 +100,6 @@ class JdbcConnectorContractTest extends SourceConnectorContract {
                 @Override public Logger getParentLogger() { return Logger.getLogger("duckdb"); }
             };
         }
-
-        @Override
-        public void unloadDriver(String engine) {
-        }
     };
 
     @Override

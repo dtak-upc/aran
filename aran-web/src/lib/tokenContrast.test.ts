@@ -1,56 +1,95 @@
-import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
+import { CHIP_TONES, type ChipTone } from '@/components/ui/chipTones'
+import { contrastRatio, over, rgb, skinTokens, type Rgb } from '@/test/contrast'
 
 /**
- * WCAG AA for the failure surfaces (UI audit J6-F13/J8-F11's rule, applied to A6's new ones).
+ * WCAG 2.2 AA for the design tokens, in both skins (UI audit J8-F11 / J6-F13, D2).
  *
- * A failed job's reason, its Retry, the jobs drawer and the top bar's running count are drawn with
- * the skin's semantic tokens rather than raw palette shades — `text-rose-300` on the default light
- * skin's white rows was ~1.9:1, the reason text the whole fix exists to show. The markup tests next
- * to each component pin that the tokens are used; this pins that the tokens themselves reach 4.5:1
- * in both skins, so a palette edit cannot quietly undo it.
+ * The palette used to be checked one component at a time, after a user's screenshot: the light
+ * skin's `--success` was 4.33:1 on a white card, `text-emerald-400` 2.5:1, a READY chip's label
+ * 1.55–2.72:1. The check now sits on the tokens themselves, read from `index.css`, so a palette
+ * edit that drops any pair below its threshold fails here rather than in a contrast audit:
+ *
+ * - **Text** (1.4.3, 4.5:1): every text token on every surface it is drawn on — the page, a card,
+ *   a muted fill, a secondary fill — and each status token on its own 10 % and 15 % tint over the
+ *   page and a card, which is what a chip is (`CHIP_TONES`, read from the primitive).
+ * - **Filled controls** (4.5:1): the foreground token on the fill it is printed over.
+ * - **Non-text** (1.4.11, 3:1): the focus ring and the status colours as a dot or an icon.
+ *
+ * Known and registered, not asserted: form-field and card hairlines (`--border`, `--input`) are
+ * decorative 1.1–1.5:1 lines, and the d3 canvases paint node colours from hex literals.
  */
 
-const css = readFileSync(new URL('../index.css', import.meta.url), 'utf8')
-
-/** The `--name: #hex` declarations of the first block opened by `selector`. */
-function tokens(selector: string): Record<string, string> {
-  const start = css.indexOf(`${selector} {`)
-  if (start < 0) throw new Error(`no ${selector} block in index.css`)
-  const body = css.slice(start, css.indexOf('}', start))
-  const out: Record<string, string> = {}
-  for (const m of body.matchAll(/--([a-z-]+):\s*(#[0-9a-fA-F]{6})\s*;/g)) out[m[1]] = m[2]
-  return out
-}
-
-function luminance(hex: string): number {
-  const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
-    .map((c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4))
-  return 0.2126 * r + 0.7152 * g + 0.0722 * b
-}
-
-function contrast(a: string, b: string): number {
-  const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x)
-  return (hi + 0.05) / (lo + 0.05)
-}
-
-/** Text token on the surface it is drawn on — each pair a failure surface actually uses. */
-const PAIRS: Array<[text: string, surface: string, where: string]> = [
-  ['error', 'card', 'a failed row’s reason and Retry; a product’s last failure'],
-  ['error', 'background', 'the same, on the page ground'],
-  ['error', 'muted', 'a failed job in the jobs drawer (a muted list item)'],
-  ['destructive-foreground', 'destructive', 'a job card’s failure box; the drawer’s load error'],
-  ['primary-foreground', 'primary', 'the top bar’s running-jobs count'],
-]
-
-describe.each([
+const SKINS: Array<[name: string, selector: ':root' | '.light']> = [
   ['Field Notes (light, the default)', '.light'],
   ['Graphite (dark)', ':root'],
-])('%s', (_skin, selector) => {
-  const t = tokens(selector)
-  it.each(PAIRS)('--%s on --%s reaches 4.5:1 (%s)', (text, surface) => {
-    expect(t[text], `--${text}`).toMatch(/^#/)
-    expect(t[surface], `--${surface}`).toMatch(/^#/)
-    expect(contrast(t[text], t[surface])).toBeGreaterThanOrEqual(4.5)
+]
+
+const SURFACES = ['background', 'card', 'muted', 'secondary']
+const TEXT_TOKENS = ['foreground', 'muted-foreground', 'primary', 'accent', 'success', 'warning', 'error', 'info']
+const STATUS_TOKENS = ['primary', 'success', 'warning', 'error', 'info']
+
+describe.each(SKINS)('%s', (_skin, selector) => {
+  const t = skinTokens(selector)
+  const at = (name: string): Rgb => {
+    expect(t[name], `--${name} in ${selector}`).toMatch(/^#[0-9a-fA-F]{6}$/)
+    return rgb(t[name])
+  }
+
+  describe('text tokens reach 4.5:1 on every surface', () => {
+    for (const text of TEXT_TOKENS) {
+      for (const surface of SURFACES) {
+        it(`--${text} on --${surface}`, () => {
+          expect(contrastRatio(at(text), at(surface))).toBeGreaterThanOrEqual(4.5)
+        })
+      }
+    }
+  })
+
+  describe('a status token on its own tint (a chip) reaches 4.5:1', () => {
+    for (const token of STATUS_TOKENS) {
+      for (const alpha of [0.1, 0.15]) {
+        for (const surface of ['card', 'background']) {
+          it(`--${token} on --${token} at ${alpha * 100} % over --${surface}`, () => {
+            expect(contrastRatio(at(token), over(at(token), alpha, at(surface)))).toBeGreaterThanOrEqual(4.5)
+          })
+        }
+      }
+    }
+  })
+
+  describe('every Chip tone is a token pair that passes', () => {
+    for (const tone of Object.keys(CHIP_TONES) as ChipTone[]) {
+      it(`tone "${tone}" (${CHIP_TONES[tone]})`, () => {
+        const classes = CHIP_TONES[tone].split(/\s+/)
+        const text = classes.find((c) => c.startsWith('text-'))!.slice('text-'.length)
+        const fill = classes.find((c) => c.startsWith('bg-'))!.slice('bg-'.length)
+        const [fillToken, fillAlpha] = fill.split('/')
+        const painted = fillAlpha === undefined
+          ? [at(fillToken)]
+          : ['card', 'background'].map((s) => over(at(fillToken), Number(fillAlpha) / 100, at(s)))
+        for (const bg of painted) expect(contrastRatio(at(text), bg)).toBeGreaterThanOrEqual(4.5)
+      })
+    }
+  })
+
+  describe('a foreground token on its fill reaches 4.5:1', () => {
+    it.each([
+      ['primary-foreground', 'primary', 'the sign-in button, the jobs count, the skip link'],
+      ['accent-foreground', 'accent', 'the admin accents'],
+      ['destructive-foreground', 'destructive', 'a job card’s failure box; the drawer’s load error'],
+    ])('--%s on --%s (%s)', (text, fill) => {
+      expect(contrastRatio(at(text), at(fill))).toBeGreaterThanOrEqual(4.5)
+    })
+  })
+
+  describe('non-text colour reaches 3:1 (1.4.11)', () => {
+    it.each([
+      ['ring', 'background'],
+      ['ring', 'card'],
+      ...STATUS_TOKENS.flatMap((token) => [[token, 'background'], [token, 'card']]),
+    ])('--%s on --%s: the focus ring, a status dot, an icon', (a, b) => {
+      expect(contrastRatio(at(a), at(b))).toBeGreaterThanOrEqual(3)
+    })
   })
 })

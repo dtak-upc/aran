@@ -34,8 +34,6 @@ public class CredentialEncryptionConverter implements AttributeConverter<String,
      * response is to hand it back and hope. A password of 20 characters drawn from the base64
      * alphabet decodes cleanly and is indistinguishable from ciphertext — that is not a corner
      * case, it is an ordinary password.
-     *
-     * <p>Costs 5 of the column's 255 characters, which leaves room for a ~150-character secret.
      */
     private static final String PREFIX = "gcm1:";
     

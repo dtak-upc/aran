@@ -1,6 +1,6 @@
 ### ============================================================
 ###  Operator Invocation API — /api/operators/**
-###  Any authenticated tenant member may invoke operators.
+###  Only the operations the listing shows can be called; the rest are internal (403).
 ###  Run auth.http first to populate {{access_token}}.
 ### ============================================================
 
@@ -9,25 +9,25 @@ GET {{baseUrl}}/api/operators
 Authorization: Bearer {{access_token}}
 Accept: application/json
 
-### Invoke an operation on the bootstrapping operator
-POST {{baseUrl}}/api/operators/bootstrapping/invoke
+### Invoke an operation on the query-engine operator
+POST {{baseUrl}}/api/operators/query-engine/invoke
 Authorization: Bearer {{access_token}}
 Content-Type: application/json
 Accept: application/json
 
 {
-  "operation": "ping",
+  "operation": "catalog",
   "parameters": {}
 }
 
-### Invoke an operation on the join-discovery operator
-POST {{baseUrl}}/api/operators/join-discovery/invoke
+### 403 — an operation that is internal to Aran
+POST {{baseUrl}}/api/operators/schema-integration/invoke
 Authorization: Bearer {{access_token}}
 Content-Type: application/json
 Accept: application/json
 
 {
-  "operation": "ping",
+  "operation": "compile",
   "parameters": {}
 }
 

@@ -12,8 +12,8 @@ import type { DataProduct } from '../services/types'
  * deployment and wrong under the Vite dev server, which proxies /api to another port. A
  * user pasting that gets a connection error pointing at the wrong thing.
  *
- * `suggestBackendUrl` is pure so that case can be asserted without a DOM; the suite runs
- * in node with `renderToStaticMarkup`, and there is no jsdom in this project.
+ * `suggestBackendUrl` is pure so that case can be asserted without a DOM; this suite runs
+ * in the node `unit` project with `renderToStaticMarkup`.
  */
 
 const PROJECT_ID = '11111111-1111-1111-1111-111111111111'
@@ -37,7 +37,7 @@ function product(overrides: Partial<DataProduct> = {}): DataProduct {
   }
 }
 
-/** The component reads `window.location`; the suite has no DOM, so supply one. */
+/** The component reads `window.location`; the node `unit` project has no window, so supply one. */
 function withLocation(loc: Partial<Location>, fn: () => void) {
   const original = (globalThis as { window?: unknown }).window
   ;(globalThis as { window?: unknown }).window = { location: loc }
@@ -103,6 +103,38 @@ describe('buildMcpClientConfig', () => {
     expect(parsed.mcpServers.aran.env.ARAN_PROJECT).toBe(PROJECT_ID)
     expect(parsed.mcpServers.aran.env.ARAN_TOKEN).not.toMatch(/aran_pat_[A-Za-z0-9]{8,}/)
     expect(parsed.mcpServers.aran.command).toContain('aran-mcp')
+  })
+})
+
+describe('UseWithAgentsDialog — the project handle', () => {
+  it('names the handle the other doors use, or says it is not known instead of guessing one', () => {
+    withLocation(PROD_LOCATION, () => {
+      const named = renderToStaticMarkup(
+        <UseWithAgentsDialog product={product()} projectId={PROJECT_ID} projectHandle="papers_lab" onClose={() => {}} />,
+      )
+      expect(named).toContain('<code class="text-foreground">papers_lab</code>')
+      // The sidecar reads ARAN_PROJECT as an id, then a handle: one name for the project at every door.
+      expect(named).toContain('&quot;ARAN_PROJECT&quot;: &quot;papers_lab&quot;')
+      expect(named).not.toContain('names the project by its id')
+      expect(named).toContain('The sidecar, JDBC, Iceberg and the Python SDK all name the project by its handle')
+      const unnamed = renderToStaticMarkup(
+        <UseWithAgentsDialog product={product()} projectId={PROJECT_ID} onClose={() => {}} />,
+      )
+      expect(unnamed).toContain('the server did not send this project’s handle')
+    })
+  })
+})
+
+describe('UseWithAgentsDialog — what installing needs', () => {
+  it('says first that the sidecar needs a source checkout', () => {
+    withLocation(PROD_LOCATION, () => {
+      const html = renderToStaticMarkup(
+        <UseWithAgentsDialog product={product()} projectId={PROJECT_ID} onClose={() => {}} />,
+      )
+      const lead = html.indexOf('Needs a source checkout of Aran: the sidecar is not published as a package yet.')
+      expect(lead).toBeGreaterThan(-1)
+      expect(lead).toBeLessThan(html.indexOf('use-with-agents-privacy'))
+    })
   })
 })
 
@@ -220,17 +252,23 @@ describe('UseWithAgentsDialog', () => {
     })
   })
 
-  it('keys the warning off status, as the sidecar does: a FAILED or MATERIALIZING product with an old snapshot is not offered (J6-F11)', () => {
-    // aran_mcp/_products.py READABLE_STATUSES = {READY, STALE}. A failed refresh keeps its
-    // snapshotId, so the old snapshot-keyed banner stayed silent while an agent answered
-    // "no readable data product".
-    for (const status of ['FAILED', 'MATERIALIZING'] as const) {
+  it('a product whose refresh is running or failed is still offered, and the panel says which build agents read', () => {
+    // The sidecar serves the previous snapshot as JDBC does (aran_mcp/_products.py is_readable);
+    // hiding it for the length of a refresh told the user an agent could not read it when it could.
+    for (const [status, says] of [['FAILED', 'The last refresh failed.'], ['MATERIALIZING', 'A refresh is running.']] as const) {
       withLocation(PROD_LOCATION, () => {
         const html = renderToStaticMarkup(
           <UseWithAgentsDialog product={product({ status })} projectId={PROJECT_ID} onClose={() => {}} />,
         )
-        expect(html, status).toContain('use-with-agents-not-materialized')
-        expect(html, status).toContain(`data-status="${status}"`)
+        expect(html, status).not.toContain('use-with-agents-not-materialized')
+        const start = html.indexOf('use-with-agents-previous-build')
+        expect(start, status).toBeGreaterThan(-1)
+        const note = html.slice(start, html.indexOf('</div>', start))
+        expect(note, status).toContain(`data-status="${status}"`)
+        expect(note, status).toContain('Agents read the build of')
+        // The build's time through the formatting layer: a <time> carrying the instant.
+        expect(note, status).toContain('<time dateTime="2026-08-01T10:00:00Z"')
+        expect(note, status).toContain(says)
       })
     }
     withLocation(PROD_LOCATION, () => {
@@ -238,6 +276,51 @@ describe('UseWithAgentsDialog', () => {
         <UseWithAgentsDialog product={product({ status: 'STALE' })} projectId={PROJECT_ID} onClose={() => {}} />,
       )
       expect(html).not.toContain('use-with-agents-not-materialized')
+      expect(html).not.toContain('use-with-agents-previous-build')
+    })
+  })
+
+  it('a first build that is running or failed has nothing for an agent to read', () => {
+    for (const status of ['FAILED', 'MATERIALIZING'] as const) {
+      withLocation(PROD_LOCATION, () => {
+        const html = renderToStaticMarkup(
+          <UseWithAgentsDialog
+            product={product({ status, snapshotId: null, materializedAt: null })}
+            projectId={PROJECT_ID}
+            onClose={() => {}}
+          />,
+        )
+        expect(html, status).toContain('use-with-agents-not-materialized')
+        expect(html, status).toContain('Its first build')
+        if (status === 'FAILED') expect(html).toContain('Build it again from its page once the cause is fixed.')
+        expect(html, status).not.toContain('use-with-agents-previous-build')
+      })
+    }
+  })
+
+  it('a VIRTUAL product a promote failed says its query no longer resolves and names its ways out — never "refresh" (review of C1)', () => {
+    // A VIRTUAL product has no Refresh button and the backend refuses to materialize it; the only
+    // thing that fails it is DataProductService.recheckVirtualProducts (NO_LONGER_PLANS).
+    withLocation(PROD_LOCATION, () => {
+      const html = renderToStaticMarkup(
+        <UseWithAgentsDialog
+          product={product({
+            accessMode: 'VIRTUAL', status: 'FAILED', snapshotId: null, materializedAt: null,
+            lastError: "Its query no longer resolves against the active schema v3: Unknown class 'IPaper'",
+          })}
+          projectId={PROJECT_ID}
+          onClose={() => {}}
+        />,
+      )
+      const start = html.indexOf('use-with-agents-not-materialized')
+      expect(start).toBeGreaterThan(-1)
+      const banner = html.slice(start, html.indexOf('</div>', start))
+      expect(banner).toContain('no longer resolves against the active schema')
+      expect(banner).toContain('save it as a new product')
+      expect(banner).toContain('promote a schema it resolves against')
+      expect(banner).not.toMatch(/refresh/i)
+      // Nor the READY virtual product's "ready for agents now".
+      expect(html).not.toContain('use-with-agents-virtual-live')
     })
   })
 
@@ -261,6 +344,7 @@ describe('UseWithAgentsDialog', () => {
         />,
       )
       expect(html).toContain('use-with-agents-not-materialized')
+      expect(html).toContain('This product has no snapshot yet, so an agent cannot read it. Build it first')
     })
     withLocation(PROD_LOCATION, () => {
       const html = renderToStaticMarkup(

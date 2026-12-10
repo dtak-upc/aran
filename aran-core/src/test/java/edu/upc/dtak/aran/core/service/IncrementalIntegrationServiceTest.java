@@ -15,9 +15,9 @@ import edu.upc.dtak.aran.core.domain.MappingKinds;
 import edu.upc.dtak.aran.core.domain.ModelMapping;
 import edu.upc.dtak.aran.core.domain.ModelSource;
 import edu.upc.dtak.aran.core.fake.InMemoryIntegrationModelRepository;
+import edu.upc.dtak.aran.core.fake.StubOperator;
 import edu.upc.dtak.aran.core.operator.Operator;
 import edu.upc.dtak.aran.core.operator.OperatorOrchestrator;
-import edu.upc.dtak.aran.core.operator.OperatorRequest;
 import edu.upc.dtak.aran.core.operator.OperatorResult;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
 import java.time.Instant;
@@ -48,7 +48,15 @@ class IncrementalIntegrationServiceTest {
     private final UUID datasetA = UUID.randomUUID();
     private final UUID datasetB = UUID.randomUUID();
 
-    private final InMemoryIntegrationModelRepository repo = new InMemoryIntegrationModelRepository();
+    /** Every {@code markRunFailed} the service made, as {@code "code: message"}. */
+    private final List<String> failedRuns = new ArrayList<>();
+    private final InMemoryIntegrationModelRepository repo = new InMemoryIntegrationModelRepository() {
+        @Override
+        public synchronized void markRunFailed(TenantContext t, UUID runId, String code, String message) {
+            failedRuns.add(code + ": " + message);
+            super.markRunFailed(t, runId, code, message);
+        }
+    };
     private final SchemaVersionServiceRollbackTest.InMemoryGraphVersionPort port =
             new SchemaVersionServiceRollbackTest.InMemoryGraphVersionPort(tenant);
     private final SchemaVersionServiceRollbackTest.InMemoryNamedGraphStore store =
@@ -57,6 +65,8 @@ class IncrementalIntegrationServiceTest {
 
     /** The {@code newMappings} payload each incremental call received, in order. */
     private final List<String> incrementalPayloads = new ArrayList<>();
+    /** When set, the stub fails an incremental add without naming a code or a message. */
+    private boolean failIncremental;
 
     /**
      * A stub "schema-integration" operator: writes a draft to the store (a rebuild via
@@ -64,32 +74,33 @@ class IncrementalIntegrationServiceTest {
      * mapping ids back as applied — enough to drive the service's run/application bookkeeping.
      */
     private Operator stubOperator() {
-        return new Operator() {
-            @Override public String getOperatorId() { return "schema-integration"; }
-            @Override public String getDisplayName() { return "stub"; }
-            @Override public OperatorResult execute(OperatorRequest req) {
-                AuditedActor auditedActor = new AuditedActor(req.userId());
-                Model graph = ModelFactory.createDefaultModel();
-                graph.add(graph.createResource("urn:aran:schema"),
-                        graph.createProperty("http://www.essi.upc.edu/DTIM/NextiaDI/integrationModel"),
-                        req.parameters().get("modelId"));
-                GraphVersion draft;
-                String appliedIds;
-                if ("incremental-integrate".equals(req.operation())) {
-                    incrementalPayloads.add(req.parameters().get("newMappings"));
-                    UUID base = UUID.fromString(req.parameters().get("baseVersionId"));
-                    draft = store.replaceDraftFromBase(tenant, base, graph, auditedActor);
-                    appliedIds = mappingIdsOf(req.parameters().get("newMappings"));
-                } else {
-                    draft = store.replaceDraft(tenant, graph, auditedActor);
-                    appliedIds = mappingIdsOf(req.parameters().get("alignments"));
+        return StubOperator.of("schema-integration", req -> {
+            AuditedActor auditedActor = new AuditedActor(req.userId());
+            Model graph = ModelFactory.createDefaultModel();
+            graph.add(graph.createResource("urn:aran:schema"),
+                    graph.createProperty("http://www.essi.upc.edu/DTIM/NextiaDI/integrationModel"),
+                    req.parameters().get("modelId"));
+            GraphVersion draft;
+            String appliedIds;
+            if ("incremental-integrate".equals(req.operation())) {
+                if (failIncremental) {
+                    return new OperatorResult(false, null, null, Map.of());
                 }
-                return OperatorResult.success(Map.of(
-                        "draftVersionId", draft.id().toString(),
-                        "appliedMappingIds", appliedIds,
-                        "deferredMappingIds", ""));
+                incrementalPayloads.add(req.parameters().get("newMappings"));
+                UUID base = UUID.fromString(req.parameters().get("baseVersionId"));
+                draft = store.replaceDraftFromBase(tenant,
+                        UUID.fromString(req.parameters().get("projectId")), base, graph, auditedActor);
+                appliedIds = mappingIdsOf(req.parameters().get("newMappings"));
+            } else {
+                draft = store.replaceDraft(tenant,
+                        UUID.fromString(req.parameters().get("projectId")), graph, auditedActor);
+                appliedIds = mappingIdsOf(req.parameters().get("alignments"));
             }
-        };
+            return OperatorResult.success(Map.of(
+                    "draftVersionId", draft.id().toString(),
+                    "appliedMappingIds", appliedIds,
+                    "deferredMappingIds", ""));
+        });
     }
 
     private String mappingIdsOf(String alignmentsJson) {
@@ -139,7 +150,7 @@ class IncrementalIntegrationServiceTest {
         assertThat(repo.getOrCreate(tenant, projectId).rebuildRequired()).isFalse();
         assertThat(repo.findMappingApplication(tenant, mA.id()).orElseThrow().state())
                 .isEqualTo(MappingApplicationState.APPLIED);
-        assertThat(store.currentVersion(tenant).id()).isEqualTo(base.id());
+        assertThat(store.currentVersion(tenant, projectId).id()).isEqualTo(base.id());
 
         // ── Add source B + accept a new mapping (→ PENDING), then integrate incrementally. ──
         repo.addSource(tenant, new ModelSource(UUID.randomUUID(), UUID.fromString(tenant.value()),
@@ -158,7 +169,7 @@ class IncrementalIntegrationServiceTest {
         GraphVersion promoted = service.promoteRun(tenant, projectId, incrRunId, actor);
         assertThat(repo.getOrCreate(tenant, projectId).activeIntegrationRunId()).isEqualTo(incrRunId);
         assertThat(repo.latestPromotedRun(tenant, model.id()).orElseThrow().id()).isEqualTo(incrRunId);
-        assertThat(store.currentVersion(tenant).id()).isEqualTo(promoted.id());
+        assertThat(store.currentVersion(tenant, projectId).id()).isEqualTo(promoted.id());
     }
 
     @Test
@@ -262,13 +273,85 @@ class IncrementalIntegrationServiceTest {
                 .isEqualTo(IntegrationRunStatus.SUPERSEDED);
         // A 409 since J4-F11 (was an unmapped IllegalStateException, i.e. a 500): the state, not
         // the request, is what refuses — and the sentence names which state. A superseded draft
-        // is A7's PromoteConflictException (DRAFT_SUPERSEDED, a StateConflictException); every
-        // other non-DRAFT status is A3's ConflictException (NOT_A_DRAFT) — two 409 families until
-        // the cleanup slice folds them (V86).
+        // is A7's PromoteConflictException (DRAFT_SUPERSEDED); every other non-DRAFT status is
+        // A3's NOT_A_DRAFT. Both are ConflictExceptions (J6-25), so the code tells them apart.
         org.assertj.core.api.Assertions.assertThatThrownBy(() ->
                         service.promoteRun(tenant, projectId, abandonedRunId, actor))
-                .isInstanceOf(StateConflictException.class)
+                .isInstanceOfSatisfying(PromoteConflictException.class, e -> assertThat(e.errorCode())
+                        .isEqualTo(PromoteConflictException.DRAFT_SUPERSEDED))
                 .hasMessageContaining("superseded by a newer compile");
+    }
+
+    @Test
+    @DisplayName("the refusal a version's summary reports is the one its promote throws, and a promotable draft has none")
+    void the_summary_and_the_promote_refuse_alike() {
+        IntegrationModelService service = service();
+        IntegrationModel model = repo.getOrCreate(tenant, projectId);
+        repo.addSource(tenant, new ModelSource(UUID.randomUUID(), UUID.fromString(tenant.value()),
+                model.id(), datasetA, "http://a/Person", null, null, null, false));
+        service.addMapping(tenant, projectId, MappingKinds.CLASS,
+                "http://a/Person", "http://a/Person", "Person", actor, null);
+        // Two rebuilds: the first draft is superseded and its version row stays a DRAFT.
+        Map<String, String> first = service.rebuildToDraft(tenant, projectId, actor);
+        Map<String, String> second = service.rebuildToDraft(tenant, projectId, actor);
+        GraphVersion replaced = port.findById(tenant, UUID.fromString(first.get("draftVersionId"))).orElseThrow();
+        GraphVersion newest = port.findById(tenant, UUID.fromString(second.get("draftVersionId"))).orElseThrow();
+        assertThat(replaced.status()).isEqualTo("DRAFT");
+
+        assertThat(service.promoteRefusal(tenant, newest)).as("the newest draft may be promoted").isEmpty();
+        ConflictException said = service.promoteRefusal(tenant, replaced).orElseThrow();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> service.promoteRun(tenant, projectId,
+                        UUID.fromString(first.get("integrationRunId")), actor))
+                .isInstanceOfSatisfying(ConflictException.class, thrown -> {
+                    assertThat(thrown.errorCode()).isEqualTo(said.errorCode())
+                            .isEqualTo(PromoteConflictException.DRAFT_SUPERSEDED);
+                    assertThat(thrown.getMessage()).isEqualTo(said.getMessage());
+                });
+
+        UUID newestRun = UUID.fromString(second.get("integrationRunId"));
+        service.promoteRun(tenant, projectId, newestRun, actor);
+        GraphVersion live = port.findById(tenant, newest.id()).orElseThrow();
+        ConflictException again = service.promoteRefusal(tenant, live).orElseThrow();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> service.promoteRun(tenant, projectId, newestRun, actor))
+                .isInstanceOfSatisfying(ConflictException.class, thrown -> {
+                    assertThat(thrown.errorCode()).isEqualTo(again.errorCode()).isEqualTo(ConflictException.NOT_A_DRAFT);
+                    assertThat(thrown.getMessage()).isEqualTo(again.getMessage());
+                });
+
+        // A later promote turns it HISTORICAL; the Versions page's promote goes through its run,
+        // and the summary says the same words, not the graph store's "not a draft".
+        Map<String, String> third = service.rebuildToDraft(tenant, projectId, actor);
+        service.promoteRun(tenant, projectId, UUID.fromString(third.get("integrationRunId")), actor);
+        GraphVersion historical = port.findById(tenant, newest.id()).orElseThrow();
+        assertThat(historical.status()).isEqualTo("HISTORICAL");
+        ConflictException old = service.promoteRefusal(tenant, historical).orElseThrow();
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> service.promoteDraftVersion(tenant, projectId, historical.id(), actor))
+                .isInstanceOfSatisfying(ConflictException.class, thrown -> {
+                    assertThat(thrown.errorCode()).isEqualTo(old.errorCode());
+                    assertThat(thrown.getMessage()).isEqualTo(old.getMessage());
+                });
+    }
+
+    @Test
+    @DisplayName("an incremental add the operator fails without a code fails its run and the job as INCREMENTAL_FAILED")
+    void incremental_operator_failure_marks_the_run_failed() {
+        IntegrationModelService service = service();
+        IntegrationModel model = repo.getOrCreate(tenant, projectId);
+        repo.addSource(tenant, new ModelSource(UUID.randomUUID(), UUID.fromString(tenant.value()),
+                model.id(), datasetA, "http://a/Person", null, null, null, false));
+        service.promoteRun(tenant, projectId, UUID.fromString(
+                service.rebuildToDraft(tenant, projectId, actor).get("integrationRunId")), actor);
+        repo.addSource(tenant, new ModelSource(UUID.randomUUID(), UUID.fromString(tenant.value()),
+                model.id(), datasetB, "http://b/Worker", null, null, null, false));
+        failIncremental = true;
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                        service.incrementalIntegrateToDraft(tenant, projectId, datasetB, actor))
+                .isInstanceOf(JobFailureException.class)
+                .hasMessage("incremental integration failed")
+                .extracting(e -> ((JobFailureException) e).errorCode())
+                .isEqualTo("INCREMENTAL_FAILED");
+        assertThat(failedRuns).containsExactly("INCREMENTAL_FAILED: incremental integration failed");
     }
 
     @Test

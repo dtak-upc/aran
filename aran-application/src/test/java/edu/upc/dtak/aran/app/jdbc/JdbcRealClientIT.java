@@ -1,6 +1,8 @@
 package edu.upc.dtak.aran.app.jdbc;
 
 import edu.upc.dtak.aran.app.BaseIntegrationTest;
+import edu.upc.dtak.aran.app.testsupport.FakeLake;
+import edu.upc.dtak.aran.app.testsupport.JdbcClientErrors;
 import edu.upc.dtak.aran.core.domain.ApiTokenScope;
 import edu.upc.dtak.aran.core.domain.DataProduct;
 import edu.upc.dtak.aran.core.domain.DataRepository;
@@ -31,7 +33,6 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Primary;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 
-import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -51,13 +52,10 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.when;
 
 /**
@@ -188,22 +186,10 @@ class JdbcRealClientIT extends BaseIntegrationTest {
     @MockitoBean
     private LakeClient lakeClient;
 
-    /** Every "upload" the test drives, keyed by snapshot id — a byte-store fake for Garage. */
-    private final Map<String, byte[]> lakeStore = new ConcurrentHashMap<>();
-    /**
-     * The content type each snapshot was actually uploaded with, keyed the same way — needed so
-     * {@code BootstrappingOperator}'s {@code blob.contentType()} format detection sees the real
-     * value (V46: a hardcoded "text/csv" here would silently force every fixture, Parquet
-     * included, through the CSV bootstrap path).
-     */
-    private final Map<String, String> lakeContentTypes = new ConcurrentHashMap<>();
-    private volatile byte[] pendingUpload;
-    private volatile String pendingContentType;
-
     @Test
     @DisplayName("a real avatica-core client reads OQL from graph and SQL from products, over one connection")
     void real_client_reads_both_schemas() throws Exception {
-        wireLakeFake();
+        FakeLake.wire(lakeClient);
         when(licenseProvider.findFor(any(UUID.class))).thenAnswer(inv ->
                 java.util.Optional.of(new edu.upc.dtak.aran.core.domain.LicenseEntitlements(
                         inv.getArgument(0), edu.upc.dtak.aran.core.domain.LicensePlan.ENTERPRISE,
@@ -309,7 +295,7 @@ class JdbcRealClientIT extends BaseIntegrationTest {
                 assertThat(schemaNames).contains("graph", "products", "sources");
             }
 
-            try (ResultSet tables = meta.getTables("aran", "graph", null, null)) {
+            try (ResultSet tables = meta.getTables("jdbc_it", "graph", null, null)) {
                 assertThat(tables.next())
                         .as("the bootstrapped class must show up as exactly one table in graph")
                         .isTrue();
@@ -317,7 +303,7 @@ class JdbcRealClientIT extends BaseIntegrationTest {
                 assertThat(tables.next()).as("only one class was ever integrated").isFalse();
             }
 
-            try (ResultSet columns = meta.getColumns("aran", "graph", className, null)) {
+            try (ResultSet columns = meta.getColumns("jdbc_it", "graph", className, null)) {
                 while (columns.next()) {
                     propertyLocalNames.add(columns.getString("COLUMN_NAME"));
                 }
@@ -371,7 +357,7 @@ class JdbcRealClientIT extends BaseIntegrationTest {
 
             // ── 4b. sources schema: each dataset is its own table, with source-native columns ──
             List<String> sourceTables = new ArrayList<>();
-            try (ResultSet tables = meta.getTables("aran", "sources", null, null)) {
+            try (ResultSet tables = meta.getTables("jdbc_it", "sources", null, null)) {
                 while (tables.next()) {
                     sourceTables.add(tables.getString("TABLE_NAME"));
                 }
@@ -381,7 +367,7 @@ class JdbcRealClientIT extends BaseIntegrationTest {
                     .hasSize(2);
 
             List<String> sourceColumns = new ArrayList<>();
-            try (ResultSet columns = meta.getColumns("aran", "sources", sourceTables.get(0), null)) {
+            try (ResultSet columns = meta.getColumns("jdbc_it", "sources", sourceTables.get(0), null)) {
                 while (columns.next()) {
                     sourceColumns.add(columns.getString("COLUMN_NAME"));
                 }
@@ -434,6 +420,11 @@ class JdbcRealClientIT extends BaseIntegrationTest {
                 assertThat(rows).as("one source's own two rows, temporal columns included")
                         .isEqualTo(2);
             }
+
+            // ── 4c. A refused statement reaches the client as its sentence, never a trace ────
+            JdbcClientErrors.assertCleanServerError(conn, "SELECT " + className + ".id FROM " + className + " -[",
+                    "Expected a join-property name");
+            JdbcClientErrors.assertCleanServerError(conn, "SELECT * FROM sources.no_such_table", "no_such_table");
         }
 
         // ── 5. Materialize a data product from that same class, over the same connection type ──
@@ -475,7 +466,7 @@ class JdbcRealClientIT extends BaseIntegrationTest {
             conn.setSchema("products");
             DatabaseMetaData meta = conn.getMetaData();
             String productTable;
-            try (ResultSet tables = meta.getTables("aran", "products", null, null)) {
+            try (ResultSet tables = meta.getTables("jdbc_it", "products", null, null)) {
                 List<String> names = new ArrayList<>();
                 while (tables.next()) {
                     names.add(tables.getString("TABLE_NAME"));
@@ -565,6 +556,12 @@ class JdbcRealClientIT extends BaseIntegrationTest {
                         .as("the graph class name means nothing as a SQL table on products")
                         .isInstanceOf(java.sql.SQLException.class);
             }
+            java.sql.SQLException refused =
+                    JdbcClientErrors.assertCleanServerError(conn, "SELECT * FROM no_such_product", "no_such_product");
+            assertThat(refused.getSQLState())
+                    .as("a statement the engine refuses is SQLState class 42").isEqualTo("42000");
+            assertThat(refused.getMessage())
+                    .as("Aran's code is in the message a person reads").contains("[INVALID_SQL] ");
         }
 
         // ── 7. products. -qualified SQL reaches the registry from the graph-default connection ──
@@ -576,6 +573,212 @@ class JdbcRealClientIT extends BaseIntegrationTest {
                         .isTrue();
             }
         }
+    }
+
+    @Test
+    @DisplayName("two projects with a class of the same name are two catalogs: read side by side by"
+            + " qualifying or by switching the connection's catalog, and a member sees only their own")
+    void one_catalog_per_project() throws Exception {
+        FakeLake.wire(lakeClient);
+        when(licenseProvider.findFor(any(UUID.class))).thenAnswer(inv ->
+                java.util.Optional.of(new edu.upc.dtak.aran.core.domain.LicenseEntitlements(
+                        inv.getArgument(0), edu.upc.dtak.aran.core.domain.LicensePlan.ENTERPRISE,
+                        edu.upc.dtak.aran.core.domain.LicenseStatus.ACTIVE,
+                        Integer.MAX_VALUE, Integer.MAX_VALUE, null, null, Set.of(), null)));
+        TenantContext tenant = new TenantContext(tenantId.toString());
+        tenantRepository.save(new edu.upc.dtak.aran.core.domain.Tenant(
+                tenantId, "jdbc-cat-" + tenantId, "JDBC catalogs", java.time.Instant.now()));
+        AuthenticatedUser owner = person(userId, "owner", edu.upc.dtak.aran.core.domain.TenantRole.OWNER);
+        UUID memberId = UUID.randomUUID();
+        AuthenticatedUser member = person(memberId, "member", edu.upc.dtak.aran.core.domain.TenantRole.MEMBER);
+
+        UUID research = publishPeople(owner, tenant, "Research", "Alice", "Bob", "Carol", "Dave");
+        publishPeople(owner, tenant, "Clinic", "Ana", "Bea", "Cal", "Dan");
+        projectService.addMember(owner, research, memberId, edu.upc.dtak.aran.core.domain.ProjectRole.VIEWER);
+
+        String ownerUrl = jdbcUrl(apiTokenService.create(tenant, userId, "owner", ApiTokenScope.READ, null).secret());
+        String memberToken = apiTokenService.create(tenant, memberId, "member", ApiTokenScope.READ, null).secret();
+        String memberUrl = jdbcUrl(memberToken);
+        Class.forName("org.apache.calcite.avatica.remote.Driver");
+
+        Set<String> researchRows = Set.of("Alice", "Bob", "Carol", "Dave");
+        Set<String> clinicRows = Set.of("Ana", "Bea", "Cal", "Dan");
+        try (Connection conn = DriverManager.getConnection(ownerUrl)) {
+            assertThat(catalogs(conn)).as("an owner outside both projects reads both")
+                    .containsExactly("clinic", "research");
+            assertThat(tableNames(conn, "clinic", "graph")).containsExactly("People");
+            assertThat(tableNames(conn, "research", "graph")).containsExactly("People");
+
+            // Side by side over one connection, each statement naming its catalog.
+            assertThat(names(conn, "SELECT People.name FROM research.graph.People")).isEqualTo(researchRows);
+            assertThat(names(conn, "SELECT People.name FROM clinic.graph.People")).isEqualTo(clinicRows);
+            assertThat(names(conn, "SELECT s.name FROM \"clinic\".sources." + tableNames(conn, "clinic", "sources")
+                    .get(0) + " s")).hasSize(2).isSubsetOf(clinicRows);
+
+            JdbcClientErrors.assertCleanServerError(conn, "SELECT People.name FROM People",
+                    "Name a catalog: you can read several projects. Catalogs you can read: clinic, research.");
+            JdbcClientErrors.assertCleanServerError(conn,
+                    "SELECT * FROM research.products._products r JOIN clinic.products._products c ON r.id = c.id",
+                    "The statement names the catalogs clinic and research, and one statement reads one project only.");
+            JdbcClientErrors.assertCleanServerError(conn, "SELECT * FROM elsewhere.products._products",
+                    "Catalog 'elsewhere' does not exist. Catalogs you can read: clinic, research.");
+
+            // The connection's catalog chooses the project of an unqualified statement.
+            conn.setCatalog("clinic");
+            assertThat(conn.getCatalog()).isEqualTo("clinic");
+            assertThat(names(conn, "SELECT People.name FROM People")).isEqualTo(clinicRows);
+            conn.setCatalog("research");
+            assertThat(names(conn, "SELECT People.name FROM People")).isEqualTo(researchRows);
+            // The driver sends a changed catalog with its next call, so the refusal arrives there.
+            conn.setCatalog("elsewhere");
+            JdbcClientErrors.assertCleanServerError(conn, "SELECT People.name FROM People",
+                    "Catalog 'elsewhere' does not exist. Catalogs you can read: clinic, research.");
+        }
+
+        // A connection property names the catalog, as a SQL client's driver-properties tab sets it.
+        java.util.Properties onClinic = new java.util.Properties();
+        onClinic.setProperty("catalog", "clinic");
+        try (Connection conn = DriverManager.getConnection(ownerUrl, onClinic)) {
+            assertThat(names(conn, "SELECT People.name FROM People")).isEqualTo(clinicRows);
+        }
+        // The same name in the URL string does not reach the server: avatica-core 1.27 sends the
+        // properties it was handed, not the ones it parsed out of the URL. Pinned so the
+        // documentation's advice changes the day the driver does.
+        try (Connection conn = DriverManager.getConnection(ownerUrl + ";catalog=clinic")) {
+            JdbcClientErrors.assertCleanServerError(conn, "SELECT People.name FROM People",
+                    "Name a catalog: you can read several projects.");
+        }
+
+        try (Connection conn = DriverManager.getConnection(memberUrl)) {
+            assertThat(catalogs(conn)).as("a member of one project sees one catalog").containsExactly("research");
+            assertThat(names(conn, "SELECT People.name FROM People"))
+                    .as("the only project the member reads is the default").isEqualTo(researchRows);
+            // The other project is refused in the same words as one that does not exist.
+            JdbcClientErrors.assertCleanServerError(conn, "SELECT People.name FROM clinic.graph.People",
+                    "Catalog 'clinic' does not exist. Catalogs you can read: research.");
+            assertThat(tableNames(conn, "clinic", null)).isEmpty();
+            conn.setCatalog("clinic");
+            JdbcClientErrors.assertCleanServerError(conn, "SELECT People.name FROM People",
+                    "Catalog 'clinic' does not exist. Catalogs you can read: research.");
+        }
+        try (Connection conn = DriverManager.getConnection(memberUrl, onClinic)) {
+            JdbcClientErrors.assertCleanServerError(conn, "SELECT People.name FROM People",
+                    "Catalog 'clinic' does not exist. Catalogs you can read: research.");
+        }
+
+        // An open statement belongs to the user who opened it: another user presenting its
+        // connection and statement ids finds nothing to fetch or close.
+        String connectionId = "jdbc-it-" + UUID.randomUUID();
+        String ownerToken = ownerUrl.substring(ownerUrl.lastIndexOf('=') + 1);
+        avatica(ownerToken, "{\"request\":\"openConnection\",\"connectionId\":\"" + connectionId
+                + "\",\"info\":{\"catalog\":\"research\"}}");
+        int statementId = mapper.readTree(avatica(ownerToken, "{\"request\":\"createStatement\",\"connectionId\":\""
+                + connectionId + "\"}").body()).get("statementId").asInt();
+        String firstFrame = avatica(ownerToken, "{\"request\":\"prepareAndExecute\",\"connectionId\":\"" + connectionId
+                + "\",\"statementId\":" + statementId + ",\"sql\":\"SELECT People.name FROM People\","
+                + "\"maxRowCount\":-1,\"maxRowsInFirstFrame\":1}").body();
+        assertThat(firstFrame).contains("\"done\":false");
+        String fetch = "{\"request\":\"fetch\",\"connectionId\":\"" + connectionId + "\",\"statementId\":"
+                + statementId + ",\"offset\":1,\"fetchMaxRowCount\":10}";
+        var stolen = avatica(memberToken, fetch);
+        assertThat(stolen.body()).as("Avatica's answer to a statement it does not hold")
+                .contains("\"frame\":null", "\"missingResults\":true")
+                .doesNotContain("Bob", "Carol", "Dave");
+        avatica(memberToken, "{\"request\":\"closeStatement\",\"connectionId\":\"" + connectionId
+                + "\",\"statementId\":" + statementId + "}");
+        avatica(memberToken, "{\"request\":\"closeConnection\",\"connectionId\":\"" + connectionId + "\"}");
+        var own = avatica(ownerToken, fetch);
+        assertThat(own.statusCode()).as(own.body()).isEqualTo(200);
+        assertThat(own.body()).as("the opener still reads the rest of its own result").contains("\"rows\"");
+        avatica(ownerToken, "{\"request\":\"closeConnection\",\"connectionId\":\"" + connectionId + "\"}");
+    }
+
+    private final com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+
+    private AuthenticatedUser person(UUID id, String name, edu.upc.dtak.aran.core.domain.TenantRole role) {
+        userRepository.save(new edu.upc.dtak.aran.core.domain.User(
+                id, "jdbc-cat-" + id, name + "@example.test", name, java.time.Instant.now()));
+        tenantRepository.saveMembership(new edu.upc.dtak.aran.core.domain.Membership(
+                UUID.randomUUID(), id, tenantId, role, java.time.Instant.now()));
+        return new AuthenticatedUser(id, "sub-" + id, tenantId, role);
+    }
+
+    /** A project whose live schema holds one class, People, merged from two two-row sources. */
+    private UUID publishPeople(AuthenticatedUser caller, TenantContext tenant, String projectName,
+                               String a, String b, String c, String d) throws Exception {
+        Project project = projectService.createProject(caller, projectName, "desc", "PUBLIC", "#fff");
+        DataRepository repo = dataRepositoryService.createRepository(caller, project.id(),
+                new FileSystemRepository(UUID.randomUUID(), project.id(), tenantId, "Repo", "desc"));
+        DatasetRegistration reg1 = datasetService.registerDatasetWithFile(caller, project.id(), repo.id(),
+                new Dataset(UUID.randomUUID(), repo.id(), "people1", "desc"),
+                peopleParquet(1L, a, ALICE_JOINED, ALICE_CREATED, ALICE_TZ_CREATED,
+                        2L, b, BOB_JOINED, BOB_CREATED, BOB_TZ_CREATED),
+                "application/octet-stream", "people1.parquet");
+        DatasetRegistration reg2 = datasetService.registerDatasetWithFile(caller, project.id(), repo.id(),
+                new Dataset(UUID.randomUUID(), repo.id(), "people2", "desc"),
+                peopleParquet(3L, c, CAROL_JOINED, CAROL_CREATED, CAROL_TZ_CREATED,
+                        4L, d, DAVE_JOINED, DAVE_CREATED, DAVE_TZ_CREATED),
+                "application/octet-stream", "people2.parquet");
+        String class1 = modelService.addSource(tenant, project.id(), reg1.dataset().id()).get(0).classIri();
+        String class2 = modelService.addSource(tenant, project.id(), reg2.dataset().id()).get(0).classIri();
+        modelService.addMapping(tenant, project.id(), edu.upc.dtak.aran.core.domain.MappingKinds.CLASS,
+                class1, class2, "People", caller.userId(), null);
+        for (String property : ORDERED_PROPERTIES) {
+            modelService.addMapping(tenant, project.id(), edu.upc.dtak.aran.core.domain.MappingKinds.DATATYPE,
+                    class1 + "/" + property, class2 + "/" + property, property, caller.userId(), null);
+        }
+        Map<String, String> compiled = modelService.rebuildToDraft(tenant, project.id(), caller.userId());
+        modelService.promoteRun(tenant, project.id(), UUID.fromString(compiled.get("integrationRunId")),
+                caller.userId());
+        return project.id();
+    }
+
+    private String jdbcUrl(String token) {
+        return "jdbc:avatica:remote:url=http://localhost:" + port + "/api/jdbc"
+                + ";serialization=json;authentication=BASIC;avatica_user=aran;avatica_password=" + token;
+    }
+
+    private static List<String> catalogs(Connection conn) throws SQLException {
+        List<String> found = new ArrayList<>();
+        try (ResultSet rs = conn.getMetaData().getCatalogs()) {
+            while (rs.next()) {
+                found.add(rs.getString("TABLE_CAT"));
+            }
+        }
+        return found;
+    }
+
+    private static List<String> tableNames(Connection conn, String catalog, String schema) throws SQLException {
+        List<String> found = new ArrayList<>();
+        try (ResultSet rs = conn.getMetaData().getTables(catalog, schema, null, null)) {
+            while (rs.next()) {
+                assertThat(rs.getString("TABLE_CAT")).isEqualTo(catalog);
+                found.add(rs.getString("TABLE_NAME"));
+            }
+        }
+        return found;
+    }
+
+    private static Set<String> names(Connection conn, String sql) throws SQLException {
+        Set<String> found = new HashSet<>();
+        try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
+            while (rs.next()) {
+                found.add(rs.getString(1));
+            }
+        }
+        return found;
+    }
+
+    /** One Avatica JSON request, as the driver sends it, under the given token. */
+    private java.net.http.HttpResponse<String> avatica(String token, String body) throws Exception {
+        String basic = java.util.Base64.getEncoder().encodeToString(
+                ("aran:" + token).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        return java.net.http.HttpClient.newHttpClient().send(java.net.http.HttpRequest.newBuilder(
+                        java.net.URI.create("http://localhost:" + port + "/api/jdbc"))
+                .header("Authorization", "Basic " + basic)
+                .header("Content-Type", "application/json")
+                .POST(java.net.http.HttpRequest.BodyPublishers.ofString(body)).build(),
+                java.net.http.HttpResponse.BodyHandlers.ofString());
     }
 
     /**
@@ -672,41 +875,5 @@ class JdbcRealClientIT extends BaseIntegrationTest {
                 .as("column " + columnIndex + " via getObject()").isEqualTo(expected);
         assertThat(rs.getString(columnIndex)).as("column " + columnIndex + " via getString()")
                 .isEqualTo(expected.format(TIMESTAMP_LITERAL));
-    }
-
-    private void wireLakeFake() {
-        when(lakeClient.initUpload(any(UUID.class), any(UUID.class), anyLong(), any()))
-                .thenAnswer(inv -> {
-                    pendingContentType = inv.getArgument(3);
-                    return new LakeClient.InitUploadResponse(
-                            "upload-" + UUID.randomUUID(), "http://mock/upload", inv.getArgument(3));
-                });
-        doAnswer(inv -> {
-            pendingUpload = inv.getArgument(1);
-            return null;
-        }).when(lakeClient).uploadToS3(any(String.class), any(byte[].class), any(String.class));
-        when(lakeClient.computeSha256(any())).thenReturn("hash");
-        when(lakeClient.completeUpload(any(UUID.class), any(String.class), any(String.class), anyLong()))
-                .thenAnswer(inv -> {
-                    String snapshotId = "snap-" + UUID.randomUUID();
-                    lakeStore.put(snapshotId, pendingUpload);
-                    lakeContentTypes.put(snapshotId,
-                            pendingContentType != null ? pendingContentType : "text/csv");
-                    return snapshotId;
-                });
-        when(lakeClient.downloadSnapshot(any(UUID.class), any(String.class)))
-                .thenAnswer(inv -> new LakeClient.SnapshotBytes(
-                        lakeStore.get(inv.getArgument(1, String.class)),
-                        lakeContentTypes.getOrDefault(inv.getArgument(1, String.class), "text/csv")));
-        doAnswer(inv -> {
-            String snapshotId = inv.getArgument(1);
-            Path target = inv.getArgument(2);
-            byte[] bytes = lakeStore.get(snapshotId);
-            if (bytes == null) {
-                throw new IOException("no such snapshot in the fake lake store: " + snapshotId);
-            }
-            Files.write(target, bytes);
-            return lakeContentTypes.getOrDefault(snapshotId, "text/csv");
-        }).when(lakeClient).downloadSnapshotTo(any(UUID.class), any(String.class), any(Path.class));
     }
 }

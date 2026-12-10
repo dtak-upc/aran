@@ -15,20 +15,17 @@ works for every local client and opens no network port.
 """
 
 from ._products import (
-    READABLE_STATUSES,
     AmbiguousProduct,
     Product,
     ProductCatalog,
     ProductNotFound,
 )
 from ._server import DEFAULT_LIMIT, MAX_LIMIT, build_server
-
-__version__ = "0.1.0"
+from ._version import __version__ as __version__
 
 __all__ = [
     "DEFAULT_LIMIT",
     "MAX_LIMIT",
-    "READABLE_STATUSES",
     "AmbiguousProduct",
     "Product",
     "ProductCatalog",

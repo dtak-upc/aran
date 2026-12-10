@@ -1,5 +1,7 @@
 package edu.upc.dtak.aran.app.web;
 
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.tags.Tag;
 import java.util.Map;
 import org.jspecify.annotations.NullMarked;
 import org.springframework.boot.health.actuate.endpoint.HealthDescriptor;
@@ -19,6 +21,7 @@ import org.springframework.web.bind.annotation.RestController;
  * where it is; the owner-gated System screen ({@link SystemStatusController}) still relays the
  * rest.
  */
+@Tag(name = "Health")
 @RestController
 @RequestMapping("/api/health")
 @NullMarked
@@ -30,6 +33,7 @@ public class ApiHealthController {
         this.health = health;
     }
 
+    @Operation(operationId = "getHealth")
     @GetMapping
     public ApiHealth health() {
         return new ApiHealth(statusOf("readiness"), Map.of("db", new ComponentHealth(statusOf("db"))));

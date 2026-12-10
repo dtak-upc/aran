@@ -34,10 +34,8 @@ polars = ["polars>=1.0.0"]
 # mechanism entirely, so a conventional widget does not load there at all.
 notebook = ["anywidget>=0.9.0"]
 dev = [
+    "aran-client[pandas,polars,notebook]",
     "pytest>=8.3.0",
-    "pandas>=2.0.0",
-    "polars>=1.0.0",
-    "anywidget>=0.9.0",
     # Test-only: tests/test_iceberg_readback.py reads Aran's generated Iceberg metadata with a
     # second, independent implementation. Not a client feature — see that test's docstring.
     "pyiceberg>=0.12.0,<0.13.0; python_version >= '3.10'",

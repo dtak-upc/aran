@@ -20,7 +20,8 @@ const UNTOURED: Record<string, string> = {
   '/offline': 'public — the diagnostics page, not a workspace screen',
   '/admin': 'redirect to /admin/users',
   '/admin/:section': 'administration has its own shell without the rail that offers tours',
-  '*': 'catch-all redirect',
+  '/': 'redirect to /dashboard',
+  '*': 'the page-not-found view',
 };
 
 function sourceFiles(dir: string): string[] {
@@ -111,6 +112,15 @@ describe('tours outside the demo say they follow the demo scenario (J1-F12)', ()
     }
   });
 
+  it('on a workspace with no project, the Home tour is one step pointing at the setup checklist', () => {
+    const steps = tourSteps(TOURS['/dashboard'], { demo: false, emptyWorkspace: true });
+    expect(steps).toHaveLength(1);
+    expect(steps[0].element).toBe('#tour-dashboard-setup');
+    expect(steps[0].popover?.title).toBe('Set up your workspace');
+    // The demo user's scenario is unchanged whatever the flag says.
+    expect(tourSteps(TOURS['/dashboard'], { demo: true, emptyWorkspace: true })).toEqual(TOURS['/dashboard'].steps);
+  });
+
   it('shows the demo user the scenario as it is, with no note', () => {
     for (const tour of Object.values(TOURS)) {
       expect(tourSteps(tour, { demo: true })).toEqual(tour.steps);
@@ -133,6 +143,22 @@ describe('tour copy says only what this build does', () => {
   it('the OQL example uses a property the walkthrough data has (full_name, not name)', () => {
     expect(allText(TOURS['/oql'])).not.toContain('Int_researchers.name');
     expect(allText(TOURS['/oql'])).toContain('Int_researchers.full_name');
+  });
+
+  it('speaks of an integrated schema, with no theory term to look up', () => {
+    for (const [path, tour] of Object.entries(TOURS)) {
+      expect(allText(tour), path).not.toMatch(/\bGAV\b|global-as-view/i);
+    }
+  });
+
+  it('speaks of one project\'s schema on the pages that build and version it, not of one global schema', () => {
+    for (const path of ['/datasets', '/versions']) expect(allText(TOURS[path]), path).not.toMatch(/global schema/i);
+    expect(allText(TOURS['/versions'])).toContain("version of its project's schema");
+  });
+
+  it('the activity tour puts the action identifier where the page shows it: on hover', () => {
+    expect(allText(TOURS['/activity'])).not.toContain('beneath each line');
+    expect(allText(TOURS['/activity'])).toContain('when you hover a line');
   });
 
   it('old schema versions are compared and restored, not queried (J4-F25)', () => {

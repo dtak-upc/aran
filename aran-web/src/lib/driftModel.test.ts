@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import type { DriftImpact, DriftReport, SchemaChange, SchemaChangeKind } from '../services/types'
 import {
-  bySeverity, confidenceLabel, countOf, decide, isBaseline, isUnchanged, kindLabel,
+  awaitsReview, bySeverity, countOf, decide, hasHeldVersion, isBaseline, isUnchanged, kindLabel,
   repairableRenames, statusAfterDriftCheck, verdict,
 } from './driftModel'
 
@@ -70,7 +70,9 @@ describe('decide — what the re-bootstrap button does next', () => {
   })
 
   it('stops for review only when something BREAKING is present', () => {
-    expect(decide(report([impact('BREAKING', change('COLUMN_REMOVED'), 1)])).action).toBe('review')
+    const decision = decide(report([impact('BREAKING', change('COLUMN_REMOVED'), 1)]))
+    expect(decision.action).toBe('review')
+    expect(decision.reason).toBe('1 change(s) would break alignments already compiled into the active schema.')
   })
 
   it('does NOT stop for a warning — a dialog people click through protects nothing', () => {
@@ -128,6 +130,16 @@ describe('repairableRenames', () => {
     expect(repairableRenames(report([impact('BREAKING', change('COLUMN_REMOVED'), 2)]))).toHaveLength(0)
   })
 
+  it('does not offer a moved identifier: a swap repaired rename by rename would corrupt itself', () => {
+    const moved = change('COLUMN_IRI_CHANGED', {
+      propertyIri: `${CLS}/_____`,
+      replacementIri: null,
+      before: '_____',
+      after: '______2',
+    })
+    expect(repairableRenames(report([impact('BREAKING', moved, 2)]))).toHaveLength(0)
+  })
+
   it('uses the CLASS iri when a whole dataset was renamed', () => {
     // A dataset rename re-mints the class IRI, so the repair keys on the class, not a property.
     const classRename = change('CLASS_IRI_CHANGED', {
@@ -168,20 +180,30 @@ describe('presentation helpers', () => {
 
   it('labels every change kind', () => {
     const kinds: SchemaChangeKind[] = ['CLASS_ADDED', 'CLASS_REMOVED', 'CLASS_IRI_CHANGED',
-      'COLUMN_ADDED', 'COLUMN_REMOVED', 'COLUMN_RENAMED', 'TYPE_CHANGED', 'FORMAT_CHANGED']
+      'COLUMN_ADDED', 'COLUMN_REMOVED', 'COLUMN_RENAMED', 'COLUMN_IRI_CHANGED', 'TYPE_CHANGED', 'FORMAT_CHANGED']
     for (const kind of kinds) {
       expect(kindLabel(change(kind))).toBeTruthy()
     }
-  })
-
-  it('renders confidence as a percentage, and nothing when there is none', () => {
-    expect(confidenceLabel(change('COLUMN_RENAMED', { confidence: 0.85 }))).toBe('85% confident')
-    expect(confidenceLabel(change('COLUMN_REMOVED'))).toBeNull()
   })
 
   it('recognises a baseline and an unchanged report', () => {
     expect(isBaseline(report([], null))).toBe(true)
     expect(isBaseline(report([]))).toBe(false)
     expect(isUnchanged({ datasetId: 'd', baselineHash: 'x', candidateHash: 'x', impacts: [] })).toBe(true)
+  })
+})
+
+describe('awaitsReview / hasHeldVersion (C3 review)', () => {
+  it('a held version awaits review whatever status the row reads', () => {
+    const held = { filename: 'v2.csv', uploadedAt: '2026-10-01T09:00:00Z', uploadedBy: null }
+    expect(awaitsReview({ bootstrapStatus: 'READY', pendingVersion: held })).toBe(true)
+    expect(hasHeldVersion({ pendingVersion: held })).toBe(true)
+  })
+
+  it('a drifted dataset awaits review; a ready one with nothing held does not', () => {
+    expect(awaitsReview({ bootstrapStatus: 'DRIFTED', pendingVersion: null })).toBe(true)
+    expect(awaitsReview({ bootstrapStatus: 'READY', pendingVersion: null })).toBe(false)
+    expect(awaitsReview({ bootstrapStatus: 'READY' })).toBe(false)
+    expect(hasHeldVersion({})).toBe(false)
   })
 })

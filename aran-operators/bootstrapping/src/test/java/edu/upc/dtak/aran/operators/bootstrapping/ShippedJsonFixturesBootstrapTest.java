@@ -2,6 +2,7 @@ package edu.upc.dtak.aran.operators.bootstrapping;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import edu.upc.dtak.aran.core.testing.RepoRoot;
 import org.apache.jena.rdf.model.Model;
 import org.apache.jena.rdf.model.RDFNode;
 import org.apache.jena.rdf.model.Statement;
@@ -34,20 +35,9 @@ class ShippedJsonFixturesBootstrapTest {
     /** Directories whose JSON files a user or a spec uploads as-is. */
     private static final List<String> FIXTURE_DIRS = List.of("demo/seminar", "aran-web/e2e/data");
 
-    private static Path repoRoot() {
-        Path dir = Path.of(System.getProperty("user.dir")).toAbsolutePath();
-        while (dir != null && !Files.exists(dir.resolve("settings.gradle"))) {
-            dir = dir.getParent();
-        }
-        assertThat(dir)
-                .as("repository root (the directory holding settings.gradle) above " + System.getProperty("user.dir"))
-                .isNotNull();
-        return dir;
-    }
-
     /** Repository-relative paths, so a failure names the file the way a reader would. */
     static Stream<String> shippedJsonFixtures() throws IOException {
-        Path root = repoRoot();
+        Path root = RepoRoot.find();
         List<String> files = new ArrayList<>();
         for (String dir : FIXTURE_DIRS) {
             try (Stream<Path> listing = Files.list(root.resolve(dir))) {
@@ -64,7 +54,7 @@ class ShippedJsonFixturesBootstrapTest {
     @MethodSource("shippedJsonFixtures")
     @DisplayName("every shipped JSON fixture bootstraps and gets a wrapper for each of its classes")
     void everyShippedJsonFixtureBootstraps(String relativePath) throws IOException {
-        Path fixture = repoRoot().resolve(relativePath);
+        Path fixture = RepoRoot.find().resolve(relativePath);
         String name = fixture.getFileName().toString().replace(".json", "");
         Model model = new JsonBootstrap().bootstrap("ds-" + name, name, "snap-" + name, Files.readAllBytes(fixture));
 
@@ -84,7 +74,7 @@ class ShippedJsonFixturesBootstrapTest {
     @Test
     @DisplayName("every fixture an e2e spec uploads to watch a bootstrap fail is still refused")
     void refusedFixturesAreStillRefused() throws IOException {
-        Path dir = repoRoot().resolve("aran-web/e2e/data/refused");
+        Path dir = RepoRoot.find().resolve("aran-web/e2e/data/refused");
         List<Path> fixtures;
         try (Stream<Path> listing = Files.list(dir)) {
             fixtures = listing.filter(p -> p.getFileName().toString().endsWith(".json")).sorted().toList();
@@ -104,7 +94,7 @@ class ShippedJsonFixturesBootstrapTest {
     @Test
     @DisplayName("the walkthrough's semantic_papers.json unnests authors to one row per (paper, author)")
     void semanticPapersUnnestsAuthorsToOneRowPerPaperAuthorPair() throws Exception {
-        Path fixture = repoRoot().resolve("demo/seminar/semantic_papers.json");
+        Path fixture = RepoRoot.find().resolve("demo/seminar/semantic_papers.json");
         byte[] bytes = Files.readAllBytes(fixture);
         Model model = new JsonBootstrap().bootstrap("ds-semantic", "semantic", "snap-semantic", bytes);
         assertThat(WrapperGenerator.attachPerClassWrappers(model)).isEqualTo(1);

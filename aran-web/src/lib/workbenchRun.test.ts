@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { statementFor, editorDiverged, resultState, limitOf, exportNotice, type LastRun } from './workbenchRun'
+import { statementFor, editorDiverged, resultState, limitOf, exportNotice, shareVersion, type LastRun } from './workbenchRun'
 import type { QueryRunResult } from '../services/types'
 
 const page1: QueryRunResult = {
@@ -44,6 +44,15 @@ describe('statementFor — which text an action executes (J5-F1, rule R3)', () =
 })
 
 describe('editorDiverged', () => {
+  it('a statement or a selection that ran still answers the buffer while the buffer holds it', () => {
+    const stmt: LastRun = { ...ranA, text: 'SELECT B.y FROM B', scope: 'statement' };
+    const buffer = `${ranA.text};\n\nSELECT B.y FROM B;`;
+    expect(editorDiverged(stmt, buffer, 'oql')).toBe(false);
+    expect(editorDiverged({ ...stmt, scope: 'selection' }, buffer, 'oql')).toBe(false);
+    expect(editorDiverged(stmt, buffer.replace('B.y', 'B.z'), 'oql')).toBe(true);
+    expect(editorDiverged(stmt, buffer, 'sql')).toBe(true);
+  });
+
   it('is false while the editor still holds the run text (whitespace at the ends aside)', () => {
     expect(editorDiverged(ranA, ranA.text, 'oql')).toBe(false)
     expect(editorDiverged(ranA, `  ${ranA.text}\n`, 'oql')).toBe(false)
@@ -56,6 +65,24 @@ describe('editorDiverged', () => {
 
   it('is false with no run on screen — there is nothing to diverge from', () => {
     expect(editorDiverged(null, 'anything', 'oql')).toBe(false)
+  })
+})
+
+describe('shareVersion — the schema version a share link names (§4.3 S9, B10)', () => {
+  const ranOn2 = { text: 'SELECT A.x FROM A', lang: 'oql' as const, scope: 'all' as const, schemaVersion: 2 }
+
+  it('the version the run on screen ran on, while the editor holds that query', () => {
+    expect(shareVersion(ranOn2, 'SELECT A.x FROM A\n', 'oql', 5)).toBe(2)
+  })
+
+  it('the active version for a text that never ran — no run, or the editor moved on', () => {
+    expect(shareVersion(null, 'SELECT A.x FROM A', 'oql', 5)).toBe(5)
+    expect(shareVersion(ranOn2, 'SELECT A.y FROM A', 'oql', 5)).toBe(5)
+    expect(shareVersion(ranOn2, 'SELECT A.x FROM A', 'sql', 5)).toBe(5)
+  })
+
+  it('no version when the run\'s was never known — never the active one in its place', () => {
+    expect(shareVersion({ ...ranOn2, schemaVersion: null }, 'SELECT A.x FROM A', 'oql', 5)).toBeNull()
   })
 })
 
@@ -114,5 +141,12 @@ describe('exportNotice — what a finished export says (J5-F14)', () => {
     expect(unknown).not.toMatch(/\b0 rows\b/)
     // What is still known: the query's own LIMIT bounds the file.
     expect(exportNotice(null, 'parquet', 100)).toMatch(/LIMIT 100, so it holds at most 100 rows\.$/)
+  })
+
+  it('names the file when the export was streamed into one the person chose (D5)', () => {
+    expect(exportNotice(50213, 'csv', null, 'orders.csv')).toBe('Saved 50,213 rows as CSV to orders.csv.')
+    expect(exportNotice(1, 'parquet', null, 'o.parquet')).toBe('Saved 1 row as Parquet to o.parquet.')
+    expect(exportNotice(100, 'csv', 100, 'o.csv')).toMatch(/^Saved 100 rows as CSV to o\.csv\. Your query's LIMIT 100 applied/)
+    expect(exportNotice(null, 'csv', null, 'o.csv')).toBe('Saved the file as CSV to o.csv; the server did not report its row count.')
   })
 })

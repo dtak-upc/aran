@@ -8,24 +8,52 @@ Drives the real UI in Chromium against a stack this suite starts and stops itsel
     cd aran-web && npm run test:e2e -- a1     # one spec
     cd aran-web && npm run test:e2e -- --headed --workers=1   # watch it
 
-Requires Docker and the Python environments the stack runs from: `make aran-lake-venv
-freyja-deps`, or `make bootstrap` for everything. `make e2e` also builds aran-mcp's venv and
-installs Chromium.
+Requires Docker. `make e2e` creates what the stack runs from — the lake venv with freyja's
+dependencies, aran-mcp's venv and aran-web's node modules — and installs Chromium; running
+`npm run test:e2e` directly needs those in place first (`make bootstrap` creates all but Chromium).
+
+`e2e/demo/` is not part of this suite: it is the demo-mode browser checks, with their own config
+(`npx playwright test -c playwright.demo.config.ts`), a `VITE_DEMO` dev server, a stand-in Keycloak
+and no Docker — see `aran-web/README.md`. They reuse the page objects in `e2e/pages`.
+`./scripts/validate.sh` runs them after the web build and lint, in both modes, when a Playwright
+Chromium is installed; without one it prints a `SKIPPED:` line naming what is missing.
 
 ## How isolation works
 
-The schema graph is one ACTIVE graph per tenant, not per project, and
-a user belongs to exactly one tenant. Each spec therefore gets its own Keycloak user,
-and with it its own tenant and its own Fuseki dataset. That is what lets the
-specs run in parallel.
+Each project has a schema of its own, but a user belongs to exactly one organisation, and an
+organisation's repositories, datasets and projects share one Fuseki dataset. The page objects
+also find a project by its name, which is a label two projects of an organisation may share.
+Each spec therefore gets its own Keycloak user, and with it its own organisation and its
+own Fuseki dataset. That is what lets the specs run in parallel. Each spec user is the owner of
+its organisation.
 
-Identities live in one list (`SPEC_IDS` in `e2e/stack/spec-ids.mjs`) and are generated into
-both the e2e Keycloak realm and the matching Flyway seed:
+A spec that needs a second person lists its id in `SECOND_PEOPLE` as well. That person is
+`e2e-<id>-member`: a member of the same organisation, not an owner, and with no platform role,
+because an owner reads every project. `pb1` is the only such spec.
+
+Identities live in one list (`SPEC_IDS` in `e2e/stack/spec-ids.mjs`, 29 spec users, plus one
+second person) and are generated into both the e2e Keycloak realm and the matching Flyway seed:
 
     node docker/e2e/generate-identities.mjs
 
-Editing `SPEC_IDS` in `e2e/stack/spec-ids.mjs` means regenerating both the
-realm and the seed with that command.
+Editing `SPEC_IDS` or `SECOND_PEOPLE` in `e2e/stack/spec-ids.mjs` means regenerating both the
+realm and the seed with that command. Both lists are append only: user and organisation ids are
+derived from a spec's position.
+
+## The project boundary
+
+`pb1-project-boundary.spec.ts` tells one story in four serial tests. The spec's owner creates
+project A, loads two CSV files, promotes a schema and saves a product. The second person, not a
+member of A, does not see A, and A's dataset, product, class and versions show the not-found or
+no-project state by address; no answer about A's things succeeds for them. Made a viewer, they
+query A, open its product, and find "save as data product", the product's delete and the schema
+rebuild disabled with the viewer sentence shown; a change sent anyway gets 403
+`PROJECT_ROLE_REQUIRED`. Made an editor, they save a product. Then they create project B with a
+class of the same name over other rows: each workbench answers with its own project's rows, and
+B's promote leaves A's versions and A's answer as they were.
+
+The default run is 83 tests in 35 files (`npx playwright test --list`). `ARAN_E2E_STRESS=1`
+runs the five `@stress` tests in their own file instead.
 
 ## Design facts the page objects rely on
 
@@ -37,17 +65,10 @@ realm and the seed with that command.
   when nothing is in flight. The panel closes after an accept only when every
   candidate was added; a refused one keeps it open with its reason on the row.
 - A promote is confirmed in a dialog (`promote-confirm`, audit J4-F1). The dialog shows the diff
-  against the ACTIVE schema and says "tenant-wide", and `promote-confirm-confirm` stays
+  against the project's ACTIVE schema and says "this project", and `promote-confirm-confirm` stays
   disabled until the diff has loaded. `AlignmentsPage.promote()` clicks through it and fails
-  at once on `promote-confirm-error`, for example the server's 409 when the draft would
-  remove classes another project's model promoted. Every spec runs in its own tenant with
-  one project, so a spec's first attempt never meets that refusal. A retry can meet it: CI runs
-  `retries: 1`, a retry reuses the spec's tenant, and the first attempt's project keeps every
-  class it promoted until it compiles without it, even one the retry's project promotes too.
-  Label-minted and auto-promoted IRIs usually repeat, so a retry that promotes the same classes
-  passes; one whose promote drops a class the first attempt promoted (fewer sources, or a
-  later step of the spec that removes one) is refused. `promote()` says so when it fails on a
-  retry; the failure to read is the first attempt's.
+  at once on `promote-confirm-error`. Each project has a schema of its own, so another project's
+  promoted classes never refuse a promote, a retry's included.
 - Confirmations are in-app (`ConfirmDialog`, J8-F14). Playwright never auto-dismisses one,
   so a spec that deletes something clicks `<testId>-confirm`.
 
@@ -55,7 +76,8 @@ realm and the seed with that command.
 
 Everything is offset from dev so this runs beside `make all`: Vite 5273,
 backend 8181, Keycloak 8180, lake 8185, freyja 8186, Fuseki 3130, Postgres
-55432 (aran) / 55433 (federated source) / 55434 (lake).
+55432 (aran) / 55433 (federated source) / 55434 (lake). The demo-mode checks
+use Vite 5287 (`ARAN_DEMO_PORT`) and nothing else.
 
 ## Debugging a failure
 
@@ -83,7 +105,7 @@ the block above `EXPECTED`.
 
 `t1-walkthrough.spec.ts` is the exception to all of the above. It uploads
 the files in `demo/seminar/`, not `e2e/data/`, because it performs the docs
-walkthrough (`docs-site/docs/getting-started/walkthrough.md`). It reads the
+walkthrough (`docs-site/docs/start-here/walkthrough.md`). It reads the
 page's own queries, alignment tables and constraints through
 `e2e/data/walkthrough.ts`, and derives its expected rows from the seminar
 files. Editing the page or a seminar file therefore changes that spec's

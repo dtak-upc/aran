@@ -11,7 +11,7 @@ import java.util.UUID;
 /** Maps {@code usage_event}. See V24 for why it is separate from {@code audit_event}. */
 @Entity
 @Table(name = "usage_event")
-public class UsageEventEntity {
+public class UsageEventEntity implements TenantOwned {
 
     @Id
     private UUID id;
@@ -37,11 +37,20 @@ public class UsageEventEntity {
     @Column(name = "byte_count")
     private Long byteCount;
 
+    /** The data product the action read or built (V49, UI Tier C1); null for anything else. */
+    @Column(name = "product_id")
+    private UUID productId;
+
     protected UsageEventEntity() {
     }
 
     public UsageEventEntity(UUID id, UUID tenantId, UUID userId, String kind, Instant occurredAt,
                             Long durationMs, Long rowCount, Long byteCount) {
+        this(id, tenantId, userId, kind, occurredAt, durationMs, rowCount, byteCount, null);
+    }
+
+    public UsageEventEntity(UUID id, UUID tenantId, UUID userId, String kind, Instant occurredAt,
+                            Long durationMs, Long rowCount, Long byteCount, UUID productId) {
         this.id = id;
         this.tenantId = tenantId;
         this.userId = userId;
@@ -50,12 +59,18 @@ public class UsageEventEntity {
         this.durationMs = durationMs;
         this.rowCount = rowCount;
         this.byteCount = byteCount;
+        this.productId = productId;
+    }
+
+    public UUID getProductId() {
+        return productId;
     }
 
     public UUID getId() {
         return id;
     }
 
+    @Override
     public UUID getTenantId() {
         return tenantId;
     }

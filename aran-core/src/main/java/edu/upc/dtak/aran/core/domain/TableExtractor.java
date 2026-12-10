@@ -16,9 +16,6 @@ import org.jspecify.annotations.NullMarked;
 @NullMarked
 public interface TableExtractor {
 
-    /** Parquet bytes and how many rows are in them. */
-    record Extracted(byte[] parquet, long rowCount) {}
-
     /**
      * Extract {@code table} from {@code repository}.
      *
@@ -28,5 +25,5 @@ public interface TableExtractor {
      *         first, and reaching here without doing so is a programming error rather than a
      *         user's mistake
      */
-    Extracted extract(RelationalDatabaseRepository repository, String table, long maxBytes);
+    ParquetExtract extract(RelationalDatabaseRepository repository, String table, long maxBytes);
 }

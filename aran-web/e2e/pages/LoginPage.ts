@@ -10,6 +10,49 @@ import { REALM } from '../stack/specUsers';
 export class LoginPage {
   constructor(private readonly page: Page) {}
 
+  /**
+   * The sign-in page's first-run card (UI Tier C6, audit J1-F20): there only while the server says no
+   * member of an organization has signed in yet. `globalSetup` signs every spec user in before any
+   * spec runs, so on this suite's stack it is never there — which is what `authPolicy()` proves from
+   * the other side.
+   */
+  firstRunCard() {
+    return this.page.getByTestId('login-first-run');
+  }
+
+  /** The "Can't sign in?" disclosure — on every build that is not a demo build. */
+  help() {
+    return this.page.getByTestId('login-help');
+  }
+
+  /**
+   * Lands on the sign-in page and waits for it: `login-submit` is the contract every spec drives,
+   * the heading is what a person reads. Assumes no session in this context.
+   */
+  async expectSignInPage(): Promise<void> {
+    await this.page.goto('/');
+    await expect(this.page.getByTestId('login-submit')).toBeVisible();
+    await expect(this.page.getByRole('heading', { level: 1, name: 'Sign in to Aran.' })).toBeVisible();
+  }
+
+  /**
+   * What `GET /api/auth/policy` — the one anonymous endpoint the page reads — answers right now,
+   * unauthenticated, as the browser's own request context would send it.
+   */
+  async authPolicy(): Promise<{ methods: string[]; requireTls: boolean; firstRunPending: boolean }> {
+    // Anonymous requests are limited per address, and the whole suite is one address: signing
+    // every spec user in asks this route once each, so this read can be the one over the limit.
+    // The server then says when to ask again, and the test asks once more.
+    let response = await this.page.request.get('/api/auth/policy');
+    if (response.status() === 429) {
+      const seconds = Math.min(Number(response.headers()['retry-after']) || 60, 90);
+      await this.page.waitForTimeout(seconds * 1000);
+      response = await this.page.request.get('/api/auth/policy');
+    }
+    expect(response.status(), 'GET /api/auth/policy answers without a credential').toBe(200);
+    return response.json();
+  }
+
   async login(username: string, password: string): Promise<void> {
     await this.page.goto('/');
     // check-sso lands unauthenticated visitors on our own login screen first.

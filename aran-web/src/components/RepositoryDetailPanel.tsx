@@ -1,9 +1,17 @@
-import React, { useState } from 'react';
-import { X, Pencil, Trash2, Database, HardDrive, Folder, Copy, Check, Plug } from 'lucide-react';
-import type { DataRepository, Project } from '@/services/types';
+import React, { useEffect, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { X, Pencil, Trash2, Database, HardDrive, Folder, Copy, Check, Plug, Plus } from 'lucide-react';
+import type { DataRepository, Project, RepositoryType } from '@/services/types';
 import { copyText } from '@/lib/clipboard';
+import { DatasetName } from '@/components/datasets/DatasetName';
 import type { ConnectionStatusView } from '@/lib/connectionStatus';
+import { connectionSummary } from '@/lib/repositoryKinds';
 import { StatusDot } from '@/components/StatusDot';
+import { formatAsOf } from '@/lib/format';
+import { datasetPath } from '@/lib/objectPaths';
+import { useProjectPermissions } from '@/hooks/useProjectPermissions';
+import { ReadOnlyNote } from '@/components/ReadOnlyNote';
+import { readOnlyProps } from '@/lib/projectAccess';
 
 interface RepositoryDetailPanelProps {
   repository: DataRepository;
@@ -12,11 +20,26 @@ interface RepositoryDetailPanelProps {
   onEdit?: (repo: DataRepository) => void;
   onDelete?: (repo: DataRepository) => void;
   datasetCount?: number;
+  /**
+   * Where the count's read stands (review 2 of C7): `updating` keeps the count with "updating…"
+   * beside it, `failed` keeps it with when it was read — or says it could not be read — so a
+   * background re-read never flickers it away and a failed one is never a silent absence.
+   */
+  datasetCountState?: 'settled' | 'updating' | 'failed';
+  /** When the count shown was read (ms), for the failure's "as of". */
+  datasetCountReadAt?: number;
+  /**
+   * Its datasets, each a link to its page (UI Tier C1, J2-F14: the panel said "Registered
+   * datasets 1" and listed none). Omitted, only the count is shown.
+   */
+  datasets?: ReadonlyArray<{ id: string; name: string; displayLabel?: string | null }>;
+  /** The repository's own page, offered as "Open page" when given. */
+  pagePath?: string;
   /** What the last connection test found (J2-F19); omitted, the section is not shown. */
   connection?: ConnectionStatusView;
 }
 
-const typeIcon: Record<string, React.ReactNode> = {
+const typeIcon: Record<RepositoryType, React.ReactNode> = {
   RELATIONAL_DB:   <Database className="w-4 h-4" />,
   OBJECT_STORAGE:  <HardDrive className="w-4 h-4" />,
   FILE_SYSTEM:     <Folder className="w-4 h-4" />,
@@ -24,6 +47,10 @@ const typeIcon: Record<string, React.ReactNode> = {
   ICEBERG_REST:    <HardDrive className="w-4 h-4" />,
 };
 
+/**
+ * The sheet's own words for a kind, not the lists' REPOSITORY_KIND_SHORT: this line says ICEBERG
+ * CATALOG where a list chip says ICEBERG REST, and aligning the two is a copy decision of its own.
+ */
 const typeLabel: Record<string, string> = {
   RELATIONAL_DB:   'Relational DB',
   OBJECT_STORAGE:  'Object Storage',
@@ -31,45 +58,6 @@ const typeLabel: Record<string, string> = {
   SINGER_TAP:      'Singer Tap',
   ICEBERG_REST:    'Iceberg Catalog',
 };
-
-function getConnectionSummary(repo: DataRepository): { label: string; value: string }[] {
-  switch (repo.type) {
-    case 'RELATIONAL_DB':
-      return [
-        { label: 'Engine',   value: repo.engine },
-        { label: 'Host',     value: `${repo.host}:${repo.port}` },
-        { label: 'Database', value: repo.database },
-        ...(repo.schema   ? [{ label: 'Schema',   value: repo.schema }]   : []),
-        ...(repo.username ? [{ label: 'Username', value: repo.username }] : []),
-      ];
-    case 'OBJECT_STORAGE':
-      return [
-        { label: 'Provider', value: repo.provider },
-        { label: 'Bucket',   value: repo.bucketName },
-        ...(repo.endpoint ? [{ label: 'Endpoint', value: repo.endpoint }] : []),
-        ...(repo.region   ? [{ label: 'Region',   value: repo.region }]   : []),
-      ];
-    case 'FILE_SYSTEM':
-      return [{ label: 'Holds', value: 'uploaded files' }];
-    case 'ICEBERG_REST':
-      return [
-        { label: 'Catalog',  value: repo.catalogUri },
-        ...(repo.warehouse ? [{ label: 'Warehouse', value: repo.warehouse }] : []),
-        { label: 'Provider', value: repo.provider },
-        ...(repo.endpoint  ? [{ label: 'Endpoint',  value: repo.endpoint }]  : []),
-        ...(repo.region    ? [{ label: 'Region',    value: repo.region }]    : []),
-      ];
-    case 'SINGER_TAP':
-      // Settings, not a connection string: a tap has no address Aran dials. Secret values
-      // arrive already masked from the server — this panel never decides what to hide.
-      return [
-        { label: 'Tap', value: repo.tapId },
-        ...Object.entries(repo.config ?? {}).map(([key, value]) => ({ label: key, value })),
-      ];
-    default:
-      return [];
-  }
-}
 
 /**
  * One connection value with its copy button. J5-F17's rule: "copied" only when the write
@@ -104,11 +92,50 @@ export const ConnectionDetailRow: React.FC<{
       className="shrink-0 opacity-0 group-hover:opacity-100 focus-visible:opacity-100 text-muted-foreground hover:text-foreground transition-all p-0.5"
     >
       {copied === true
-        ? <Check className="w-3 h-3 text-emerald-400" />
+        ? <Check className="w-3 h-3 text-success" />
         : <Copy className="w-3 h-3" />}
     </button>
   </div>
 );
+
+/**
+ * A repository's connection values, each with its copy button. One outcome shows at a time,
+ * keyed by the row's label, so copying a second value replaces the first one's indicator.
+ */
+export const ConnectionDetails: React.FC<{ repository: DataRepository }> = ({ repository }) => {
+  const [copy, setCopy] = useState<{ label: string; ok: boolean } | null>(null);
+  const timers = useRef(new Set<ReturnType<typeof setTimeout>>());
+
+  useEffect(() => {
+    const pending = timers.current;
+    return () => pending.forEach(clearTimeout);
+  }, []);
+
+  const copyValue = async (label: string, value: string) => {
+    const ok = await copyText(value);
+    setCopy({ label, ok });
+    // A failure stays up longer: it asks the reader to do something.
+    const timer = setTimeout(() => {
+      timers.current.delete(timer);
+      setCopy((c) => (c?.label === label ? null : c));
+    }, ok ? 2000 : 6000);
+    timers.current.add(timer);
+  };
+
+  return (
+    <>
+      {connectionSummary(repository).map(({ label, value }) => (
+        <ConnectionDetailRow
+          key={label}
+          label={label}
+          value={value}
+          copied={copy?.label === label ? copy.ok : null}
+          onCopy={() => void copyValue(label, value)}
+        />
+      ))}
+    </>
+  );
+};
 
 export const RepositoryDetailPanel: React.FC<RepositoryDetailPanelProps> = ({
   repository,
@@ -117,18 +144,14 @@ export const RepositoryDetailPanel: React.FC<RepositoryDetailPanelProps> = ({
   onEdit,
   onDelete,
   datasetCount,
+  datasetCountState = 'settled',
+  datasetCountReadAt,
+  datasets,
+  pagePath,
   connection,
 }) => {
-  const connectionDetails = getConnectionSummary(repository);
-  const [copy, setCopy] = useState<{ label: string; ok: boolean } | null>(null);
-
-  const copyValue = async (label: string, value: string) => {
-    const ok = await copyText(value);
-    setCopy({ label, ok });
-    // A failure stays up longer: it asks the reader to do something.
-    setTimeout(() => setCopy((c) => (c?.label === label ? null : c)), ok ? 2000 : 6000);
-  };
-
+  const { readOnlyReason } = useProjectPermissions(repository.projectId);
+  const readOnly = readOnlyProps(readOnlyReason, 'repo-detail-read-only');
   return (
     <div className="h-full min-h-0 flex flex-col">
       <div className="h-11 flex items-center justify-between px-4 border-b border-border bg-card/60 shrink-0">
@@ -146,16 +169,63 @@ export const RepositoryDetailPanel: React.FC<RepositoryDetailPanelProps> = ({
       </div>
 
       <div className="flex-1 overflow-y-auto p-4 space-y-5">
-        {datasetCount !== undefined && (
-          <div className="flex items-center justify-between rounded-md border border-border/60 bg-muted/10 px-4 py-2.5 font-mono">
-            <span className="text-[9px] uppercase tracking-wider text-muted-foreground">Registered datasets</span>
-            <span className="text-sm font-bold text-foreground tabular-nums">{datasetCount}</span>
+        {(datasetCount !== undefined || datasetCountState === 'failed') && (
+          <div className="rounded-md border border-border/60 bg-muted/10 px-4 py-2.5 font-mono">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[9px] uppercase tracking-wider text-muted-foreground">Registered datasets</span>
+              <span className="ml-auto text-[10px] text-muted-foreground" role="status" data-testid="repo-detail-dataset-count-note">
+                {datasetCountState === 'updating' && datasetCount !== undefined
+                  ? 'updating…'
+                  : datasetCountState === 'failed'
+                    ? datasetCount !== undefined && datasetCountReadAt
+                      ? `couldn’t re-read — as of ${formatAsOf(datasetCountReadAt)}`
+                      : 'couldn’t be read'
+                    : null}
+              </span>
+              <span className="text-sm font-bold text-foreground tabular-nums" data-testid="repo-detail-dataset-count">
+                {datasetCount ?? '—'}
+              </span>
+            </div>
+            {datasets && datasets.length > 0 && (
+              <ul className="mt-2 space-y-1 text-[11px]" data-testid="repo-detail-datasets">
+                {datasets.map((d) => (
+                  <li key={d.id} className="truncate">
+                    <Link to={datasetPath(d.id)} className="text-primary hover:underline"><DatasetName dataset={d} /></Link>
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
+        )}
+        <ReadOnlyNote id="repo-detail-read-only" reason={readOnlyReason} />
+        {/* Add datasets with this repository already chosen (C3, J2-F9). */}
+        {readOnlyReason ? (
+          <button
+            type="button"
+            data-testid="repo-detail-add-datasets"
+            {...readOnly}
+            className="flex w-full h-8 items-center justify-center gap-1.5 rounded-md border border-primary/40 text-[10px] font-mono font-semibold uppercase tracking-wider text-primary disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            <Plus className="w-3 h-3" aria-hidden="true" />
+            Add datasets
+          </button>
+        ) : <Link
+          to={`/datasets?add=${repository.id}`}
+          data-testid="repo-detail-add-datasets"
+          className="flex h-8 items-center justify-center gap-1.5 rounded-md border border-primary/40 text-[10px] font-mono font-semibold uppercase tracking-wider text-primary hover:bg-primary/10 transition-colors"
+        >
+          <Plus className="w-3 h-3" aria-hidden="true" />
+          Add datasets
+        </Link>}
+        {pagePath && (
+          <Link to={pagePath} data-testid="repo-detail-open-page" className="block text-[11px] text-primary hover:underline">
+            Open its page — what its datasets feed, and their history →
+          </Link>
         )}
 
         <div className="flex items-start gap-3">
           <span className="text-primary shrink-0 mt-0.5">
-            {typeIcon[repository.type] ?? <Database className="w-4 h-4" />}
+            {typeIcon[repository.type]}
           </span>
           <div className="min-w-0">
             <h3 className="text-sm font-semibold text-foreground leading-snug truncate">
@@ -208,15 +278,7 @@ export const RepositoryDetailPanel: React.FC<RepositoryDetailPanelProps> = ({
           <span className="text-[9px] font-mono uppercase tracking-wider text-muted-foreground">
             Connection
           </span>
-          {connectionDetails.map(({ label, value }) => (
-            <ConnectionDetailRow
-              key={label}
-              label={label}
-              value={value}
-              copied={copy?.label === label ? copy.ok : null}
-              onCopy={() => void copyValue(label, value)}
-            />
-          ))}
+          <ConnectionDetails repository={repository} />
         </div>
       </div>
 
@@ -225,7 +287,8 @@ export const RepositoryDetailPanel: React.FC<RepositoryDetailPanelProps> = ({
           <button
             type="button"
             onClick={() => onEdit(repository)}
-            className="flex-1 h-8 flex items-center justify-center gap-1.5 text-[10px] font-mono font-semibold uppercase tracking-wider text-foreground/80 hover:text-primary border border-border hover:border-primary/30 rounded-md transition-all cursor-pointer"
+            {...readOnly}
+            className="disabled:opacity-50 disabled:cursor-not-allowed flex-1 h-8 flex items-center justify-center gap-1.5 text-[10px] font-mono font-semibold uppercase tracking-wider text-foreground/80 hover:text-primary border border-border hover:border-primary/30 rounded-md transition-all cursor-pointer"
           >
             <Pencil className="w-3 h-3" />
             Edit
@@ -235,7 +298,8 @@ export const RepositoryDetailPanel: React.FC<RepositoryDetailPanelProps> = ({
           <button
             type="button"
             onClick={() => onDelete(repository)}
-            className="flex-1 h-8 flex items-center justify-center gap-1.5 text-[10px] font-mono font-semibold uppercase tracking-wider text-foreground/80 hover:text-rose-400 border border-border hover:border-rose-500/30 rounded-md transition-all cursor-pointer"
+            {...readOnly}
+            className="disabled:opacity-50 disabled:cursor-not-allowed flex-1 h-8 flex items-center justify-center gap-1.5 text-[10px] font-mono font-semibold uppercase tracking-wider text-foreground/80 hover:text-error border border-border hover:border-error/30 rounded-md transition-all cursor-pointer"
           >
             <Trash2 className="w-3 h-3" />
             Delete
@@ -252,5 +316,3 @@ export const RepositoryDetailPanel: React.FC<RepositoryDetailPanelProps> = ({
     </div>
   );
 };
-
-export default RepositoryDetailPanel;

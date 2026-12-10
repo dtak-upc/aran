@@ -11,7 +11,7 @@ import styles from './index.module.css';
  * The project's front page.
  *
  * Kept short. Every claim on it is one the documentation backs up and links to,
- * and the five capability cards mirror the site's Capabilities section, in the
+ * and the five cards link to the five stage pages of the Use Aran section, in the
  * order data moves through Aran. The source table and the status page carry the
  * limits, so the page does not have to hedge in the hero.
  */
@@ -167,7 +167,7 @@ function Dot({level}: {level: CapabilityLevel}): ReactNode {
   }
   return (
     <svg width="10" height="10" viewBox="0 0 12 12" aria-hidden="true" style={{flexShrink: 0}}>
-      <circle cx="6" cy="6" r="5" fill="none" stroke="var(--aran-border)" strokeWidth="1.5" />
+      <circle cx="6" cy="6" r="5" fill="none" stroke="var(--aran-muted-foreground)" strokeWidth="1.5" />
     </svg>
   );
 }
@@ -175,32 +175,32 @@ function Dot({level}: {level: CapabilityLevel}): ReactNode {
 const CAPABILITIES = [
   {
     title: 'Connect',
-    body: 'Files, PostgreSQL, MySQL, MariaDB, S3-compatible storage, Iceberg REST catalogs and Singer taps. Copy a table or stream into the lake, or read databases and Iceberg tables live.',
-    to: '/docs/capabilities/connect',
+    body: 'Files, PostgreSQL, MySQL, MariaDB, Iceberg REST catalogs and Singer taps. Copy a table or stream into the lake, or read databases and Iceberg tables live. An S3-compatible bucket can be registered and tested; reading from it is not wired yet.',
+    to: '/docs/use/connect',
     icon: <IconDatabase />,
   },
   {
     title: 'Derive and profile',
     body: 'Aran reads each source and generates a schema, an editable SQL wrapper and column statistics. Nobody writes a schema by hand.',
-    to: '/docs/capabilities/derive-and-profile',
+    to: '/docs/use/derive-and-profile',
     icon: <IconProfile />,
   },
   {
     title: 'Align and version',
     body: 'Join proposals come with evidence. You map sources onto one vocabulary stored as a graph, then diff, promote and roll back versions.',
-    to: '/docs/capabilities/align-and-version',
+    to: '/docs/use/align-and-version',
     icon: <IconGraphNodes />,
   },
   {
     title: 'Query',
     body: 'Write OQL against the integrated vocabulary. Calcite plans it with cost estimates from the profiles, and DuckDB runs it.',
-    to: '/docs/capabilities/query',
+    to: '/docs/use/query',
     icon: <IconQuery />,
   },
   {
     title: 'Serve',
     body: 'Save a query as a data product, stored as a snapshot or recomputed on every read. SQL clients read it over JDBC, Iceberg engines through a read-only catalog and AI agents over MCP. Scripts and notebooks run OQL over REST or the Python SDK.',
-    to: '/docs/capabilities/serve',
+    to: '/docs/use/serve',
     icon: <IconServe />,
   },
 ];
@@ -208,7 +208,7 @@ const CAPABILITIES = [
 const REPOSITORIES: RepoRow[] = [
   {
     type: 'Relational databases',
-    href: '/docs/repositories/relational-databases',
+    href: '/docs/reference/source-kinds/relational-databases',
     connect: 'full',
     connectNote: 'JDBC connect',
     browse: 'full',
@@ -218,7 +218,7 @@ const REPOSITORIES: RepoRow[] = [
   },
   {
     type: 'Iceberg REST catalogs',
-    href: '/docs/repositories/iceberg-rest-catalogs',
+    href: '/docs/reference/source-kinds/iceberg-rest-catalogs',
     connect: 'full',
     connectNote: 'protocol hello',
     browse: 'full',
@@ -228,7 +228,7 @@ const REPOSITORIES: RepoRow[] = [
   },
   {
     type: 'Singer taps',
-    href: '/docs/repositories/singer-taps',
+    href: '/docs/reference/source-kinds/singer-taps',
     connect: 'full',
     connectNote: 'tap run',
     browse: 'full',
@@ -237,17 +237,18 @@ const REPOSITORIES: RepoRow[] = [
   },
   {
     type: 'Object storage',
-    href: '/docs/repositories/object-storage',
+    href: '/docs/reference/source-kinds/object-storage',
     connect: 'full',
     connectNote: 'HTTP probe',
     browse: 'none',
   },
   {
     type: 'File uploads',
-    href: '/docs/repositories/file-uploads',
+    href: '/docs/reference/source-kinds/file-uploads',
     connect: 'none',
-    connectNote: 'upload-only',
+    connectNote: 'nothing to test',
     browse: 'none',
+    importNote: 'Upload a file',
   },
 ];
 
@@ -264,9 +265,9 @@ const CONSUMER_NODES = [
   {label: 'AI agents', sub: 'MCP, read-only', top: 274},
 ];
 
-const OQL_SAMPLE = `SELECT IPaper.title, IResearcher.name
-FROM IPaper -[hasAuthor]-> IResearcher
-WHERE IResearcher.affiliation = 'UPC'`;
+const OQL_SAMPLE = `SELECT IPaper.title, IPaper.year, Int_researchers.full_name
+FROM IPaper -[hasAuthor]-> Int_researchers
+WHERE Int_researchers.affiliation = 'UPC'`;
 
 const QUICKSTART = `git clone https://github.com/dtak-upc/aran
 cd aran
@@ -309,7 +310,7 @@ function IntegrationDiagram(): ReactNode {
         ))}
       </div>
       <p className={styles.diagramCaption}>
-        Four kinds of source in, one queryable vocabulary out.
+        Many kinds of source in, one queryable vocabulary out.
       </p>
     </>
   );
@@ -332,10 +333,10 @@ function Hero(): ReactNode {
             vocabulary to query. Self-hosted, with one Docker Compose file.
           </p>
           <div className={styles.actions}>
-            <Link className="button button--primary button--lg" to="/docs/getting-started/quickstart">
+            <Link className="button button--primary button--lg" to="/docs/start-here/install">
               Get started
             </Link>
-            <Link className="button button--secondary button--lg" to="/docs/overview/what-is-aran">
+            <Link className="button button--secondary button--lg" to="/docs/start-here/what-is-aran">
               What is Aran?
             </Link>
             <Link
@@ -361,7 +362,7 @@ function Capabilities(): ReactNode {
         <p className={styles.sectionLead}>
           Each stage feeds the next. The integration is stored as a graph you can query and
           version, so it lives in one place instead of in transformation code.{' '}
-          <Link to="/docs/getting-started/walkthrough">The walkthrough</Link> runs all five on
+          <Link to="/docs/start-here/walkthrough">The walkthrough</Link> runs all five on
           three real datasets.
         </p>
         <div className={styles.grid}>
@@ -419,13 +420,13 @@ function GetStarted(): ReactNode {
             administrator password. To develop Aran, <code>make all</code> starts everything
             from source.
           </p>
-          <Link to="/docs/getting-started/quickstart">Quickstart →</Link>
+          <Link to="/docs/start-here/install">Install →</Link>
         </div>
         <div>
           <CodeBlock language="bash">{QUICKSTART}</CodeBlock>
           <p className={styles.codeCaption}>
             Needs Docker 24 or later with Compose v2. Then open <code>localhost:8080</code> and
-            sign in as <code>alice</code>.
+            sign in as <code>alice</code> with the password from the <code>aran-app</code> log.
           </p>
         </div>
       </div>
@@ -441,7 +442,7 @@ function DataRepositories(): ReactNode {
         <p className={styles.sectionLead}>
           A data repository is a registered connection to a place where data lives. The five
           types differ in what they can do, and{' '}
-          <Link to="/docs/overview/status">the status page</Link> says how far each has been
+          <Link to="/docs/reference/status">the status page</Link> says how far each has been
           tested.
         </p>
         <div className={styles.matrixScroll}>
@@ -491,7 +492,7 @@ function DataRepositories(): ReactNode {
           <span className={styles.matrixLegendItem}>
             <Dot level="none" /> Not supported
           </span>
-          <Link className={styles.matrixFootLink} to="/docs/repositories/">
+          <Link className={styles.matrixFootLink} to="/docs/reference/source-kinds/">
             Full capability reference →
           </Link>
         </div>
@@ -505,7 +506,7 @@ function Closing(): ReactNode {
     <section className={styles.closing}>
       <h2 className={styles.sectionTitle}>Read the documentation</h2>
       <p className={styles.sectionLead} style={{margin: '0 auto 2rem'}}>
-        Start with the quickstart, or read what Aran is and is not for.
+        Start with the install page, or read what Aran is and is not for.
       </p>
       <div className={styles.actions} style={{justifyContent: 'center'}}>
         <Link className="button button--primary button--lg" to="/docs/">

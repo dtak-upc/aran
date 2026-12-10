@@ -1,26 +1,29 @@
 package edu.upc.dtak.aran.operators.queryengine;
 
+import edu.upc.dtak.aran.core.testing.TestProjects;
+
+import static edu.upc.dtak.aran.operators.queryengine.QueryEngineFixtures.TENANT;
+import static edu.upc.dtak.aran.operators.queryengine.QueryEngineFixtures.pinSnapshot;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import edu.upc.dtak.aran.core.domain.ColumnProfile;
-import edu.upc.dtak.aran.core.domain.DataProductRepository;
+import edu.upc.dtak.aran.core.domain.ColumnProfiles;
 import edu.upc.dtak.aran.core.domain.DataRepositoryRepository;
 import edu.upc.dtak.aran.core.domain.Dataset;
 import edu.upc.dtak.aran.core.domain.DatasetRefresh;
 import edu.upc.dtak.aran.core.domain.DatasetRefreshRepository;
 import edu.upc.dtak.aran.core.domain.DatasetRepository;
 import edu.upc.dtak.aran.core.domain.GraphStore;
-import edu.upc.dtak.aran.core.domain.IntegrationModelRepository;
 import edu.upc.dtak.aran.core.domain.LakeClient;
 import edu.upc.dtak.aran.core.domain.RelationalDatabaseRepository;
 import edu.upc.dtak.aran.core.operator.OperatorRequest;
 import edu.upc.dtak.aran.core.operator.OperatorResult;
 import edu.upc.dtak.aran.core.source.RefreshPolicy;
+import edu.upc.dtak.aran.core.testing.ParquetFiles;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -29,7 +32,6 @@ import java.util.Optional;
 import java.util.UUID;
 import org.apache.jena.rdf.model.Model;
 import org.apache.jena.rdf.model.ModelFactory;
-import org.apache.jena.rdf.model.Resource;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -48,7 +50,6 @@ import org.junit.jupiter.api.Test;
 @DisplayName("physical placement — dual-access relational dataset, chosen by cost, gated by policy")
 class RelationalDualAccessPlacementTest {
 
-    private static final String TENANT = "11111111-1111-1111-1111-111111111111";
     private static final String NS = "http://www.essi.upc.edu/DTIM/NextiaDI/";
     private static final String PEOPLE = NS + "integration/People";
     private static final String P_ID = NS + "integration/id";
@@ -64,25 +65,13 @@ class RelationalDualAccessPlacementTest {
     private final LakeClient lake = mock(LakeClient.class);
 
     private QueryEngineOperator operator(PlacementConfig config) {
-        return new QueryEngineOperator(
-                graphStore, catalogOperator, lake, new ObjectMapper(),
-                mock(IntegrationModelRepository.class), datasetRepository, dataRepositoryRepository,
-                new SnapshotCache(lake, "", 0L), mock(DataProductRepository.class),
-                Optional.empty(), WrapperOutputCache.disabled(), config, PlannerConfig.defaults(),
-                Optional.of(refreshRepository));
+        return QueryEngineFixtures.operator().graphStore(graphStore).catalogOperator(catalogOperator).lake(lake)
+                .datasets(datasetRepository).repositories(dataRepositoryRepository).placement(config)
+                .refreshes(refreshRepository).build();
     }
 
     private static ColumnProfile idProfile(long cardinality) {
-        return new ColumnProfile(
-                UUID.randomUUID(), UUID.randomUUID(), "id", 0, "VARCHAR",
-                cardinality, null, 0.0, 0.0,
-                0.0, 0L, 0L, 0.0, 0.0,
-                0.0, 0.0, 0.0, 0.0,
-                0, 0, 0.0,
-                0L, 0, 0, 0.0, 0.0,
-                null, null,
-                false, false,
-                List.of(), List.of());
+        return ColumnProfiles.column("id").cardinality(cardinality).build();
     }
 
     /** 100k-row class over the dual-access dataset; id has NDV 10k for a sharp equality. */
@@ -97,12 +86,7 @@ class RelationalDualAccessPlacementTest {
 
     /** The graph facts snapshotMap reads: a REAL snapshot id — the copy exists. */
     private Model graphWithSnapshot() {
-        Model m = ModelFactory.createDefaultModel();
-        Resource c = m.createResource("http://ex/src/People");
-        c.addProperty(m.createProperty(NS + "datasetId"), DS.toString());
-        c.addProperty(m.createProperty(NS + "snapshotId"), "snap-people-1");
-        c.addProperty(m.createProperty(NS + "format"), "PARQUET");
-        return m;
+        return pinSnapshot(ModelFactory.createDefaultModel(), DS.toString(), "snap-people-1", "PARQUET");
     }
 
     private void wireDualAccess(RefreshPolicy policy, Instant lastRefreshAt) {
@@ -110,7 +94,7 @@ class RelationalDualAccessPlacementTest {
     }
 
     private void wireDualAccess(RefreshPolicy policy, Instant lastRefreshAt, String rowSnapshotId) {
-        when(catalogOperator.getCatalog(any())).thenReturn(peopleCatalog());
+        when(catalogOperator.getCatalog(any(), any())).thenReturn(peopleCatalog());
         when(graphStore.query(any(), any())).thenReturn(graphWithSnapshot());
         when(datasetRepository.findById(any(), eq(DS)))
                 .thenReturn(Optional.of(new Dataset(DS, REPO, "people", "", rowSnapshotId, List.of())));
@@ -131,7 +115,7 @@ class RelationalDualAccessPlacementTest {
     }
 
     private Map<String, String> rewrite(QueryEngineOperator op, String oql) {
-        OperatorResult result = op.execute(new OperatorRequest(
+        OperatorResult result = op.execute(TestProjects.request(
                 TENANT, "rewrite-oql", Map.of("oql", oql)));
         assertThat(result.success()).as(String.valueOf(result.errorMessage())).isTrue();
         return result.data();
@@ -154,6 +138,19 @@ class RelationalDualAccessPlacementTest {
         assertThat(selective.get("placement"))
                 .contains("\"chosen\":\"FEDERATED\"")
                 .contains("live wins on cost");
+    }
+
+    @Test
+    @DisplayName("W-B7: scans carry the access the placement decision chose, flip for flip with the tree")
+    void scansFollowThePlacementDecision() {
+        wireDualAccess(new RefreshPolicy.Every(Duration.ofHours(1)), Instant.now());
+        QueryEngineOperator op = operator(PlacementConfig.defaults());
+
+        assertThat(rewrite(op, "SELECT People.name").get("scans"))
+                .contains("\"datasetId\":\"" + DS + "\"")
+                .contains("\"access\":\"MATERIALIZED\"");
+        assertThat(rewrite(op, "SELECT People.name WHERE People.id = 'k42'").get("scans"))
+                .contains("\"access\":\"FEDERATED\"");
     }
 
     @Test
@@ -208,13 +205,8 @@ class RelationalDualAccessPlacementTest {
         // pin; the pre-placement default (live postgres_scan) would have dialed a database this
         // test does not have — so three rows coming back is proof the override drove execution.
         wireDualAccess(new RefreshPolicy.Every(Duration.ofHours(1)), Instant.now(), "row-snap-2");
-        java.nio.file.Path parquet = java.nio.file.Files.createTempFile("placement-row-snap", ".parquet");
-        java.nio.file.Files.deleteIfExists(parquet);
-        try (java.sql.Connection c = java.sql.DriverManager.getConnection("jdbc:duckdb:");
-             java.sql.Statement st = c.createStatement()) {
-            st.execute("COPY (SELECT * FROM (VALUES ('a','Ada'), ('b','Bob'), ('c','Cy'))"
-                    + " t(id, name)) TO '" + parquet.toAbsolutePath() + "' (FORMAT PARQUET)");
-        }
+        java.nio.file.Path parquet = ParquetFiles.write("placement-row-snap",
+                "SELECT * FROM (VALUES ('a','Ada'), ('b','Bob'), ('c','Cy')) t(id, name)");
         java.util.List<String> fetched = new java.util.concurrent.CopyOnWriteArrayList<>();
         when(lake.downloadSnapshotTo(any(), any(), any())).thenAnswer(inv -> {
             fetched.add(inv.getArgument(1));
@@ -223,7 +215,7 @@ class RelationalDualAccessPlacementTest {
             return "ok";
         });
 
-        OperatorResult result = operator(PlacementConfig.defaults()).execute(new OperatorRequest(
+        OperatorResult result = operator(PlacementConfig.defaults()).execute(TestProjects.request(
                 TENANT, "run-oql", Map.of("oql", "SELECT People.name")));
 
         assertThat(result.success()).as(String.valueOf(result.errorMessage())).isTrue();
@@ -243,13 +235,8 @@ class RelationalDualAccessPlacementTest {
         // audit. Same proof shape as run-oql: the graph pins a different id, so rows coming
         // back means the override drove the resolver.
         wireDualAccess(new RefreshPolicy.Every(Duration.ofHours(1)), Instant.now(), "row-snap-2");
-        java.nio.file.Path parquet = java.nio.file.Files.createTempFile("placement-mat", ".parquet");
-        java.nio.file.Files.deleteIfExists(parquet);
-        try (java.sql.Connection c = java.sql.DriverManager.getConnection("jdbc:duckdb:");
-             java.sql.Statement st = c.createStatement()) {
-            st.execute("COPY (SELECT * FROM (VALUES ('a','Ada'), ('b','Bob'), ('c','Cy'))"
-                    + " t(id, name)) TO '" + parquet.toAbsolutePath() + "' (FORMAT PARQUET)");
-        }
+        java.nio.file.Path parquet = ParquetFiles.write("placement-mat",
+                "SELECT * FROM (VALUES ('a','Ada'), ('b','Bob'), ('c','Cy')) t(id, name)");
         java.util.List<String> fetched = new java.util.concurrent.CopyOnWriteArrayList<>();
         when(lake.downloadSnapshotTo(any(), any(), any())).thenAnswer(inv -> {
             fetched.add(inv.getArgument(1));
@@ -258,12 +245,20 @@ class RelationalDualAccessPlacementTest {
             return "ok";
         });
 
-        OperatorResult result = operator(PlacementConfig.defaults()).execute(new OperatorRequest(
+        OperatorResult result = operator(PlacementConfig.defaults()).execute(TestProjects.request(
                 TENANT, "materialize-oql", Map.of("oql", "SELECT People.name")));
 
         assertThat(result.success()).as(String.valueOf(result.errorMessage())).isTrue();
         assertThat(fetched).containsExactly("row-snap-2");
         assertThat(result.data().get("rowCount")).isEqualTo("3");
+        // The build says what it read (UI Tier D6, J6-F16): the row copy placement chose — not
+        // "the live source" the product's page used to claim of every federated product.
+        assertThat(result.data().get("buildProvenance"))
+                .contains("\"datasetId\":\"" + DS + "\"")
+                .contains("\"read\":\"COPY\"")
+                .contains("\"snapshotId\":\"row-snap-2\"")
+                .contains("snapshot wins on cost")
+                .contains("\"degradation\":\"NONE\"");
         java.nio.file.Files.deleteIfExists(java.nio.file.Path.of(result.data().get("path")));
         java.nio.file.Files.deleteIfExists(parquet);
     }

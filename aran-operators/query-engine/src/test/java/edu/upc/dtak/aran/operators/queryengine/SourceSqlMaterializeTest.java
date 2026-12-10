@@ -1,20 +1,18 @@
 package edu.upc.dtak.aran.operators.queryengine;
 
+import edu.upc.dtak.aran.core.testing.TestProjects;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
-import edu.upc.dtak.aran.core.domain.DataRepositoryRepository;
-import edu.upc.dtak.aran.core.domain.DatasetRepository;
 import edu.upc.dtak.aran.core.domain.GraphStore;
-import edu.upc.dtak.aran.core.domain.IntegrationModelRepository;
 import edu.upc.dtak.aran.core.domain.LakeClient;
 import edu.upc.dtak.aran.core.operator.OperatorRequest;
 import edu.upc.dtak.aran.core.operator.OperatorResult;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
-import org.apache.jena.rdf.model.Model;
 import org.apache.jena.rdf.model.ModelFactory;
-import org.apache.jena.rdf.model.Resource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -26,10 +24,12 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
+import static edu.upc.dtak.aran.operators.queryengine.QueryEngineFixtures.TENANT;
+import static edu.upc.dtak.aran.operators.queryengine.QueryEngineFixtures.pinSnapshot;
+import static edu.upc.dtak.aran.operators.queryengine.QueryEngineFixtures.stubLakeText;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -40,8 +40,6 @@ import static org.mockito.Mockito.when;
  */
 class SourceSqlMaterializeTest {
 
-    private static final String TENANT = "11111111-1111-1111-1111-111111111111";
-    private static final String NX = "http://www.essi.upc.edu/DTIM/NextiaDI/";
     private static final String SRC_CLASS = "http://ex.com/source/ds1/acm";
 
     private final MappingCatalogOperator catalogOperator = mock(MappingCatalogOperator.class);
@@ -50,13 +48,8 @@ class SourceSqlMaterializeTest {
     private final List<Path> cleanup = new ArrayList<>();
 
     private QueryEngineOperator operator() {
-        return new QueryEngineOperator(
-                graphStore, catalogOperator, lake, new ObjectMapper(),
-                mock(IntegrationModelRepository.class),
-                mock(DatasetRepository.class),
-                mock(DataRepositoryRepository.class),
-                new SnapshotCache(lake, "", 0L),
-                mock(edu.upc.dtak.aran.core.domain.DataProductRepository.class));
+        return QueryEngineFixtures.operator().graphStore(graphStore).catalogOperator(catalogOperator).lake(lake)
+                .build();
     }
 
     @AfterEach
@@ -77,25 +70,15 @@ class SourceSqlMaterializeTest {
                                         "http://ex.com/g/year", SRC_CLASS + "/year"),
                                 0L, List.of(), SRC_CLASS)))),
                 List.of(), List.of(), "v1");
-        when(catalogOperator.getCatalog(any(TenantContext.class))).thenReturn(cat);
+        when(catalogOperator.getCatalog(any(TenantContext.class), any())).thenReturn(cat);
 
-        // snapshotMap reads (datasetId, snapshotId, format) triples from the schema graph.
-        Model m = ModelFactory.createDefaultModel();
-        Resource c = m.createResource(SRC_CLASS);
-        m.add(c, m.createProperty(NX + "datasetId"), "ds1");
-        m.add(c, m.createProperty(NX + "snapshotId"), "snap1");
-        m.add(c, m.createProperty(NX + "format"), "json");
-        when(graphStore.query(any(TenantContext.class), anyString())).thenReturn(m);
-
-        when(lake.downloadSnapshotTo(any(), eq("snap1"), any(Path.class))).thenAnswer(inv -> {
-            Path target = inv.getArgument(2);
-            Files.writeString(target, "{\"title\":\"a\",\"year\":2001}\n{\"title\":\"b\",\"year\":2002}\n");
-            return target.toAbsolutePath().toString();
-        });
+        when(graphStore.query(any(TenantContext.class), anyString()))
+                .thenReturn(pinSnapshot(ModelFactory.createDefaultModel(), "ds1", "snap1", "json"));
+        stubLakeText(lake, "snap1", "{\"title\":\"a\",\"year\":2001}\n{\"title\":\"b\",\"year\":2002}\n");
     }
 
     private OperatorResult execute(String sql) {
-        return operator().execute(new OperatorRequest(TENANT, null, "materialize-source-sql",
+        return operator().execute(TestProjects.request(TENANT, null, "materialize-source-sql",
                 Map.of("sql", sql)));
     }
 
@@ -124,6 +107,55 @@ class SourceSqlMaterializeTest {
     }
 
     @Test
+    @DisplayName("a statement ending in a line comment materializes: the comment cannot reach the server's COPY target")
+    void trailingLineCommentMaterializes() throws Exception {
+        wireCatalogAndSnapshot();
+
+        OperatorResult result = execute("SELECT title, year FROM acm -- note");
+
+        assertThat(result.success()).as(String.valueOf(result.errorMessage())).isTrue();
+        Path parquet = Path.of(result.data().get("path"));
+        cleanup.add(parquet);
+        assertThat(result.data().get("rowCount")).isEqualTo("2");
+    }
+
+    @Test
+    @DisplayName("a runaway statement is stopped at the export ceiling with the error an interactive timeout gets")
+    void runawayStatementIsStopped() throws Exception {
+        wireCatalogAndSnapshot();
+        QueryEngineOperator operator = operator();
+        operator.setExportTimeout(java.time.Duration.ofSeconds(1));
+
+        long started = System.currentTimeMillis();
+        OperatorResult result = operator.execute(TestProjects.request(TENANT, null,
+                "materialize-source-sql", Map.of("sql", "SELECT count(*) AS n FROM generate_series(1, 2000000000) a, generate_series(1, 2000000000) b")));
+
+        assertThat(System.currentTimeMillis() - started).isLessThan(30_000L);
+        assertThat(result.success()).isFalse();
+        // QUERY_ENGINE_ERROR, as for an interactive query that hits its ceiling — not INVALID_SQL,
+        // which would tell the client its statement was wrong.
+        assertThat(result.errorCode()).isEqualTo("QUERY_ENGINE_ERROR");
+        assertThat(result.errorMessage()).contains("took longer than 1 second");
+    }
+
+    @Test
+    @DisplayName("an error that spells 'interrupt' keeps its own message and code: only the ceiling makes a timeout")
+    void anErrorNamingInterruptIsNotATimeout() throws Exception {
+        wireCatalogAndSnapshot();
+
+        OperatorResult missingColumn = execute("SELECT interrupt_flag FROM acm");
+        OperatorResult dirtyCell = execute("SELECT CAST('interrupted' AS INTEGER) AS n FROM acm");
+
+        for (OperatorResult result : List.of(missingColumn, dirtyCell)) {
+            assertThat(result.success()).isFalse();
+            assertThat(result.errorCode()).isEqualTo("INVALID_SQL");
+            assertThat(result.errorMessage()).doesNotContain("took longer than");
+        }
+        assertThat(missingColumn.errorMessage()).contains("interrupt_flag");
+        assertThat(dirtyCell.errorMessage()).contains("interrupted");
+    }
+
+    @Test
     @DisplayName("a forbidden function is rejected before anything is prepared")
     void guardShortCircuits() {
         // No catalog stubbing: reaching the catalog would NPE, so a clean INVALID_SQL proves
@@ -136,12 +168,33 @@ class SourceSqlMaterializeTest {
     }
 
     @Test
+    @DisplayName("client SQL cannot close the COPY wrap and write a file into a directory its lockdown allows")
+    void cannotCloseTheCopyWrapAndChooseTheFile(@TempDir Path cacheDir) throws Exception {
+        wireCatalogAndSnapshot();
+        SnapshotCache snapshots = new SnapshotCache(lake, cacheDir.toString(), 100_000_000L);
+        QueryEngineOperator operator = QueryEngineFixtures.operator().graphStore(graphStore)
+                .catalogOperator(catalogOperator).lake(lake).snapshots(snapshots).build();
+        // The tenant's snapshot cache is on the allowlist, so a file planted there would be
+        // served to the tenant's later queries as a cached snapshot.
+        Path planted = snapshots.tenantRoot(java.util.UUID.fromString(TENANT)).orElseThrow()
+                .resolve("planted.csv");
+
+        OperatorResult result = operator.execute(TestProjects.request(TENANT, null,
+                "materialize-source-sql", Map.of("sql", "SELECT title FROM acm) TO '"
+                        + planted.toAbsolutePath() + "' (FORMAT CSV) --")));
+
+        assertThat(planted).doesNotExist();
+        assertThat(result.success()).isFalse();
+        assertThat(result.errorCode()).isEqualTo("INVALID_SQL");
+    }
+
+    @Test
     @DisplayName("the catalog payload carries each source's sources-tier table and column names")
     void catalogPayloadCarriesSourceNames() throws Exception {
         wireCatalogAndSnapshot();
 
         OperatorResult result = operator().execute(
-                new OperatorRequest(TENANT, null, "catalog", Map.of()));
+                TestProjects.request(TENANT, null, "catalog", Map.of()));
 
         assertThat(result.success()).as(String.valueOf(result.errorMessage())).isTrue();
         com.fasterxml.jackson.databind.JsonNode payload =

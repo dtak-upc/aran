@@ -1,5 +1,10 @@
 package edu.upc.dtak.aran.operators.queryengine;
 
+import edu.upc.dtak.aran.core.testing.TestProjects;
+
+import static edu.upc.dtak.aran.operators.queryengine.QueryEngineFixtures.TENANT;
+import static edu.upc.dtak.aran.operators.queryengine.QueryEngineFixtures.pinSnapshot;
+import static edu.upc.dtak.aran.operators.queryengine.QueryEngineFixtures.stubLakeParquet;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -9,29 +14,22 @@ import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import edu.upc.dtak.aran.core.domain.DataProductRepository;
 import edu.upc.dtak.aran.core.domain.DataRepository;
 import edu.upc.dtak.aran.core.domain.DataRepositoryRepository;
 import edu.upc.dtak.aran.core.domain.Dataset;
 import edu.upc.dtak.aran.core.domain.DatasetRepository;
 import edu.upc.dtak.aran.core.domain.GraphStore;
-import edu.upc.dtak.aran.core.domain.IntegrationModelRepository;
 import edu.upc.dtak.aran.core.domain.LakeClient;
 import edu.upc.dtak.aran.core.domain.ObjectStorageRepository;
 import edu.upc.dtak.aran.core.operator.OperatorRequest;
 import edu.upc.dtak.aran.core.operator.OperatorResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.sql.Connection;
-import java.sql.DriverManager;
-import java.sql.Statement;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
-import org.apache.jena.rdf.model.Model;
 import org.apache.jena.rdf.model.ModelFactory;
-import org.apache.jena.rdf.model.Resource;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -52,7 +50,6 @@ import org.junit.jupiter.api.Test;
 @DisplayName("Product reads: run-oql honours limit, materialize-oql reports its schema version")
 class ProductReadContractTest {
 
-    private static final String TENANT = "11111111-1111-1111-1111-111111111111";
     private static final String NS = "http://www.essi.upc.edu/DTIM/NextiaDI/";
     private static final String PEOPLE = NS + "integration/People";
     private static final String P_ID = NS + "integration/id";
@@ -75,15 +72,10 @@ class ProductReadContractTest {
         MappingCatalog cat = new MappingCatalog(
                 Map.of(PEOPLE, new MappingCatalog.IntegratedClass(PEOPLE, List.of(sv))),
                 List.of(), List.of(), ACTIVE_VERSION);
-        when(catalogOperator.getCatalog(any())).thenReturn(cat);
+        when(catalogOperator.getCatalog(any(), any())).thenReturn(cat);
 
-        Model g = ModelFactory.createDefaultModel();
-        Resource c = g.createResource("urn:src:People");
-        g.add(c, g.createProperty(NS + "datasetId"), DS.toString());
-        g.add(c, g.createProperty(NS + "snapshotId"), SNAPSHOT_ID);
-        g.add(c, g.createProperty(NS + "format"), "PARQUET");
-        g.add(c, g.createProperty(NS + "iterator"), "people.parquet");
-        when(graphStore.query(any(), anyString())).thenReturn(g);
+        when(graphStore.query(any(), anyString())).thenReturn(pinSnapshot(ModelFactory.createDefaultModel(),
+                DS.toString(), SNAPSHOT_ID, "PARQUET", "people.parquet"));
 
         when(datasetRepository.findById(any(), eq(DS)))
                 .thenReturn(Optional.of(new Dataset(DS, REPO, "People", "", SNAPSHOT_ID)));
@@ -91,25 +83,15 @@ class ProductReadContractTest {
                 "lake", "", "MINIO", "http://127.0.0.1:1", "bucket", "AKID", "SEKRET", "us-east-1");
         when(dataRepositoryRepository.findById(any(), eq(REPO))).thenReturn(Optional.of(repo));
 
-        when(lake.downloadSnapshotTo(any(), eq(SNAPSHOT_ID), any())).thenAnswer(inv -> {
-            Path target = inv.getArgument(2);
-            Files.deleteIfExists(target);
-            try (Connection conn = DriverManager.getConnection("jdbc:duckdb:");
-                 Statement s = conn.createStatement()) {
-                s.execute("COPY (SELECT * FROM (VALUES (1, 'ada'), (2, 'bea'), (3, 'cy'), (4, 'dot'), (5, 'eve'))"
-                        + " AS t(id, name)) TO '" + target.toAbsolutePath() + "' (FORMAT parquet)");
-            }
-            return "application/vnd.apache.parquet";
-        });
+        stubLakeParquet(lake, SNAPSHOT_ID,
+                "SELECT * FROM (VALUES (1, 'ada'), (2, 'bea'), (3, 'cy'), (4, 'dot'), (5, 'eve')) AS t(id, name)");
 
-        return new QueryEngineOperator(
-                graphStore, catalogOperator, lake, mapper,
-                mock(IntegrationModelRepository.class), datasetRepository, dataRepositoryRepository,
-                new SnapshotCache(lake, "", 0L), mock(DataProductRepository.class));
+        return QueryEngineFixtures.operator().graphStore(graphStore).catalogOperator(catalogOperator).lake(lake)
+                .mapper(mapper).datasets(datasetRepository).repositories(dataRepositoryRepository).build();
     }
 
     private JsonNode runOql(Map<String, String> params) throws Exception {
-        OperatorResult result = operator().execute(new OperatorRequest(TENANT, null, "run-oql", params));
+        OperatorResult result = operator().execute(TestProjects.request(TENANT, null, "run-oql", params));
         assertThat(result.success()).as(String.valueOf(result.errorMessage())).isTrue();
         return mapper.readTree(result.data().get("result"));
     }
@@ -149,7 +131,7 @@ class ProductReadContractTest {
         assertThat(runOql(Map.of("oql", "SELECT People.name FROM People", "limit", "50000"))
                 .get("pageSize").asInt()).isEqualTo(1000);
 
-        OperatorResult bad = operator().execute(new OperatorRequest(TENANT, null, "run-oql",
+        OperatorResult bad = operator().execute(TestProjects.request(TENANT, null, "run-oql",
                 Map.of("oql", "SELECT People.name FROM People", "limit", "lots")));
         assertThat(bad.success()).isFalse();
         assertThat(bad.errorCode()).isEqualTo("INVALID_LIMIT");
@@ -158,7 +140,7 @@ class ProductReadContractTest {
     @Test
     @DisplayName("materialize-oql reports the schema version it planned against (UI-OD12)")
     void materializeReportsItsSchemaVersion() throws Exception {
-        OperatorResult result = operator().execute(new OperatorRequest(TENANT, null, "materialize-oql",
+        OperatorResult result = operator().execute(TestProjects.request(TENANT, null, "materialize-oql",
                 Map.of("oql", "SELECT People.name FROM People")));
 
         assertThat(result.success()).as(String.valueOf(result.errorMessage())).isTrue();

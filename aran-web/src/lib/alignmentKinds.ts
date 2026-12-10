@@ -1,7 +1,8 @@
 import type { MappingKind } from '@/services/types';
 
-const CLASS_TYPES = new Set(['class', 'integrated']);
-const PROPERTY_TYPES = new Set(['datatype', 'object']);
+/** The schema-graph node types that align as a class, and those that align as a property. */
+export const CLASS_TYPES: ReadonlySet<string> = new Set(['class', 'integrated']);
+export const PROPERTY_TYPES: ReadonlySet<string> = new Set(['datatype', 'object']);
 
 /**
  * The alignment kinds a pair of graph nodes admits, by node type, with the reason when none does.

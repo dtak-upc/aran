@@ -3,9 +3,11 @@ package edu.upc.dtak.aran.app.security;
 import edu.upc.dtak.aran.core.domain.TenantRepository;
 import edu.upc.dtak.aran.core.domain.UserRepository;
 import edu.upc.dtak.aran.core.service.ApiTokenService;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.web.servlet.HandlerExceptionResolver;
 
 /**
  * Wiring for {@link ApiTokenAuthenticationFilter}.
@@ -21,8 +23,9 @@ public class ApiTokenSecurityConfiguration {
 
     @Bean
     ApiTokenAuthenticationFilter apiTokenAuthenticationFilter(
-            ApiTokenService tokens, UserRepository users, TenantRepository tenants) {
-        return new ApiTokenAuthenticationFilter(tokens, users, tenants);
+            ApiTokenService tokens, UserRepository users, TenantRepository tenants,
+            @Qualifier("handlerExceptionResolver") HandlerExceptionResolver exceptionResolver) {
+        return new ApiTokenAuthenticationFilter(tokens, users, tenants, exceptionResolver);
     }
 
     @Bean

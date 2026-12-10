@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import type { ComponentProps } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { MemoryRouter } from 'react-router-dom'
 import { DatasetWrapperTab } from './DatasetWrapperTab'
 import { wrapperSeedSelection } from './types'
 import type { ModelSource } from '../../services/types'
@@ -45,11 +46,18 @@ function render(sources: ModelSource[], opts: Partial<TabProps> = {}): string {
       wrapperSeeded={opts.wrapperSeeded}
       setWrapperText={noop}
       wrapperPreviewLoading={false}
-      wrapperPreviewData={null}
+      wrapperPreviewData={opts.wrapperPreviewData ?? null}
       onPreviewWrapper={noop}
       onSaveWrapper={noop}
     />,
   )
+}
+
+/** The badge's own markup, so its colour classes are not confused with the rest of the tab's. */
+function badgeOf(html: string): string {
+  const match = html.match(/<span[^>]*data-testid="dataset-wrapper-expansion-badge"[\s\S]*?<\/span>[^<]*<\/span>/)
+  if (!match) throw new Error('no expansion badge rendered')
+  return match[0]
 }
 
 describe('DatasetWrapperTab expansion badge', () => {
@@ -67,13 +75,51 @@ describe('DatasetWrapperTab expansion badge', () => {
     expect(html).toContain('title="uses a window function"')
   })
 
-  it('reads an explicitly-unverified wrapper as opaque, not blank', () => {
+  it('reads an explicitly-unverified wrapper as not checked yet, in neutral colours, not blank', () => {
     // status/reason both null is the server's own "seeded, never edited" verdict
-    // (ModelSource's javadoc) — it must read as opaque, the same default the query
-    // engine applies, not as an empty badge that looks like a rendering bug.
+    // (ModelSource's javadoc) — not an empty badge that looks like a rendering bug, and not a
+    // warning either: nothing is wrong with the SQL.
     const html = render([source({ expansionStatus: null, expansionReason: null })])
 
-    expect(html).toContain('Opaque — not yet verified')
+    expect(badgeOf(html)).toContain('>Not checked yet</span>')
+    expect(badgeOf(html)).toContain('title="Checked at the next rebuild, once this dataset is in the active schema."')
+    expect(badgeOf(html)).toContain('text-muted-foreground')
+    expect(badgeOf(html)).not.toContain('warning')
+    expect(html).not.toContain('Opaque')
+  })
+
+  it('reads a check that could not run as not checked yet, without the dataset id the reason carries', () => {
+    // What the server stores when the dataset is not in the active schema yet: every wrapper
+    // right after enrolment and the first rebuild. It says nothing about the SQL.
+    const reason = "verify unavailable: no source view found for dataset '9275b5e5-0000-4000-8000-000000000000' and class 'https://example.org/onto#Paper' in the active schema."
+    const html = render([source({ expansionStatus: 'OPAQUE', expansionReason: reason })])
+
+    expect(badgeOf(html)).toContain('>Not checked yet</span>')
+    expect(badgeOf(html)).toContain('text-muted-foreground')
+    expect(badgeOf(html)).not.toContain('warning')
+    expect(html).not.toContain('9275b5e5')
+    expect(html).not.toContain('Opaque')
+  })
+
+  it('names the cause when the check could not run for a reason other than the active schema', () => {
+    // "verify unavailable" is also what the server writes when the lake or the source cannot be
+    // reached: the badge stays neutral, but its title says why, not "once this dataset is in the
+    // active schema".
+    const html = render([source({ expansionStatus: 'OPAQUE', expansionReason: 'verify unavailable: Connection refused' })])
+
+    expect(badgeOf(html)).toContain('>Not checked yet</span>')
+    expect(badgeOf(html)).toContain('title="The check could not run: Connection refused. It is retried at the next rebuild."')
+    expect(badgeOf(html)).not.toContain('active schema')
+    expect(html).not.toContain('Opaque')
+  })
+
+  it('keeps a stale verdict that could not be re-checked an opaque warning', () => {
+    // An Optimizable wrapper a rebuild could not re-verify lost its verdict: that is news.
+    const reason = 'stale: could not re-verify — verify unavailable: lake unreachable'
+    const html = render([source({ expansionStatus: 'OPAQUE', expansionReason: reason })])
+
+    expect(badgeOf(html)).toContain(`Opaque — ${reason}`)
+    expect(badgeOf(html)).toContain('text-warning')
   })
 
   it('treats a source with no verdict fields at all the same as an explicit null', () => {
@@ -89,7 +135,7 @@ describe('DatasetWrapperTab expansion badge', () => {
     }
     const html = render([legacySource])
 
-    expect(html).toContain('Opaque — not yet verified')
+    expect(badgeOf(html)).toContain('>Not checked yet</span>')
   })
 
   it('truncates a long reason on the badge but keeps the full text in the tooltip', () => {
@@ -114,6 +160,43 @@ describe('DatasetWrapperTab expansion badge', () => {
  * a DECIMAL/TIMESTAMP column. v32's spec pins the badge text itself, so the scope goes in a line
  * of its own beside it rather than into the badge.
  */
+/** What Validate says Save would store, rendered from a dry-run check result. */
+function validated(expansionStatus: 'EXPANDED' | 'OPAQUE' | null, expansionReason: string | null): string {
+  const html = render([source({ expansionStatus, expansionReason })], {
+    wrapperValidation: {
+      check: { saves: true, refusals: [], expansionStatus, expansionReason },
+      checkError: null,
+      previewError: null,
+    },
+  })
+  const match = html.match(/<p[^>]*data-testid="dataset-wrapper-check-ok"[^>]*>([\s\S]*?)<\/p>/)
+  if (!match) throw new Error('no check line rendered')
+  return match[1].replace(/<!-- -->/g, '')
+}
+
+describe('DatasetWrapperTab — what Validate says Save would store agrees with the badge', () => {
+  it('says a wrapper outside the active schema is checked at the next rebuild, not Opaque, and shows no dataset id', () => {
+    const line = validated('OPAQUE', "verify unavailable: no source view found for dataset '9275b5e5-0000-4000-8000-000000000000' and class 'https://example.org/onto#Paper' in the active schema.")
+
+    expect(line).toBe('Save would accept it. It is checked for optimization at the next rebuild, once this dataset is in the active schema.')
+  })
+
+  it('says the same with no verdict at all', () => {
+    expect(validated(null, null))
+      .toBe('Save would accept it. It is checked for optimization at the next rebuild, once this dataset is in the active schema.')
+  })
+
+  it('names the cause when the check could not run for another reason', () => {
+    expect(validated('OPAQUE', 'verify unavailable: Connection refused'))
+      .toBe('Save would accept it. The check for optimization could not run: Connection refused. It is retried at the next rebuild.')
+  })
+
+  it('still says Opaque, with the reason, for a wrapper that was checked', () => {
+    expect(validated('OPAQUE', 'uses a window function'))
+      .toBe('Save would accept it — and mark it Opaque: uses a window function')
+  })
+})
+
 describe('DatasetWrapperTab — what "Optimizable" does not promise (J4-F12)', () => {
   it('scopes a verified badge with the two cases the planner still runs as written', () => {
     const html = render([source({ expansionStatus: 'EXPANDED' })])
@@ -192,17 +275,17 @@ describe('DatasetWrapperTab e2e selector contract', () => {
 /**
  * V49 — the editor's seed key.
  *
- * `DatasetsListView` re-seeds the wrapper textarea from the model only when this value changes.
- * The code it replaces keyed that effect on the `modelSources` array, which `loadModelForDataset`
- * re-allocates on every call, so a model reload landing mid-edit replaced the typed SQL and
- * Validate & Preview then sent the STORED wrapper — watched live on the e2e stack, POST body and
- * server log both.
+ * The model session (`modelSession.ts`, `seeded()`) re-seeds the wrapper editor from the model
+ * only when this value changes. The code it replaces keyed seeding on the `modelSources` array,
+ * which every model read re-allocates, so a model reload landing mid-edit replaced the typed SQL
+ * and Validate & Preview then sent the STORED wrapper — watched live on the e2e stack, POST body
+ * and server log both.
  *
  * What these assertions pin is the property the guard rests on: **the key does not move when only
- * the model is re-fetched.** They cannot pin the effect itself — this project has no jsdom, so no
- * test here can mount a component and type into it. `a1-single-csv.spec.ts` ("a wrapper query
- * filters the bootstrapped source") is the pin for the end-to-end behaviour, and it is the test
- * that was red.
+ * the model is re-fetched.** The seeding itself is pinned in `modelSession.test.ts` ("never
+ * re-seeds the editor for a re-read of the same selection"), and `a1-single-csv.spec.ts` ("a
+ * wrapper query filters the bootstrapped source") is the pin for the end-to-end behaviour, and it
+ * is the test that was red.
  */
 describe('wrapperSeedSelection', () => {
   it('is stable across a model reload of the same dataset and class', () => {
@@ -327,6 +410,38 @@ describe('DatasetWrapperTab while a save is in flight', () => {
     expect(html).not.toContain('Check again')
   })
 
+  // A saved wrapper is not what queries read yet: the row says so and links to the step that is.
+  it('a saved wrapper links to the rebuild that makes queries use it', () => {
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <DatasetWrapperTab
+          projectId="p1"
+          modelLoading={false}
+          modelSources={[source()]}
+          onEnrollDataset={noop}
+          selectedWrapperClass={source().classIri}
+          setSelectedWrapperClass={noop}
+          wrapperText={source().wrapperSql ?? ''}
+          setWrapperText={noop}
+          wrapperPreviewLoading={false}
+          wrapperPreviewData={null}
+          onPreviewWrapper={noop}
+          onSaveWrapper={noop}
+          saveCheck={{ kind: 'saved', message: 'Wrapper saved. Queries use it after the next rebuild and promote.' }}
+        />
+      </MemoryRouter>,
+    )
+    expect(html).toContain('Wrapper saved. Queries use it after the next rebuild and promote.')
+    const link = html.match(/<a[^>]*data-testid="dataset-wrapper-rebuild-link"[^>]*>[^<]*<\/a>/)?.[0] ?? ''
+    expect(link).toContain('href="/alignments?stage=compile"')
+    expect(link).toContain('>Rebuild the schema</a>')
+  })
+
+  it('a check that is not settled offers no rebuild link', () => {
+    const html = render([source()], { saveCheck: { kind: 'not-yet', message: 'Not stored yet' }, onCheckSave: noop })
+    expect(html).not.toContain('dataset-wrapper-rebuild-link')
+  })
+
   it('turns the enrol button busy while an enrol is in flight, without taking focus from it', () => {
     const html = render([], { enrolling: true })
     const enrol = button(html, 'dataset-enrol')
@@ -390,5 +505,16 @@ describe('DatasetWrapperTab when the model could not be read', () => {
     expect(html).toContain('dataset-wrapper-model-error')
     expect(html).toMatch(/role="status" data-testid="dataset-wrapper-status"[^>]*><span data-testid="dataset-wrapper-save-check" data-kind="unknown">The page stopped waiting for this save/)
     expect(html).toContain('data-testid="dataset-wrapper-check-again"')
+  })
+})
+
+// A preview column aliased to a property IRI is read by its property name; the IRI, which the
+// wrapper's SQL must keep, stays on the heading for whoever needs it.
+describe('the wrapper preview', () => {
+  it('heads a column aliased to a property IRI by the property name, keeping the IRI on it', () => {
+    const iri = 'http://www.essi.upc.edu/DTIM/NextiaDI/source/ds-1/acm/title'
+    const html = render([source()], { wrapperPreviewData: { headers: [iri, 'year'], rows: [['A paper', 2024]] } })
+    expect(html).toMatch(new RegExp(`<th[^>]*data-column="${iri}"[^>]*title="${iri}"[^>]*>title</th>`))
+    expect(html).toMatch(/<th[^>]*data-column="year"[^>]*>year<\/th>/)
   })
 })

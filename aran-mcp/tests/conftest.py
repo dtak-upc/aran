@@ -39,6 +39,8 @@ def product(
     row_count: int | None = 42,
     materialized_at: str | None = "2026-08-01T10:00:00Z",
     oql: str = "FIND Paper.title, Paper.year",
+    access_mode: str = "MATERIALIZED",
+    has_snapshot: bool | None = None,
 ) -> dict[str, Any]:
     """A DataProductDto as the backend shapes it."""
     return {
@@ -48,14 +50,22 @@ def product(
         "description": f"{name} description",
         "oql": oql,
         "schemaVersionId": SCHEMA_VERSION_ID,
+        "accessMode": access_mode,
         "status": status,
-        "snapshotId": None if status in {"DRAFT", "MATERIALIZING"} else "snap-1",
+        "snapshotId": "snap-1" if _has_snapshot(status, access_mode, has_snapshot) else None,
         "rowCount": row_count,
         "materializedAt": materialized_at,
         "lastError": None,
         "createdBy": None,
         "createdAt": "2026-07-01T09:00:00Z",
     }
+
+
+def _has_snapshot(status: str, access_mode: str, has_snapshot: bool | None) -> bool:
+    """A first build and a virtual product have no snapshot; say otherwise with ``has_snapshot``."""
+    if has_snapshot is not None:
+        return has_snapshot
+    return access_mode == "MATERIALIZED" and status not in {"DRAFT", "MATERIALIZING"}
 
 
 def preview_payload(rows: int = 3) -> dict[str, Any]:
@@ -75,6 +85,17 @@ DEFAULT_PRODUCTS: list[dict[str, Any]] = [
             row_count=None, materialized_at=None),
     product("prod-mat", "materializing_papers", status="MATERIALIZING",
             row_count=None, materialized_at=None),
+    # A second build under way, and a refresh that failed: the previous build is still served.
+    product("prod-refreshing", "refreshing_papers", status="MATERIALIZING", has_snapshot=True,
+            materialized_at="2026-07-20T10:00:00Z"),
+    product("prod-failed", "failed_refresh_papers", status="FAILED", has_snapshot=True,
+            materialized_at="2026-07-21T10:00:00Z"),
+    product("prod-never-built", "never_built_papers", status="FAILED", has_snapshot=False,
+            row_count=None, materialized_at=None),
+    product("prod-virtual", "virtual_papers", access_mode="VIRTUAL",
+            row_count=None, materialized_at=None),
+    product("prod-virtual-broken", "broken_virtual_papers", status="FAILED",
+            access_mode="VIRTUAL", row_count=None, materialized_at=None),
 ]
 
 
@@ -94,6 +115,9 @@ class _Handler(BaseHTTPRequestHandler):
             return self._json(self.server.products_by_project.get(project_id, []))
 
         if path.endswith("/preview"):
+            if self.server.preview_refusal is not None:
+                refusal = self.server.preview_refusal
+                return self._json(refusal, status=refusal.get("status", 422))
             limit = int(query.get("limit", ["0"])[0])
             self.server.observed_limits.append(limit)
             # ignores_limit: an Aran whose VIRTUAL read dropped `limit` and served its whole
@@ -152,6 +176,9 @@ class StubAran(ThreadingHTTPServer):
         self.observed_limits: list[int] = []
         self.available_rows = 100
         self.ignores_limit = False
+        # A problem-detail body answered to every preview with its own status (422: the engine
+        # refusing the product's query, as Aran answers it).
+        self.preview_refusal: dict[str, Any] | None = None
         self.projects: list[dict[str, Any]] = [
             {"id": PROJECT_ID, "name": "Research", "tenantId": "t", "description": ""},
         ]

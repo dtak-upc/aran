@@ -7,6 +7,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.UUID;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -73,5 +74,21 @@ class RelationalDatabaseRepositoryTest {
     })
     void acceptsOrdinaryDatabases(String database) {
         assertThatCode(() -> repo("db.internal", database)).doesNotThrowAnyException();
+    }
+
+    @org.junit.jupiter.api.Test
+    @DisplayName("toString does not contain the password, and keeps the fields that identify the source")
+    void toStringRedactsThePassword() {
+        RelationalDatabaseRepository repo = new RelationalDatabaseRepository(
+                UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),
+                "src", "desc", "POSTGRESQL", "db.internal", 5432, "sales",
+                "reader", "PW-SENTINEL-VALUE", "public", false);
+
+        assertThat(repo.toString())
+                .doesNotContain("PW-SENTINEL-VALUE")
+                .contains("password=***")
+                .contains("db.internal")
+                .contains("sales")
+                .contains("reader");
     }
 }

@@ -38,8 +38,7 @@ exception unredacted:
 * a failing ``CREATE SECRET`` surfaces only its index and keyword;
 * every other failure (another setup statement, the view binding, a
   profiling query) surfaces its first line through ``_redact``, which
-  replaces the expression's own conninfo, in either spelling, outright and
-  then masks any libpq ``password=`` value, quoted or bare;
+  masks any libpq ``password=`` value — quoted, escaped or bare;
 * no ``ScanQueryError`` chains DuckDB's exception (``from None``), so a
   ``logger.exception`` further up cannot print the raw text from the cause.
 
@@ -66,17 +65,12 @@ from __future__ import annotations
 
 import re
 import threading
-from collections.abc import Mapping
-from typing import Any
 
 import duckdb
 
 from freyja.executors import duckdb_session
-from freyja.executors.binding import (
-    reject_colliding_columns,
-    resolve_wrapper_sql,
-    substitute_wrapper,
-)
+from freyja.executors._bound import WrapperBoundExecutor
+from freyja.executors.binding import resolve_wrapper_sql
 
 
 class FederatedScanRejected(ValueError):
@@ -107,10 +101,12 @@ _SCAN_SHAPE = re.compile(
     re.IGNORECASE,
 )
 
-# read_* functions can address the local filesystem; a federated read is by
-# definition remote, so their first argument must be a remote-URL literal.
+# Every allowed function can address the local filesystem (iceberg_scan reads
+# its metadata, manifests and data files the way read_* does); a federated
+# read is by definition remote, so the first argument must be a remote-URL
+# literal. The lockdown below runs only after setup, so this is the fence.
 _REMOTE_READ_SHAPE = re.compile(
-    r"^\s*read_\w+\s*\(\s*'(s3://|s3a://|https?://)",
+    r"^\s*\w+\s*\(\s*'(s3://|s3a://|https?://)",
     re.IGNORECASE,
 )
 
@@ -130,8 +126,10 @@ _SETUP_SHAPE = re.compile(
 # PostgresEngine emit it (Java's FederatedScanExpressionTest pins the same
 # strings). An ATTACH runs BEFORE the local-filesystem lockdown, so a loose
 # ATTACH shape would be a local-file read (`ATTACH '/some/file.duckdb'`):
-# hence the empty path, the relational TYPE, READ_ONLY and a secret of that
-# same type that this same setup created — never anything looser. HOST and
+# hence the path (empty, or for Postgres only libpq's connect_timeout, so a
+# source that does not answer fails fast), the relational TYPE, READ_ONLY and
+# a secret of that same type that this same setup created — never anything
+# looser. HOST and
 # DATABASE admit exactly what RelationalDatabaseRepository admits; USER and
 # PASSWORD are SQL literals ('' escapes, no backslash escapes — DuckDB's
 # own literal grammar), which is why a ';' inside them is harmless and
@@ -148,7 +146,8 @@ _RELATIONAL_SECRET_SHAPE = re.compile(
     r", USER " + _SQL_LITERAL + r", PASSWORD " + _SQL_LITERAL + r"\)"
 )
 _RELATIONAL_ATTACH_SHAPE = re.compile(
-    r"ATTACH IF NOT EXISTS '' AS (?P<alias>" + _ATTACH_ALIAS + r")"
+    r"ATTACH IF NOT EXISTS '(?P<options>|connect_timeout=\d{1,4})'"
+    r" AS (?P<alias>" + _ATTACH_ALIAS + r")"
     r" \(TYPE " + _RELATIONAL_TYPE + r", SECRET (?P<secret>" + _IDENT + r"), READ_ONLY\)"
 )
 _ATTACHED_TABLE_SHAPE = re.compile(
@@ -178,13 +177,48 @@ def _check_scan_expression(
         )
     if (
         not allow_local_files
-        and expression.lstrip().lower().startswith("read_")
         and not _REMOTE_READ_SHAPE.match(expression)
     ):
         raise FederatedScanRejected(
-            "a read_* scan expression must read a remote (s3:// or "
+            "a scan expression must read a remote (s3:// or "
             "http(s)://) location"
         )
+
+
+# The one shape of iceberg_scan Aran emits (IcebergScanExpression.forMetadataLocation):
+# a single SQL literal. The manifest check below reuses that literal unchanged.
+_ICEBERG_SCAN_SHAPE = re.compile(
+    r"\s*iceberg_scan\s*\(\s*(?P<location>'(?:[^']|'')*')\s*\)\s*", re.IGNORECASE
+)
+
+_SQL_LITERAL = re.compile(r"'(?:[^']|'')*'")
+
+
+def _manifest_check_sql(expression: str) -> str | None:
+    """
+    The statement that reads an Iceberg scan's metadata, manifest list and
+    manifests the way the scan will, or None when the expression is no
+    ``iceberg_scan``.
+
+    On DuckDB 1.5.5 and 1.5.6, a manifest ``iceberg_scan`` cannot read while
+    its view binds (a 404 or 5xx, a refused or reset connection, a corrupt
+    body) aborts the whole process; ``iceberg_metadata`` reads the same files
+    and raises an ordinary error. A store that answers this check and then
+    fails the scan's own fetch can still stop the sidecar: that is the
+    engine's to fix (DuckDB 2.0 does).
+    """
+    # Literals removed first: a path may spell the name without calling it.
+    # Anywhere else, the screen (which reads the leading call only) would let
+    # a second iceberg_scan through unchecked.
+    if "iceberg_scan" not in _SQL_LITERAL.sub("''", expression).lower():
+        return None
+    scan = _ICEBERG_SCAN_SHAPE.fullmatch(expression)
+    if scan is None:
+        # Any other spelling would bind unchecked, and that is the abort.
+        raise FederatedScanRejected(
+            "an iceberg_scan expression must name its metadata location as its only argument"
+        )
+    return "SELECT count(*) FROM iceberg_metadata(" + scan.group("location") + ")"  # noqa: S608 — the literal the screen accepted, unchanged
 
 
 def _check_setup_sql(setup_sql: list[str]) -> set[str]:
@@ -202,7 +236,11 @@ def _check_setup_sql(setup_sql: list[str]) -> set[str]:
             secrets[secret.group("name")] = secret.group("type")
             continue
         attach = _RELATIONAL_ATTACH_SHAPE.fullmatch(statement)
-        if attach is not None and secrets.get(attach.group("secret")) == attach.group("type"):
+        if (
+            attach is not None
+            and secrets.get(attach.group("secret")) == attach.group("type")
+            and (attach.group("options") == "" or attach.group("type") == "postgres")
+        ):
             attached.add(attach.group("alias"))
             continue
         if statement == _MYSQL_SETTING:
@@ -236,31 +274,8 @@ _CREDENTIAL_TOKEN = re.compile(
     r"|\S+)"                                 # bare: pw
 )
 
-# postgres_scan's first argument, a SQL literal ('' escapes a quote).
-_POSTGRES_SCAN_CONNINFO = re.compile(
-    r"^\s*postgres_scan\s*\(\s*'((?:[^']|'')*)'", re.IGNORECASE,
-)
 
-_DSN_REDACTED = "<dsn redacted>"
-
-
-def _conninfo_spellings(scan_expression: str) -> tuple[str, ...]:
-    """
-    The expression's postgres conninfo as DuckDB echoes it (quotes undoubled)
-    and as a binder error can echo the expression itself (quotes doubled) —
-    the second is a spelling no keyword=value scrub recognizes.
-    """
-    m = _POSTGRES_SCAN_CONNINFO.match(scan_expression)
-    if m is None or not m.group(1):
-        return ()
-    literal = m.group(1)
-    return tuple(dict.fromkeys((literal, literal.replace("''", "'"))))
-
-
-def _redact(message: str, conninfos: tuple[str, ...] = ()) -> str:
-    # Longest first, so a shorter spelling cannot pre-empt a longer one it overlaps.
-    for conninfo in sorted(conninfos, key=len, reverse=True):
-        message = message.replace(conninfo, _DSN_REDACTED)
+def _redact(message: str) -> str:
     return _CREDENTIAL_TOKEN.sub(lambda m: m.group(1) + m.group(2) + "***", message)
 
 
@@ -281,7 +296,7 @@ def _apply_local_lockdown(conn: duckdb.DuckDBPyConnection) -> None:
     conn.execute("SET lock_configuration=true")
 
 
-class ScanQueryExecutor:
+class ScanQueryExecutor(WrapperBoundExecutor):
     """
     Implements ``QueryExecutor`` over one federated scan expression.
 
@@ -305,8 +320,8 @@ class ScanQueryExecutor:
         # request never leaks a connection.
         attached = _check_setup_sql(setup_sql)
         _check_scan_expression(scan_expression, allow_local_files, attached)
+        manifest_check = _manifest_check_sql(scan_expression)
         self._resolved_wrapper_sql = resolve_wrapper_sql(wrapper_sql)
-        self._conninfos = _conninfo_spellings(scan_expression)
 
         self._lock = threading.Lock()
         self._schema_cache: list[tuple[str, str]] | None = None
@@ -328,16 +343,28 @@ class ScanQueryExecutor:
                         f"federated setup statement {i} ({keyword}) failed: "
                         f"{self._redacted(e)}"
                     ) from None
+            if manifest_check is not None:
+                # Before the lockdown, which refuses any SET once it has run: the
+                # scan then reuses what the check fetched instead of asking again.
+                self._conn.execute("SET enable_http_metadata_cache=true")
             if not allow_local_files:
                 # After setup — INSTALL writes the extension to disk and
                 # LOAD reads it back — but before any caller-shaped SQL runs.
                 _apply_local_lockdown(self._conn)
+            if manifest_check is not None:
+                try:
+                    self._conn.execute(manifest_check).fetchall()
+                except Exception as e:
+                    raise ScanQueryError(
+                        "binding the federated scan failed: the Iceberg table's metadata or"
+                        f" manifests could not be read, so it was not scanned: {self._redacted(e)}"
+                    ) from None
             try:
                 self._conn.execute(
                     "CREATE VIEW snapshot AS SELECT * FROM " + scan_expression  # noqa: S608 — binding the screened scan IS this executor's purpose; _check_scan_expression above
                 )
             except Exception as e:
-                # The postgres scanner's refusal names the DSN, password and all.
+                # A bind that dials the source can echo its connection details.
                 raise ScanQueryError(
                     f"binding the federated scan failed: {self._redacted(e)}"
                 ) from None
@@ -349,47 +376,10 @@ class ScanQueryExecutor:
         with self._lock:
             self._conn.close()
 
-    def __enter__(self) -> ScanQueryExecutor:
-        return self
-
-    def __exit__(self, *exc: Any) -> None:
-        self.close()
-
-    # -- public API ---------------------------------------------------
-
-    def fetch_row(self, sql: str) -> Mapping[str, Any]:
-        table = self._query_arrow(substitute_wrapper(sql, self._resolved_wrapper_sql))
-        if table.num_rows == 0:
-            return {}
-        # Same native-scalar contract as LakeQueryExecutor.fetch_row.
-        return {name: col[0] for name, col in table.to_pydict().items()}
-
-    def fetch_table(self, sql: str) -> list[Mapping[str, Any]]:
-        table = self._query_arrow(substitute_wrapper(sql, self._resolved_wrapper_sql))
-        return table.to_pylist()
-
-    def fetch_columns(self) -> list[tuple[str, str]]:
-        # DESCRIBE over the resolved wrapper (its output columns are what
-        # get profiled), or over the bound view. Built directly — never
-        # through substitute_wrapper, whose docstring says why.
-        if self._schema_cache is not None:
-            return self._schema_cache
-        describe_sql = (
-            f"DESCRIBE ({self._resolved_wrapper_sql})"
-            if self._resolved_wrapper_sql is not None
-            else "DESCRIBE snapshot"
-        )
-        rows = self._query_arrow(describe_sql).to_pylist()
-        columns = [(r["column_name"], r["column_type"]) for r in rows]
-        if self._resolved_wrapper_sql is not None:
-            reject_colliding_columns(columns)
-        self._schema_cache = columns
-        return self._schema_cache
-
     # -- internals ----------------------------------------------------
 
     def _redacted(self, e: Exception) -> str:
-        return _redact(_first_line(e), self._conninfos)
+        return _redact(_first_line(e))
 
     def _query_arrow(self, sql: str):
         with self._lock:

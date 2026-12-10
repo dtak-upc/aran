@@ -1,56 +1,41 @@
-import type { Page } from '@playwright/test';
-import { expect, test } from '@playwright/test';
+import type { Locator, Page } from '@playwright/test';
+import { expect } from '@playwright/test';
 
 /**
- * A Playwright retry (CI runs `retries: 1`) reuses the spec's tenant. The first attempt's project
- * keeps every class it promoted, and the UI-OD2 guard refuses any other project's promote that
- * drops one — even a class the retry's project promoted too. Label-minted IRIs usually repeat, so
- * a retry often passes; when it is refused, the refusal is most likely the first attempt's
- * leftovers, and the real failure is the first attempt's.
- */
-function retryHint(): string {
-  let retry = 0;
-  try {
-    retry = test.info().retry;
-  } catch {
-    return ''; // called outside a running test
-  }
-  return retry > 0
-    ? ` — this is retry ${retry}: the tenant still holds the first attempt's promoted schema,`
-      + ' which the UI-OD2 guard will not let another project remove. Read the first attempt\'s failure.'
-    : '';
-}
-
-/**
- * Alignments — join discovery, mapping CRUD, integration, incremental integration
- * and promotion.
+ * Alignments — enrolment, mapping CRUD, join discovery, review, integration, incremental
+ * integration and promotion.
  *
- * DEVIATIONS FROM A NAIVE READING OF THE VIEW: two things below are not what a
- * dropdown-shaped brief would expect. Both are load-bearing, so they're explained
- * here rather than left as unexplained plumbing:
+ * The page is a STAGE LAYOUT (UI Tier C2): Enroll · Align · Review · Compile · Promote are tabs
+ * (`align-stage-<stage>`), one stage panel on the page at a time (`align-stage-panel-<stage>`), the
+ * stage in the address (`?stage=`). Every method below opens the stage it acts in first, so a spec
+ * never has to know which stage is showing.
  *
- * 1. There is no "property picker" `<select>`. `AlignmentsView` selects the left/right
- *    correspondence elements by CLICKING NODES in a D3 force-directed schema graph
- *    (`SchemaGraphCanvas` → `lib/schema-graph.js`), which sets `leftSelectedNode` /
- *    `rightSelectedNode` via a click handler on each rendered `<g>`. `addAlignment()`
- *    below drives that graph directly instead of a `selectOption` call. Each node
- *    carries `data-testid="schema-node-<label>"` (a schema-graph.js addition, not
- *    view-scoped since the canvas is shared) scoped by the containing panel's own
- *    `align-left-graph` / `align-right-graph` testid, so same-named nodes on the two
- *    sides can't collide.
- * 2. A promote is confirmed in a dialog (`promote-confirm`, audit J4-F1): it shows the
- *    diff against the ACTIVE schema and says "tenant-wide", and its confirm button stays
- *    disabled until that diff has loaded. The confirmed promote calls
- *    `navigate('/versions')` in the same tick as `setPromoted(true)`, which React 18
- *    batches into one commit — the "promoted" panel on THIS view is built but never
- *    painted before the route swaps to `/versions`. `promote()` below waits for either
- *    that badge (kept as a defensive first choice) or the real signal: the promoted
- *    version's ACTIVE status badge on the versions page it actually lands on.
+ * DEVIATIONS FROM A NAIVE READING OF THE VIEW — load-bearing, so explained here:
+ *
+ * 1. Elements are picked in each side's LIST TWIN, not by clicking D3 graph nodes (UI Tier C2,
+ *    audit J4-F3: the graph was the only picker and no node could take focus). Each side switches
+ *    to its list (`align-<side>-view-list`) and clicks the option `align-<side>-node-<label>`. Two
+ *    options can share a label (F18: a JSON source's top-level `title` and its nested
+ *    `conference.title`); each carries its IRI as `data-iri`, and the SHALLOWEST IRI is the one
+ *    declared directly on the class — the nested one always carries an extra `.<parentKey>`
+ *    segment (`BootstrapEngine.sourcePropertyIri`, `JsonBootstrap.processObject`). This replaces
+ *    reading the IRI off D3's `__data__`, which the list makes unnecessary.
+ * 2. Choosing a dataset only BROWSES it (audit J4-F15): enrolment is explicit. `selectSources`
+ *    enrols both datasets with each side's `align-<side>-enrol` and waits for
+ *    `align-<side>-enrolled`, so every spec that aligns a pair still compiles both — the contract
+ *    the old auto-enrol gave it, now said by the page instead of done behind it.
+ * 3. A promote is confirmed in a dialog (`promote-confirm`, audit J4-F1): it shows the
+ *    diff against the project's ACTIVE schema and says "this project", and its confirm button stays
+ *    disabled until that diff and what the promote takes with it have loaded. A confirmed
+ *    promote stays on this view: `align-version-badge` says "v<N> is live now." with links to
+ *    the workbench and to Schema versions. `promote()` below waits for that badge, or for the
+ *    promoted version's ACTIVE status badge should a caller be on the versions page.
  *
  * Join discovery runs only when asked — "Auto-Infer Join Alignments" or the modal's own
  * Run (UI-OD7, 2026-09-25, reversing design fact D3 / R3 of ui-resolutions.md). Nothing
  * pops a modal over the controls any more, so no method here dismisses one before it
- * acts; `closeDiscovery()` closes the panel `runDiscovery()` opened.
+ * acts; `closeDiscovery()` closes the panel `runDiscovery()` opened. A run's candidates are
+ * also kept in the Review stage (J4-F26); accepting one in the panel accepts that kept row.
  */
 export class AlignmentsPage {
   constructor(private readonly page: Page) {}
@@ -60,8 +45,28 @@ export class AlignmentsPage {
     await expect(this.page.getByTestId('align-project-select')).toBeVisible();
   }
 
+  /** Open one stage of the layout (its tab), and wait for its panel. */
+  async openStage(stage: 'sources' | 'align' | 'review' | 'compile'): Promise<void> {
+    const tab = this.page.getByTestId(`align-stage-${stage}`);
+    if ((await tab.getAttribute('aria-selected')) !== 'true') {
+      await tab.click();
+    }
+    await expect(this.page.getByTestId(`align-stage-panel-${stage}`)).toBeVisible();
+  }
+
+  /** The Compile stage's "Rebuild draft schema (<n> sources)" button. */
+  integrateButton(): Locator {
+    return this.page.getByTestId('align-integrate');
+  }
+
+  /** The one sentence that says why the page's changing controls are disabled for this person. */
+  readOnlyNote(): Locator {
+    return this.page.locator('#align-read-only');
+  }
+
   async selectProject(name: string): Promise<void> {
     await this.page.getByTestId('align-project-select').selectOption({ label: name });
+    await this.openStage('align');
     // Changing the project kicks off an async repo+dataset listing fetch; the
     // left/right dataset selects hold only the placeholder option until it resolves.
     await expect(async () => {
@@ -91,6 +96,7 @@ export class AlignmentsPage {
   }
 
   async selectSources(left: string, right: string): Promise<void> {
+    await this.openStage('align');
     // Reset both sides to the placeholder FIRST. Each select disables whatever
     // dataset is currently chosen on the OTHER side (by design — R5 in
     // ui-resolutions.md — a source cannot be aligned with itself). That is a
@@ -112,58 +118,52 @@ export class AlignmentsPage {
     await this.page.getByTestId('align-right-select').selectOption('');
     await this.selectDatasetOption('align-left-select', left);
     await this.selectDatasetOption('align-right-select', right);
+    // Choosing a dataset only browses it (J4-F15); enrol both, explicitly, as a person would.
+    await this.enrolSide('left', left);
+    await this.enrolSide('right', right);
+  }
+
+  /** Enrol the dataset shown on one side, unless it already is; fails with the page's reason. */
+  private async enrolSide(side: 'left' | 'right', datasetName: string): Promise<void> {
+    const enrolled = this.page.getByTestId(`align-${side}-enrolled`);
+    const enrol = this.page.getByTestId(`align-${side}-enrol`);
+    await expect(enrolled.or(enrol)).toBeVisible({ timeout: 30_000 });
+    if (await enrolled.isVisible()) {
+      return;
+    }
+    await enrol.click();
+    const refused = this.page.getByTestId(`align-${side}-enrol-error`);
+    await expect(enrolled.or(refused)).toBeVisible({ timeout: 60_000 });
+    if (await refused.isVisible()) {
+      throw new Error(`enrolling ${datasetName} was refused: ${(await refused.textContent()) ?? ''}`);
+    }
   }
 
   /**
-   * Clicks the node labelled `label` in the left or right schema-graph canvas, retrying a
-   * short click while the graph mounts and its layout settles.
-   *
-   * PRODUCT FINDING (F18): `schema-graph.js`
-   * derives BOTH the rendered node text AND the `data-testid` purely from
-   * `localName(iri)` (the property IRI's last path segment), with no tooltip or
-   * other pre-click way to tell nodes apart. A JSON source whose nested object
-   * happens to reuse a key already used elsewhere in the same source (A5's
-   * `dblp_papers.json`: top-level `title` and `conference.title`) renders TWO
-   * visually and textually IDENTICAL nodes for that label, and a bare
-   * `getByTestId` resolves to both — Playwright correctly refuses to click an
-   * ambiguous locator. A sighted user faces the exact same ambiguity (nothing
-   * distinguishes the two circles before clicking); their only real recourse is
-   * to click one and read the IRI the "selected node" side panel then reveals.
-   * Reproduced here without a click-and-backtrack: D3 already keeps each node's
-   * real datum — including its IRI — on the DOM element itself (`__data__`, the
-   * same object `onSelect` receives), so it can be read directly. Among same-
-   * labelled candidates, prefer the one with the SHORTEST IRI: a nested-object
-   * property's IRI always carries an extra `.<parentKey>` path segment versus
-   * the same-named property declared directly on the class, so it is always
-   * the longer string (see `BootstrapEngine.sourcePropertyIri` /
-   * `JsonBootstrap.processObject`'s `childPath` construction). This is a
-   * resilience fix for a confirmed product defect, not a scenario weakening —
-   * every existing single-match caller takes the untouched fast path below.
+   * Picks the element labelled `label` in one side's list twin (see the class doc, deviation 1),
+   * retrying while the schema loads. Among same-labelled options it picks the SHALLOWEST IRI —
+   * the property declared directly on the class, not a nested key of the same name (F18).
    */
-  private async clickGraphNode(side: 'left' | 'right', label: string): Promise<void> {
-    const candidates = this.page.getByTestId(`align-${side}-graph`).getByTestId(`schema-node-${label}`);
-    // No re-fit before a retry: the canvas fits itself when its layout settles (schema-graph.js
-    // autoFit), so a node left outside the clipped pane is a product regression this should
-    // catch, as it did on 2026-09-24 (b2 4 of 6 runs) when the fit ran on a 700 ms timer.
+  private async pickElement(side: 'left' | 'right', label: string): Promise<void> {
+    const listView = this.page.getByTestId(`align-${side}-view-list`);
+    // The view toggle appears once the side's schema has loaded.
+    await expect(listView).toBeVisible({ timeout: 200_000 });
+    if ((await listView.getAttribute('aria-pressed')) !== 'true') {
+      await listView.click();
+    }
+    const candidates = this.page.getByTestId(`align-${side}-list`).getByTestId(`align-${side}-node-${label}`);
     await expect(async () => {
-      // Always resolve through nth(), never click the bare locator even when only
-      // one node currently matches. The graph is still mounting and simulating
-      // while this retries, so a `count() === 1` fast path is a race: the second
-      // same-labelled node (A5's dblp `conference.title` alongside its top-level
-      // `title`) can appear between the count and the click, and Playwright then
-      // fails the whole attempt on a strict-mode violation. Observed exactly that.
       const withIris = await candidates.evaluateAll((els) =>
-        els.map((el, i) => ({
-          i,
-          iri: (el as unknown as { __data__?: { iri?: string } }).__data__?.iri ?? '',
-        })),
+        els.map((el, i) => ({ i, iri: el.getAttribute('data-iri') ?? '' })),
       );
       if (withIris.length === 0) {
-        throw new Error(`no node labelled "${label}" in the ${side} graph yet`);
+        throw new Error(`no element labelled "${label}" in the ${side} list yet`);
       }
       const shallowest = withIris.reduce((a, b) => (b.iri.length < a.iri.length ? b : a));
-      await candidates.nth(shallowest.i).click({ timeout: 5_000 });
-    }).toPass({ timeout: 200_000 });
+      const option = candidates.nth(shallowest.i);
+      await option.click({ timeout: 5_000 });
+      await expect(option).toHaveAttribute('aria-selected', 'true', { timeout: 2_000 });
+    }).toPass({ timeout: 60_000 });
   }
 
   async addAlignment(opts: {
@@ -173,8 +173,9 @@ export class AlignmentsPage {
     kind: 'class' | 'datatype' | 'object' | 'join';
     relationship?: string;
   }): Promise<void> {
-    await this.clickGraphNode('left', opts.leftProp);
-    await this.clickGraphNode('right', opts.rightProp);
+    await this.openStage('align');
+    await this.pickElement('left', opts.leftProp);
+    await this.pickElement('right', opts.rightProp);
     await this.page.getByTestId('align-kind-select').selectOption(opts.kind);
     await this.page.getByTestId('align-label-input').fill(opts.label);
     if (opts.kind === 'join') {
@@ -221,6 +222,9 @@ export class AlignmentsPage {
    */
   async discover(): Promise<{ state: string; pairsScored: number | null; message: string }> {
     const panel = this.page.getByTestId('align-discovery-panel');
+    if (!(await panel.isVisible())) {
+      await this.openStage('align');
+    }
 
     // The modal's own run control lives INSIDE the modal, so it cannot open one that is
     // closed (F10): open from the outside first whenever it is not already showing.
@@ -312,17 +316,20 @@ export class AlignmentsPage {
 
   /** Full rebuild of every enrolled source into a DRAFT. */
   async integrate(): Promise<void> {
+    await this.openStage('compile');
     await this.page.getByTestId('align-integrate').click();
     await expect(this.page.getByTestId('align-promote')).toBeEnabled({ timeout: 180_000 });
   }
 
   /** The sources the incremental picker offers — already-integrated ones must not appear. */
   async incrementalOptions(): Promise<string[]> {
+    await this.openStage('compile');
     const select = this.page.getByTestId('align-incremental-select');
     return select.locator('option').allInnerTexts();
   }
 
   async incrementalAdd(datasetName: string): Promise<void> {
+    await this.openStage('compile');
     await this.page
       .getByTestId('align-incremental-select')
       .selectOption({ label: datasetName });
@@ -336,14 +343,12 @@ export class AlignmentsPage {
    * model's baseline.
    *
    * `align-promote` opens the confirmation (J4-F1); its confirm button waits for the diff
-   * against ACTIVE, which the click below waits for too. A refusal — the promote would
-   * remove another project's classes (UI-OD2), or the draft was superseded — stays in the
-   * dialog as `promote-confirm-error`, and this fails at once with its text.
+   * against ACTIVE, which the click below waits for too. A refusal — the draft was
+   * superseded, say — stays in the dialog as `promote-confirm-error`, and this fails at once with its text.
    *
-   * A successful promote navigates away to `/versions` in the same render as the
-   * local "promoted" flag, so `align-version-badge` on THIS view is a defensive
-   * first choice that likely never paints (see class doc) — the real signal is the
-   * ACTIVE status badge on the versions page this lands on.
+   * A successful promote stays on this view and shows `align-version-badge` ("v<N> is live
+   * now."), which ends the wait; the ACTIVE status badge on the versions page is kept as a
+   * second signal.
    */
   async promote(): Promise<void> {
     // Count the ACTIVE badges BEFORE promoting. Waiting for "an ACTIVE badge
@@ -357,10 +362,11 @@ export class AlignmentsPage {
     });
     const before = await activeBadges.count();
 
+    await this.openStage('compile');
     await this.page.getByTestId('align-promote').click();
     const dialog = this.page.getByTestId('promote-confirm');
     await expect(dialog).toBeVisible();
-    await expect(dialog).toContainText('tenant-wide');
+    await expect(dialog).toContainText('this project');
     await this.page.getByTestId('promote-confirm-confirm').click({ timeout: 60_000 });
 
     // A refusal ends the wait at once — thrown inside toPass it would only be retried.
@@ -371,16 +377,14 @@ export class AlignmentsPage {
         refused = (await refusal.textContent()) ?? 'no reason given';
         return;
       }
-      // `align-version-badge` almost certainly never paints — the view
-      // navigates away in the same batched render that sets it (F7) — so it is
-      // only a defensive first choice, kept in case that is ever fixed.
+      // The view stays put after a promote and says the version is live.
       if (await this.page.getByTestId('align-version-badge').isVisible()) {
         return;
       }
       expect(await activeBadges.count()).toBeGreaterThan(before);
     }).toPass({ timeout: 120_000 });
     if (refused !== null) {
-      throw new Error(`promote refused: ${refused}${retryHint()}`);
+      throw new Error(`promote refused: ${refused}`);
     }
   }
 }

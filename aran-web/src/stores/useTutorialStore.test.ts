@@ -1,9 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
- * vitest runs in the node environment here (no jsdom — see vite.config.ts), so
- * `localStorage` does not exist. The store must therefore survive its absence,
- * which is also what makes these tests possible without a new dependency.
+ * This suite runs in the node `unit` project (vite.config.ts), where `localStorage`
+ * does not exist. The store must therefore survive its absence, which is also what
+ * makes these tests possible without a DOM.
  */
 function fakeLocalStorage() {
   const map = new Map<string, string>();
@@ -32,14 +32,12 @@ describe('useTutorialStore', () => {
   it('starts with nothing seen', async () => {
     const store = await freshStore();
     expect(store.getState().seenTours).toEqual({});
-    expect(store.getState().hasSeenTour('dashboard')).toBe(false);
   });
 
   it('marks a tour seen without disturbing the others', async () => {
     const store = await freshStore();
     store.getState().markTourSeen('alignments');
-    expect(store.getState().hasSeenTour('alignments')).toBe(true);
-    expect(store.getState().hasSeenTour('oql')).toBe(false);
+    expect(store.getState().seenTours).toEqual({ alignments: true });
   });
 
   it('persists every seen tour under one key and rehydrates from it', async () => {
@@ -50,16 +48,7 @@ describe('useTutorialStore', () => {
       .toEqual({ dashboard: true, versions: true });
 
     const rehydrated = await freshStore();
-    expect(rehydrated.getState().hasSeenTour('dashboard')).toBe(true);
-    expect(rehydrated.getState().hasSeenTour('versions')).toBe(true);
-  });
-
-  it('resetTours clears both memory and storage', async () => {
-    const store = await freshStore();
-    store.getState().markTourSeen('projects');
-    store.getState().resetTours();
-    expect(store.getState().seenTours).toEqual({});
-    expect(localStorage.getItem('aran.tutorial.seen')).toBeNull();
+    expect(rehydrated.getState().seenTours).toEqual({ dashboard: true, versions: true });
   });
 
   it('round-trips a manual trigger', async () => {

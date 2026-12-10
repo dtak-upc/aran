@@ -26,7 +26,6 @@ v0.2 changes vs v0.1
 from __future__ import annotations
 
 import asyncio
-import json as _json
 from typing import Annotated
 from uuid import UUID
 
@@ -42,6 +41,7 @@ from aran_lake.catalog import repositories as repo
 from aran_lake.catalog.session import get_session
 from aran_lake.config import Settings, get_settings
 from aran_lake.query.duckdb_runner import (
+    QueryInterrupter,
     QueryRejected,
     UnsupportedFormat,
     arrow_table_to_ipc,
@@ -56,7 +56,6 @@ router = APIRouter(prefix="/api", tags=["query"])
 
 
 _ARROW_MIME = "application/vnd.apache.arrow.stream"
-_JSON_MIME = "application/json"
 
 
 class QueryRequest(BaseModel):
@@ -73,14 +72,13 @@ async def execute_query(
     tenant_id: Annotated[UUID, Depends(require_tenant)],
     session: Annotated[AsyncSession, Depends(get_session)],
     settings: Annotated[Settings, Depends(get_settings)],
-    accept: str | None = None,
 ) -> Response:
     """
     Execute SQL against a snapshot.
 
-    Default response is Arrow IPC stream. Pass ``Accept: application/json``
-    for a JSON-shaped response (small results only — JSON serialization
-    loses type fidelity and is much slower).
+    The answer is always an Arrow IPC stream, whatever the request's
+    ``Accept`` header or query string asks for: Arrow keeps the column types,
+    and every client reads it.
     """
     snapshot = await repo.get_snapshot(
         session, tenant_id=tenant_id, snapshot_id=body.snapshot_id,
@@ -104,6 +102,7 @@ async def execute_query(
         else settings.max_query_rows
     )
 
+    interrupter = QueryInterrupter()
     try:
         table = await asyncio.wait_for(
             run_sql_against_snapshot(
@@ -111,6 +110,7 @@ async def execute_query(
                 sql=body.sql,
                 settings=settings,
                 row_limit=effective_limit,
+                interrupter=interrupter,
             ),
             timeout=settings.query_timeout_seconds,
         )
@@ -124,6 +124,7 @@ async def execute_query(
             detail=f"snapshot format not queryable: {e}",
         ) from e
     except TimeoutError as e:
+        interrupter.interrupt()
         raise HTTPException(
             status_code=status.HTTP_408_REQUEST_TIMEOUT,
             detail=f"query exceeded {settings.query_timeout_seconds}s timeout",
@@ -149,22 +150,10 @@ async def execute_query(
         "X-Aran-Lake-Row-Limit-Hit": "true" if row_limit_hit(table) else "false",
     }
 
-    wants_json = accept is not None and _JSON_MIME in accept.lower()
-    if wants_json:
-        return Response(
-            content=_table_to_json_bytes(table),
-            media_type=_JSON_MIME,
-            headers=headers,
-        )
-
+    # Serialising up to max_query_rows is CPU work; off the loop, so one large
+    # answer does not stall every other request.
     return Response(
-        content=arrow_table_to_ipc(table),
+        content=await asyncio.to_thread(arrow_table_to_ipc, table),
         media_type=_ARROW_MIME,
         headers=headers,
     )
-
-
-def _table_to_json_bytes(table) -> bytes:
-    rows = table.to_pylist()
-    schema = [{"name": f.name, "type": str(f.type)} for f in table.schema]
-    return _json.dumps({"schema": schema, "rows": rows}, default=str).encode("utf-8")

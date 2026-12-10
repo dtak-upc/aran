@@ -8,6 +8,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.function.Supplier;
 
 /**
  * Hand-written lexer + recursive-descent parser for OQL (Aran Query Language).
@@ -19,20 +20,21 @@ import java.util.Set;
  *   projList := projItem (',' projItem)*
  *   projItem := '*'
  *             | ClassName '.' ('*' | ident) [AS ident]
- *             | aggFn '(' '*' ')' [AS ident]
+ *             | COUNT '(' '*' ')' [AS ident]
  *             | aggFn '(' ClassName '.' ident ')' [AS ident]
  *   aggFn    := COUNT | SUM | AVG | MIN | MAX
  *
  *   pathExpr := ClassName ('-[' ident ']-&gt;' ClassName)*
  *
- *   conj     := filter ('AND' filter)*
- *   filter   := ClassName '.' ident OP literal
+ *   conj     := andGroup ('OR' andGroup)*
+ *   andGroup := filter ('AND' filter)*
+ *   filter   := ClassName '.' ident (OP literal | 'IS' ['NOT'] 'NULL')
  *
  *   groupList    := ClassName '.' ident (',' ClassName '.' ident)*
  *   orderList    := orderItem (',' orderItem)*
  *   orderItem    := (ClassName '.' ident | ident) [ASC | DESC]
  *   havingConj   := havingPred ('AND' havingPred)*
- *   havingPred   := aggFn '(' '*' ')' OP literal
+ *   havingPred   := COUNT '(' '*' ')' OP literal
  *                 | aggFn '(' ClassName '.' ident ')' OP literal
  *                 | ClassName '.' ident OP literal
  *
@@ -53,10 +55,103 @@ import java.util.Set;
 @NullMarked
 public final class OqlParser {
 
+    /**
+     * A query the grammar does not accept.
+     *
+     * <p>{@link #position()} is the character offset (into the string handed to {@link #parse})
+     * of the token the error is about — the same number the message spells as "at position n"
+     * where it spells one (W-B2). It is a field so a client can move a caret or draw a squiggle
+     * without scraping the message; the message itself is a contract of its own (the docs' error
+     * table and the e2e suite quote it) and is never reworded to carry this. Null only when there
+     * is nothing to point at — an empty query.
+     */
     public static final class OqlParseException extends RuntimeException {
         private static final long serialVersionUID = 1L;
-        public OqlParseException(String message) { super(message); }
+        private final @Nullable Integer position;
+        // Transient: the refusal is read where the exception is caught, in the same request, and
+        // its token lists are not worth making serializable.
+        private final transient @Nullable Refusal refusal;
+
+        public OqlParseException(String message) {
+            super(message);
+            this.position = null;
+            this.refusal = null;
+        }
+
+        public OqlParseException(String message, int position) {
+            this(message, position, null);
+        }
+
+        public OqlParseException(String message, int position, @Nullable Refusal refusal) {
+            super(message);
+            this.position = position;
+            this.refusal = refusal;
+        }
+
+        public @Nullable Integer position() { return position; }
+
+        /** What the grammar wanted and the tokens around what it got; null for an empty query. */
+        public @Nullable Refusal refusal() { return refusal; }
     }
+
+    /**
+     * A refusal as data, so {@link OqlHabits} can name a habit from another query language from
+     * the tokens alone, without reading the message back or lexing the text a second time.
+     *
+     * @param expected what the grammar wanted where it stopped
+     * @param before   every token before {@code found}, in order
+     * @param found    the token the grammar refused; for a lexer refusal, the character
+     * @param after    every token after {@code found}, ending with the end of the query; empty
+     *                 when {@code found} is the end, or after a lexer refusal (nothing was lexed)
+     * @param clause   the clause being parsed; null for a lexer refusal
+     */
+    public record Refusal(Expected expected, List<Tok> before, Tok found, List<Tok> after,
+                          @Nullable Clause clause) {
+        public Refusal {
+            before = List.copyOf(before);
+            after = List.copyOf(after);
+        }
+
+        /** The token just before {@code found}, or null at the start of the query. */
+        public @Nullable Tok previous() { return back(1); }
+
+        /** The token {@code n} places before {@code found} (1 is the previous one), or null. */
+        public @Nullable Tok back(int n) {
+            return n <= before.size() ? before.get(before.size() - n) : null;
+        }
+
+        /** The token {@code n} places after {@code found} (1 is the next one); the end past the last. */
+        public Tok ahead(int n) {
+            return n <= after.size() ? after.get(n - 1) : new Tok(TokenKind.END, "");
+        }
+    }
+
+    /** A token as a refusal shows it; {@code text} is a quoted name without its quotes. */
+    public record Tok(TokenKind kind, String text) {
+        /** Whether this is the bare word {@code word}, in any case; a quoted name never is. */
+        public boolean is(String word) {
+            return kind == TokenKind.WORD && text.equalsIgnoreCase(word);
+        }
+
+        /** Whether this is the punctuation or operator {@code symbol}. */
+        public boolean isSymbol(String symbol) {
+            return (kind == TokenKind.PUNCTUATION || kind == TokenKind.OPERATOR
+                    || kind == TokenKind.ARROW) && text.equals(symbol);
+        }
+
+        public boolean isName() { return kind == TokenKind.WORD || kind == TokenKind.QUOTED; }
+    }
+
+    public enum TokenKind { WORD, QUOTED, NUMBER, STRING, OPERATOR, PUNCTUATION, ARROW, END, CHARACTER }
+
+    /** What the grammar wanted where it refused. */
+    public enum Expected {
+        SELECT, PROJECTION, CLASS_NAME, PROPERTY_NAME, JOIN_PROPERTY_NAME, ALIAS_NAME, ORDER_KEY,
+        DOT, PUNCTUATION, ARROW, OPERATOR, KNOWN_OPERATOR, LITERAL, NULL, BY, NUMBER, INTEGER,
+        COUNT_ARGUMENT, AGGREGATE, END, CLOSED_QUOTE, KNOWN_CHARACTER
+    }
+
+    public enum Clause { SELECT, FROM, WHERE, GROUP_BY, HAVING, ORDER_BY, LIMIT }
 
     private enum Kind {
         WORD, QUOTED, NUMBER, STRING, OP, DOT, COMMA, STAR,
@@ -69,6 +164,7 @@ public final class OqlParser {
 
     private final List<Token> tokens;
     private int i = 0;
+    private Clause clause = Clause.SELECT;
 
     private OqlParser(String src) { this.tokens = lex(src); }
 
@@ -105,7 +201,8 @@ public final class OqlParser {
                         break;
                     }
                     sb.append(d); p++;
-                    if (p >= n) throw new OqlParseException("Unterminated string at position " + start);
+                    if (p >= n) throw lexError("Unterminated string at position " + start, start,
+                            out, "'", Expected.CLOSED_QUOTE);
                 }
                 continue;
             }
@@ -123,8 +220,10 @@ public final class OqlParser {
                     }
                     sb.append(d); p++;
                 }
-                if (!closed) throw new OqlParseException("Unterminated quoted identifier at position " + start);
-                if (sb.isEmpty()) throw new OqlParseException("Empty quoted identifier at position " + start);
+                if (!closed) throw lexError("Unterminated quoted identifier at position " + start, start,
+                        out, "\"", Expected.CLOSED_QUOTE);
+                if (sb.isEmpty()) throw lexError("Empty quoted identifier at position " + start, start,
+                        out, "\"\"", Expected.CLASS_NAME);
                 out.add(new Token(Kind.QUOTED, sb.toString(), start));
                 continue;
             }
@@ -164,10 +263,41 @@ public final class OqlParser {
                 out.add(new Token(Kind.WORD, sb.toString(), start));
                 continue;
             }
-            throw new OqlParseException("Unexpected character '" + c + "' at position " + p);
+            throw lexError("Unexpected character '" + c + "' at position " + p, p,
+                    out, String.valueOf(c), Expected.KNOWN_CHARACTER);
         }
         out.add(new Token(Kind.EOF, "", s.length()));
         return out;
+    }
+
+    private static OqlParseException lexError(String message, int position, List<Token> lexed,
+                                              String found, Expected expected) {
+        return new OqlParseException(message, position, new Refusal(expected,
+                lexed.stream().map(OqlParser::tok).toList(), new Tok(TokenKind.CHARACTER, found),
+                List.of(), null));
+    }
+
+    private static Tok tok(Token t) {
+        TokenKind kind = switch (t.kind()) {
+            case WORD -> TokenKind.WORD;
+            case QUOTED -> TokenKind.QUOTED;
+            case NUMBER -> TokenKind.NUMBER;
+            case STRING -> TokenKind.STRING;
+            case OP -> TokenKind.OPERATOR;
+            case ARROW -> TokenKind.ARROW;
+            case EOF -> TokenKind.END;
+            default -> TokenKind.PUNCTUATION;
+        };
+        return new Tok(kind, t.text());
+    }
+
+    /** The parser's refusal at {@code at}, a token of this query, with the message it always had. */
+    private OqlParseException refuse(String message, Token at, Expected expected) {
+        int k = 0;
+        while (k < tokens.size() - 1 && tokens.get(k) != at) k++;
+        List<Tok> before = tokens.subList(0, k).stream().map(OqlParser::tok).toList();
+        List<Tok> after = tokens.subList(k + 1, tokens.size()).stream().map(OqlParser::tok).toList();
+        return new OqlParseException(message, at.pos(), new Refusal(expected, before, tok(at), after, clause));
     }
 
     // ── Parser ────────────────────────────────────────────────────────────────
@@ -183,39 +313,42 @@ public final class OqlParser {
         @Nullable String explicitFrom = null;
         if (peekKeyword("from")) {
             consume();
-            String src = expectName("a class name");
+            clause = Clause.FROM;
+            String src = expectName("a class name", Expected.CLASS_NAME);
             explicitFrom = src;
             String current = src;
             while (peek().kind() == Kind.DASH) {
                 consume();
                 expect(Kind.LBRACKET);
-                String joinProp = expectName("a join-property name");
+                String joinProp = expectName("a join-property name", Expected.JOIN_PROPERTY_NAME);
                 expect(Kind.RBRACKET);
                 expect(Kind.ARROW);
-                String tgt = expectName("a class name");
+                String tgt = expectName("a class name", Expected.CLASS_NAME);
                 path.add(new OqlQuery.PathStep(current, joinProp, tgt));
                 current = tgt;
             }
         }
 
         List<OqlQuery.Filter> where = new ArrayList<>();
-        if (peekKeyword("where")) { consume(); where = parseConj(); }
+        if (peekKeyword("where")) { consume(); clause = Clause.WHERE; where = parseConj(); }
 
         List<OqlQuery.GroupKey> groupBy = new ArrayList<>();
         if (peekKeyword("group")) {
             consume();
-            if (!peekKeyword("by")) throw new OqlParseException("Expected BY after GROUP");
+            clause = Clause.GROUP_BY;
+            if (!peekKeyword("by")) throw refuse("Expected BY after GROUP", peek(), Expected.BY);
             consume();
             groupBy = parseGroupList();
         }
 
         List<OqlQuery.HavingPredicate> having = new ArrayList<>();
-        if (peekKeyword("having")) { consume(); having = parseHavingConj(); }
+        if (peekKeyword("having")) { consume(); clause = Clause.HAVING; having = parseHavingConj(); }
 
         List<OqlQuery.OrderKey> orderBy = new ArrayList<>();
         if (peekKeyword("order")) {
             consume();
-            if (!peekKeyword("by")) throw new OqlParseException("Expected BY after ORDER");
+            clause = Clause.ORDER_BY;
+            if (!peekKeyword("by")) throw refuse("Expected BY after ORDER", peek(), Expected.BY);
             consume();
             orderBy = parseOrderList();
         }
@@ -223,10 +356,11 @@ public final class OqlParser {
         @Nullable Integer limit = null;
         if (peekKeyword("limit")) {
             consume();
+            clause = Clause.LIMIT;
             Token t = expect(Kind.NUMBER);
             try { limit = Integer.parseInt(t.text()); }
             catch (NumberFormatException e) {
-                throw new OqlParseException("LIMIT must be an integer, got '" + t.text() + "'");
+                throw refuse("LIMIT must be an integer, got '" + t.text() + "'", t, Expected.INTEGER);
             }
         }
 
@@ -237,10 +371,7 @@ public final class OqlParser {
     // ── SELECT ────────────────────────────────────────────────────────────────
 
     private List<OqlQuery.Projection> parseProjList() {
-        List<OqlQuery.Projection> list = new ArrayList<>();
-        list.add(parseProjItem());
-        while (peek().kind() == Kind.COMMA) { consume(); list.add(parseProjItem()); }
-        return list;
+        return commaList(this::parseProjItem);
     }
 
     private OqlQuery.Projection parseProjItem() {
@@ -255,49 +386,54 @@ public final class OqlParser {
         // A class may be called `from`, but only `from.x` projects it. Without this, an empty or
         // comma-trailed SELECT list reads FROM as a class and the error points past the real gap.
         if (peekKeyword("from") && peekAt(1).kind() != Kind.DOT) {
-            throw new OqlParseException("Expected a projection at position " + peek().pos()
-                    + ", got " + describe(peek()) + ": the SELECT list is empty or ends in a comma");
+            throw refuse("Expected a projection at position " + peek().pos()
+                    + ", got " + describe(peek()) + ": the SELECT list is empty or ends in a comma",
+                    peek(), Expected.PROJECTION);
         }
-        String className = expectName("a class name");
+        String className = expectName("a class name", Expected.CLASS_NAME);
         expect(Kind.DOT);
         if (peek().kind() == Kind.STAR) { consume(); return OqlQuery.Projection.star(className); }
-        String property = expectName("a property name");
-        @Nullable String as = null;
-        if (peekKeyword("as")) { consume(); as = expectName("an alias name"); }
-        return OqlQuery.Projection.of(className, property, as);
+        String property = expectName("a property name", Expected.PROPERTY_NAME);
+        return OqlQuery.Projection.of(className, property, optionalAlias());
     }
 
     private OqlQuery.Projection parseAggProjection() {
+        AggCall call = parseAggCall();
+        Qualified arg = call.arg();
+        if (arg == null) return OqlQuery.Projection.countStar(optionalAlias());
+        return OqlQuery.Projection.agg(call.fn(), arg.cls(), arg.prop(), optionalAlias());
+    }
+
+    /** {@code arg} is null for {@code COUNT(*)}, whose function is then {@code COUNT_STAR}. */
+    private record AggCall(OqlQuery.AggFn fn, @Nullable Qualified arg) {}
+
+    /**
+     * {@code aggFn '(' ('*' | ClassName '.' ident) ')'}, for SELECT and HAVING alike. Only
+     * {@code COUNT} takes a star, in both: reading {@code SUM(*)} as {@code COUNT(*)} would
+     * filter or project a row count the query never asked for.
+     */
+    private AggCall parseAggCall() {
+        Token fnToken = peek();
         OqlQuery.AggFn fn = consumeAggFn();
         expect(Kind.LPAREN);
-        OqlQuery.Projection proj;
-        if (fn == OqlQuery.AggFn.COUNT && peek().kind() == Kind.STAR) {
+        if (peek().kind() == Kind.STAR) {
+            if (fn != OqlQuery.AggFn.COUNT) {
+                throw refuse("Only COUNT(*) is allowed; " + fn.display() + "(*) is not valid",
+                        fnToken, Expected.COUNT_ARGUMENT);
+            }
             consume();
             expect(Kind.RPAREN);
-            @Nullable String as = null;
-            if (peekKeyword("as")) { consume(); as = expectName("an alias name"); }
-            proj = OqlQuery.Projection.countStar(as);
-        } else if (peek().kind() == Kind.STAR) {
-            throw new OqlParseException("Only COUNT(*) is allowed; " + fn.display() + "(*) is not valid");
-        } else {
-            String cls = expectName("a class name");
-            expect(Kind.DOT);
-            String prop = expectName("a property name");
-            expect(Kind.RPAREN);
-            @Nullable String as = null;
-            if (peekKeyword("as")) { consume(); as = expectName("an alias name"); }
-            proj = OqlQuery.Projection.agg(fn, cls, prop, as);
+            return new AggCall(OqlQuery.AggFn.COUNT_STAR, null);
         }
-        return proj;
+        Qualified arg = expectQualified();
+        expect(Kind.RPAREN);
+        return new AggCall(fn, arg);
     }
 
     // ── ORDER BY ──────────────────────────────────────────────────────────────
 
     private List<OqlQuery.OrderKey> parseOrderList() {
-        List<OqlQuery.OrderKey> list = new ArrayList<>();
-        list.add(parseOrderKey());
-        while (peek().kind() == Kind.COMMA) { consume(); list.add(parseOrderKey()); }
-        return list;
+        return commaList(this::parseOrderKey);
     }
 
     /**
@@ -307,13 +443,13 @@ public final class OqlParser {
      * qualify it with.
      */
     private OqlQuery.OrderKey parseOrderKey() {
-        String first = expectName("a class name or an output alias");
+        String first = expectName("a class name or an output alias", Expected.ORDER_KEY);
         @Nullable String className = null;
         String property = first;
         if (peek().kind() == Kind.DOT) {
             consume();
             className = first;
-            property = expectName("a property name");
+            property = expectName("a property name", Expected.PROPERTY_NAME);
         }
         boolean desc = false;
         if (peekKeyword("desc")) { consume(); desc = true; }
@@ -342,39 +478,32 @@ public final class OqlParser {
     }
 
     private OqlQuery.Filter parseFilter(boolean or) {
-        String cls  = expectName("a class name");
-        expect(Kind.DOT);
-        String prop = expectName("a property name");
+        Qualified column = expectQualified();
         if (peekKeyword("is")) {
             consume();
             boolean notNull = false;
             if (peekKeyword("not")) { consume(); notNull = true; }
             if (!peekKeyword("null"))
-                throw new OqlParseException("Expected NULL after IS" + (notNull ? " NOT" : "")
-                        + " at position " + peek().pos());
+                throw refuse("Expected NULL after IS" + (notNull ? " NOT" : "")
+                        + " at position " + peek().pos(), peek(), Expected.NULL);
             consume();
-            return new OqlQuery.Filter(cls, prop,
+            return new OqlQuery.Filter(column.cls(), column.prop(),
                     notNull ? OqlQuery.Op.IS_NOT_NULL : OqlQuery.Op.IS_NULL, "", or);
         }
         Token op  = expect(Kind.OP);
         Token lit = parseComparand(op, true);
-        return new OqlQuery.Filter(cls, prop, toOp(op), lit.text(), or);
+        return new OqlQuery.Filter(column.cls(), column.prop(), toOp(op), lit.text(), or);
     }
 
     // ── GROUP BY ──────────────────────────────────────────────────────────────
 
     private List<OqlQuery.GroupKey> parseGroupList() {
-        List<OqlQuery.GroupKey> list = new ArrayList<>();
-        list.add(parseGroupKey());
-        while (peek().kind() == Kind.COMMA) { consume(); list.add(parseGroupKey()); }
-        return list;
+        return commaList(this::parseGroupKey);
     }
 
     private OqlQuery.GroupKey parseGroupKey() {
-        String cls  = expectName("a class name");
-        expect(Kind.DOT);
-        String prop = expectName("a property name");
-        return new OqlQuery.GroupKey(cls, prop);
+        Qualified column = expectQualified();
+        return new OqlQuery.GroupKey(column.cls(), column.prop());
     }
 
     // ── HAVING ────────────────────────────────────────────────────────────────
@@ -388,29 +517,19 @@ public final class OqlParser {
 
     private OqlQuery.HavingPredicate parseHavingPredicate() {
         if (atAggregate()) {
-            OqlQuery.AggFn fn = consumeAggFn();
-            expect(Kind.LPAREN);
-            if (peek().kind() == Kind.STAR) {
-                consume();
-                expect(Kind.RPAREN);
-                Token op  = expect(Kind.OP);
-                Token lit = parseComparand(op, false);
-                return OqlQuery.HavingPredicate.onAggregate(OqlQuery.AggFn.COUNT_STAR, null, null, toOp(op), lit.text());
-            }
-            String cls  = expectName("a class name");
-            expect(Kind.DOT);
-            String prop = expectName("a property name");
-            expect(Kind.RPAREN);
+            AggCall call = parseAggCall();
             Token op  = expect(Kind.OP);
             Token lit = parseComparand(op, false);
-            return OqlQuery.HavingPredicate.onAggregate(fn, cls, prop, toOp(op), lit.text());
+            Qualified arg = call.arg();
+            if (arg == null) {
+                return OqlQuery.HavingPredicate.onAggregate(call.fn(), null, null, toOp(op), lit.text());
+            }
+            return OqlQuery.HavingPredicate.onAggregate(call.fn(), arg.cls(), arg.prop(), toOp(op), lit.text());
         }
-        String cls  = expectName("a class name");
-        expect(Kind.DOT);
-        String prop = expectName("a property name");
+        Qualified column = expectQualified();
         Token op   = expect(Kind.OP);
         Token lit  = parseComparand(op, false);
-        return OqlQuery.HavingPredicate.onProperty(cls, prop, toOp(op), lit.text());
+        return OqlQuery.HavingPredicate.onProperty(column.cls(), column.prop(), toOp(op), lit.text());
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
@@ -433,9 +552,9 @@ public final class OqlParser {
                         case "<>", "!=" -> "write IS NOT NULL instead";
                         default -> "test for a missing value with IS NULL or IS NOT NULL";
                     };
-            throw new OqlParseException("'" + op.text() + " NULL' at position " + op.pos()
+            throw refuse("'" + op.text() + " NULL' at position " + op.pos()
                     + " is never true — a comparison with NULL is unknown for every row; "
-                    + hint + ".");
+                    + hint + ".", op, Expected.LITERAL);
         }
         return parseLiteral();
     }
@@ -448,14 +567,15 @@ public final class OqlParser {
             return new Token(t.kind(), t.text().toUpperCase(Locale.ROOT), t.pos());
         }
         if (t.kind() == Kind.QUOTED) {
-            throw new OqlParseException("Expected literal at position " + t.pos() + ", got the quoted"
+            throw refuse("Expected literal at position " + t.pos() + ", got the quoted"
                     + " identifier \"" + t.text() + "\" — string literals take single quotes: '"
-                    + Names.sqlLiteral(t.text()) + "'");
+                    + Names.sqlLiteral(t.text()) + "'", t, Expected.LITERAL);
         }
-        throw new OqlParseException("Expected literal at position " + t.pos() + ", got '" + t.text() + "'");
+        throw refuse("Expected literal at position " + t.pos() + ", got '" + t.text() + "'",
+                t, Expected.LITERAL);
     }
 
-    private static OqlQuery.Op toOp(Token t) {
+    private OqlQuery.Op toOp(Token t) {
         return switch (t.text()) {
             case "="       -> OqlQuery.Op.EQ;
             case "<>", "!="-> OqlQuery.Op.NE;
@@ -463,7 +583,8 @@ public final class OqlParser {
             case "<="      -> OqlQuery.Op.LE;
             case ">"       -> OqlQuery.Op.GT;
             case ">="      -> OqlQuery.Op.GE;
-            default -> throw new OqlParseException("Unknown operator '" + t.text() + "' at position " + t.pos());
+            default -> throw refuse(
+                    "Unknown operator '" + t.text() + "' at position " + t.pos(), t, Expected.KNOWN_OPERATOR);
         };
     }
 
@@ -483,7 +604,7 @@ public final class OqlParser {
             case "AVG"   -> OqlQuery.AggFn.AVG;
             case "MIN"   -> OqlQuery.AggFn.MIN;
             case "MAX"   -> OqlQuery.AggFn.MAX;
-            default -> throw new OqlParseException("Unknown aggregate function '" + t.text() + "'");
+            default -> throw refuse("Unknown aggregate function '" + t.text() + "'", t, Expected.AGGREGATE);
         };
     }
 
@@ -500,27 +621,48 @@ public final class OqlParser {
         return isKeyword(peek(), kw);
     }
 
+    private <T> List<T> commaList(Supplier<T> item) {
+        List<T> list = new ArrayList<>();
+        list.add(item.get());
+        while (peek().kind() == Kind.COMMA) { consume(); list.add(item.get()); }
+        return list;
+    }
+
+    private record Qualified(String cls, String prop) {}
+
+    private Qualified expectQualified() {
+        String cls = expectName("a class name", Expected.CLASS_NAME);
+        expect(Kind.DOT);
+        return new Qualified(cls, expectName("a property name", Expected.PROPERTY_NAME));
+    }
+
+    private @Nullable String optionalAlias() {
+        if (!peekKeyword("as")) return null;
+        consume();
+        return expectName("an alias name", Expected.ALIAS_NAME);
+    }
+
     /** A class, property, join-property or alias name: any word, keyword-spelled or not, or a quoted identifier. */
-    private String expectName(String what) {
+    private String expectName(String what, Expected expected) {
         Token t = consume();
         if (t.kind() != Kind.WORD && t.kind() != Kind.QUOTED)
-            throw new OqlParseException("Expected " + what + " at position " + t.pos()
-                    + ", got " + describe(t));
+            throw refuse("Expected " + what + " at position " + t.pos()
+                    + ", got " + describe(t), t, expected);
         return t.text();
     }
 
     private void expectKeyword(String kw) {
         Token t = consume();
         if (!isKeyword(t, kw))
-            throw new OqlParseException("Expected '" + kw.toUpperCase(Locale.ROOT)
-                    + "' at position " + t.pos() + ", got " + describe(t));
+            throw refuse("Expected '" + kw.toUpperCase(Locale.ROOT)
+                    + "' at position " + t.pos() + ", got " + describe(t), t, Expected.SELECT);
     }
 
     private Token expect(Kind kind) {
         Token t = consume();
         if (t.kind() != kind)
-            throw new OqlParseException("Expected " + describe(kind) + " at position " + t.pos()
-                    + ", got " + describe(t));
+            throw refuse("Expected " + describe(kind) + " at position " + t.pos()
+                    + ", got " + describe(t), t, expectedOf(kind));
         return t;
     }
 
@@ -529,6 +671,17 @@ public final class OqlParser {
             case EOF -> "the end of the query";
             case QUOTED -> "\"" + t.text().replace("\"", "\"\"") + "\"";
             default -> "'" + t.text() + "'";
+        };
+    }
+
+    private static Expected expectedOf(Kind kind) {
+        return switch (kind) {
+            case DOT -> Expected.DOT;
+            case OP -> Expected.OPERATOR;
+            case ARROW -> Expected.ARROW;
+            case NUMBER -> Expected.NUMBER;
+            case EOF -> Expected.END;
+            default -> Expected.PUNCTUATION;
         };
     }
 

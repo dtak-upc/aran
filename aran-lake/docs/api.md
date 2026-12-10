@@ -5,8 +5,21 @@ All endpoints require:
 * `Authorization: Bearer <secret>` — one of the configured caller secrets
   (see ADR 005).
 * `X-Tenant-Id: <uuid>` — the tenant the request operates on.
-* `X-Actor-Id: <uuid>` — optional, identifies the human behind a request
-  for audit.
+* `X-Actor-Id: <uuid>` — optional, identifies the Aran user behind a request
+  for audit. The lake records it as `created_by` on the snapshots, uploads
+  and import jobs the request creates (and an import's snapshot carries its
+  job's). It is attribution asserted by a caller that has already
+  authenticated with a shared secret, not authority: the lake checks nothing
+  against it, and a caller holding a secret can name any user. On the routes
+  that record it (snapshot init and complete, `POST /api/imports`) a
+  malformed value is a 400; every other route ignores the header. Aran sends
+  it whenever a user, or a job a user started, is behind the call, and omits
+  it for its own scheduled work.
+* `X-Correlation-ID: <string>` — optional. Bound to every lake log line of the
+  request as `correlation_id` (trimmed, at most 128 characters; blank is
+  ignored). Aran sends the id of the user request or job behind the call, and
+  FREYJA forwards the one Aran sent it, so one id threads all three services'
+  logs. It is used for nothing else.
 
 Errors are JSON: `{"detail": "<message>"}`. Status codes follow standard
 REST conventions.
@@ -108,10 +121,9 @@ Execute SQL against a snapshot. The source is bound as the view
 }
 ```
 
-Default response: Arrow IPC stream
-(`Content-Type: application/vnd.apache.arrow.stream`). Send
-`Accept: application/json` for a JSON-shaped response (small results
-only — JSON loses type fidelity).
+Response: an Arrow IPC stream
+(`Content-Type: application/vnd.apache.arrow.stream`), whatever the
+request's `Accept` header or query string asks for — there is no JSON form.
 
 Response headers:
 
@@ -125,8 +137,15 @@ the bound snapshot (`read_*`/`*_scan`/`duckdb_*`, a bare string literal in
 semicolon anywhere but the very end is refused, because the runner
 executes your SQL inside its own `SELECT * FROM (…) LIMIT n` wrapper.
 
+The screen is not the boundary. Before your SQL runs, the connection is
+limited to the bound snapshot object and its configuration is locked: a
+statement that names another object, a local file or a URL fails with a
+permission error (400), and a `SET` or `RESET` cannot undo it. Each query
+spills to a temporary directory of its own, so it cannot read another
+query's spill files either.
+
 Returns 400 on rejected SQL, 400 on unsupported snapshot format, 404 on
-missing snapshot, 408 on query timeout.
+missing snapshot, 408 on query timeout; the lake then interrupts the timed-out query.
 
 ## Imports
 
@@ -170,14 +189,20 @@ Poll job status. Returns 200 or 404.
 }
 ```
 
-State machine: `PENDING → RUNNING → {SUCCEEDED | FAILED}`.
+State machine: `PENDING → RUNNING → {SUCCEEDED | FAILED}`. A job the lake
+was running when it stopped or restarted ends FAILED with an `error_message`
+that starts with `interrupted:`; resubmit it.
 
 ## Health
 
 ### `GET /health`
 
-No auth. Returns 200 with the service version. Liveness only — does not
-check Postgres or Garage connectivity.
+No auth. Runs `SELECT 1` against the catalog database. Returns 200 with
+`{"status": "ok", "version": …, "database": "ok"}` when it answers, and 503
+with `"status": "degraded"` and `"database": "error: <exception class>"` when
+it does not. It does not check Garage. The container healthcheck, the
+development start script and Aran's System page read the status code, so a
+lake whose database is down shows as down.
 
 ## Supported snapshot formats (query)
 

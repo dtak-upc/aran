@@ -1,17 +1,15 @@
 """
 PROFILE operator — Aran-facing entrypoint.
 
-This is the function Aran's PROFILE operator dispatcher calls. It is a
-plain Python function (no HTTP, no framework) so that Aran can either:
-
-* call it as a library through whatever Python-from-Java bridge Aran
-  uses (GraalPy, Py4J, subprocess + stdio), or
-* call it over HTTP via the optional sidecar in ``api/profile_api.py``.
+This is the function behind the sidecar's ``/operators/profile``
+(``api/profile_api.py``), which Aran's ProfilingOperator calls over HTTP.
+It is a plain Python function (no HTTP, no framework): the endpoint maps
+its typed exceptions to status codes, and tests drive it without a server.
 
 The contract:
 
   Input:   (tenant_id, snapshot_id | scan_expression, options,
-            lake_config, [actor_id])
+            lake_config, [actor_id], [correlation_id])
   Output:  ProfileSet
   Errors:  domain-typed exceptions (ProfileOperatorError subclasses)
 
@@ -30,6 +28,7 @@ path.
 """
 from __future__ import annotations
 
+import dataclasses
 import logging
 import time
 from uuid import UUID
@@ -104,6 +103,7 @@ def execute_profile(
     options: ProfileOptions = ProfileOptions(),
     lake_config: LakeConfig | None = None,
     actor_id: UUID | None = None,
+    correlation_id: str | None = None,
     shared_http_client: httpx.Client | None = None,
     wrapper_sql: str | None = None,
     scan_expression: str | None = None,
@@ -138,6 +138,10 @@ def execute_profile(
     actor_id
         Optional user UUID for audit. Forwarded to the lake as
         ``X-Actor-Id``.
+    correlation_id
+        Optional id of the Aran request (or job) behind this call.
+        Forwarded to the lake as ``X-Correlation-ID``, so the lake's log
+        lines for these reads name it.
     shared_http_client
         Optional ``httpx.Client`` for connection reuse across calls.
         If None, one is created and closed per call. Unused on the scan
@@ -174,10 +178,8 @@ def execute_profile(
     # Override the source_label so the returned ProfileSet carries the
     # snapshot UUID without the caller having to thread it through. A
     # federated scan has no snapshot to name, so the caller's label stays.
-    options = ProfileOptions(
-        varchar_only=options.varchar_only,
-        explicit_columns=options.explicit_columns,
-        max_concurrent_column_queries=options.max_concurrent_column_queries,
+    options = dataclasses.replace(
+        options,
         source_label=str(snapshot_id) if snapshot_id is not None else options.source_label,
     )
 
@@ -204,6 +206,7 @@ def execute_profile(
                 tenant_id=tenant_id,
                 snapshot_id=snapshot_id,
                 actor_id=actor_id,
+                correlation_id=correlation_id,
                 client=shared_http_client,
                 wrapper_sql=wrapper_sql,
             )

@@ -90,13 +90,13 @@ public class CubeService {
      * the referential edges with their trust tiers. A passthrough — the engine owns the evidence,
      * this owns only the parse.
      */
-    public CubeEvidence evidence(TenantContext tenant) {
+    public CubeEvidence evidence(TenantContext tenant, UUID projectId) {
         OperatorRequest request = new OperatorRequest(
-                tenant.value(), null, "cube-evidence", Map.of());
+                tenant.value(), null, "cube-evidence", Map.of("projectId", projectId.toString()));
         OperatorResult result = orchestrator.execute("query-engine", request);
         if (!result.success()) {
             throw new IllegalStateException("Cube evidence unavailable: "
-                    + (result.errorMessage() != null ? result.errorMessage() : result.errorCode()));
+                    + result.errorMessageOr(result.errorCode()));
         }
         return CubeEvidence.parse(result.data().get("evidence"), objectMapper);
     }
@@ -116,7 +116,7 @@ public class CubeService {
                                @Nullable String description, String factClassIri,
                                List<CubeMeasure> measures, List<CubeDimension> dimensions,
                                @Nullable CubeCalendar calendar, @Nullable UUID actor) {
-        CubeEvidence evidence = evidence(tenant);
+        CubeEvidence evidence = evidence(tenant, projectId);
 
         // Pre-empt the V40 unique constraint: without this the collision surfaces as a raw
         // DataIntegrityViolationException from product creation — a 500 — instead of a 400
@@ -129,7 +129,7 @@ public class CubeService {
                     "cube name '" + trimmedName + "' already exists in this project");
         }
 
-        GraphVersion current = graphStore.currentVersion(tenant);
+        GraphVersion current = graphStore.currentVersion(tenant, projectId);
         if (current == null) {
             throw new IllegalArgumentException(
                     "No schema version to pin — promote an integrated schema first.");
@@ -140,7 +140,7 @@ public class CubeService {
                             + "; a cube pins an ACTIVE version — promote it first.");
         }
 
-        CubeDefinition cube = new CubeDefinition(UUID.randomUUID(), UUID.fromString(tenant.value()),
+        CubeDefinition cube = new CubeDefinition(UUID.randomUUID(), tenant.uuid(),
                 projectId, name.trim(), description, factClassIri, measures, dimensions, calendar,
                 List.of(), current.id(), actor == null ? null : actor.toString(), Instant.now());
         validate(cube, evidence);
@@ -318,11 +318,9 @@ public class CubeService {
      * promise {@code CubeNames} makes — so each one is checked against the authority that names
      * tables, {@link ProductCatalog}, before anything is created.
      *
-     * <p>Tenant-wide, not project-wide (S17): {@code data_product} is unique per project, but the
-     * JDBC {@code products} tree, the Iceberg catalog and MCP are one namespace per tenant. A
-     * product in another project normalising to {@code <cube>_fact} used to pass a project-scoped
-     * check and push the fact table to a suffixed name nobody could find again. The same check
-     * also answers the same-project collision data_product's unique constraint would have raised
+     * <p>Over the cube's project, because each project's products are one namespace of tables:
+     * the engine, the JDBC {@code products} tree and the Iceberg catalog all serve one project's
+     * products. The check answers the collision data_product's unique constraint would have raised
      * as a 500, a name the catalog would prefix to keep it off a graph-view prefix, and two star
      * products of one cube deriving the same name (cube {@code s} with a dimension {@code fact}).
      */
@@ -331,7 +329,7 @@ public class CubeService {
         wanted.add(cube.factProductName());
         cube.dimensions().forEach(dimension -> wanted.add(cube.dimensionProductName(dimension)));
 
-        ProductCatalog catalog = ProductCatalog.of(products.listAll(tenant));
+        ProductCatalog catalog = products.catalog(tenant, cube.projectId());
         Set<String> claimedByThisStar = new HashSet<>();
         for (String productName : wanted) {
             if (!claimedByThisStar.add(productName)) {
@@ -346,13 +344,8 @@ public class CubeService {
                         + " views; pick another cube name");
             }
             catalog.byName(table).ifPresent(holder -> {
-                throw new IllegalArgumentException(holder.product().projectId().equals(cube.projectId())
-                        ? "a data product named '" + holder.product().name()
-                                + "' already exists in this project — pick another cube or dimension name"
-                        : "a data product named '" + holder.product().name() + "' in another project"
-                                + " of this tenant already holds the table name '" + table
-                                + "' — product tables share one namespace per tenant, so pick"
-                                + " another cube or dimension name");
+                throw new IllegalArgumentException("a data product named '" + holder.product().name()
+                        + "' already exists in this project — pick another cube or dimension name");
             });
         }
     }

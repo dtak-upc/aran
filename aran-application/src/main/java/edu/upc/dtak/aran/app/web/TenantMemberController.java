@@ -1,16 +1,18 @@
 package edu.upc.dtak.aran.app.web;
 
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
+import io.swagger.v3.oas.annotations.tags.Tag;
 import edu.upc.dtak.aran.app.identity.CurrentUserResolver;
 import edu.upc.dtak.aran.core.domain.TenantRole;
-import edu.upc.dtak.aran.core.service.MemberConflictException;
 import edu.upc.dtak.aran.core.service.MemberDepartureService;
 import edu.upc.dtak.aran.core.service.TenantMemberService;
 import jakarta.validation.constraints.Email;
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Size;
 import jakarta.validation.Valid;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
-import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -20,7 +22,6 @@ import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
-import org.springframework.web.server.ResponseStatusException;
 
 import java.net.URI;
 import java.util.List;
@@ -40,6 +41,7 @@ import java.util.UUID;
  * {@link TenantMemberService} rather than here — the service is the thing that must not be callable
  * by a member, and a check in the controller would protect only this door.
  */
+@Tag(name = "Organization")
 @RestController
 @RequestMapping("/api/tenant/members")
 @NullMarked
@@ -50,8 +52,8 @@ public class TenantMemberController {
      *             common case is adding a colleague and the safe default is the lesser power
      */
     public record CreateMemberRequest(
-            @NotBlank @Email String email,
-            @NotBlank String displayName,
+            @NotBlank @Email @Size(max = 320) String email,
+            @NotBlank @Size(max = 256) String displayName,
             @Nullable String role) {}
 
     public record ChangeRoleRequest(@NotBlank String role) {}
@@ -86,24 +88,23 @@ public class TenantMemberController {
         this.currentUser = currentUser;
     }
 
+    @Operation(operationId = "listTenantMembers")
     @GetMapping
     public List<TenantMemberService.MemberView> list() {
         return members.listMembers(currentUser.require());
     }
 
+    @Operation(operationId = "createTenantMember")
+    @ApiResponse(responseCode = "201", description = "Created.")
+    @ApiResponse(responseCode = "402")
+    @ApiResponse(responseCode = "409", description = "The person cannot be added: errorCode is ALREADY_A_MEMBER, "
+            + "MEMBER_OF_ANOTHER_ORGANIZATION, ACCOUNT_NEVER_SIGNED_IN, "
+            + "NOT_REMOVED_FROM_THIS_ORGANIZATION, DEMONSTRATION_ACCOUNT or ACCOUNT_EXISTS.")
     @PostMapping
     public ResponseEntity<CreatedMemberResponse> create(
             @Valid @RequestBody CreateMemberRequest body) {
-        TenantMemberService.CreatedMember created;
-        try {
-            created = members.createMember(
-                    currentUser.require(), body.email(), body.displayName(), parseRole(body.role()));
-        } catch (MemberConflictException e) {
-            // 409 with the service's own sentence — "already a member", "belongs to another
-            // organization". Before this the identity provider's refusal reached the client as a
-            // bare 500 on every retry (audit J7-F2).
-            throw new ResponseStatusException(HttpStatus.CONFLICT, e.getMessage(), e);
-        }
+        TenantMemberService.CreatedMember created = members.createMember(
+                currentUser.require(), body.email(), body.displayName(), parseRole(body.role()));
 
         return ResponseEntity
                 .created(URI.create("/api/tenant/members/" + created.member().userId()))
@@ -111,6 +112,7 @@ public class TenantMemberController {
                         created.reinstated()));
     }
 
+    @Operation(operationId = "changeTenantMemberRole")
     @PutMapping("/{userId}/role")
     public TenantMemberService.MemberView changeRole(@PathVariable UUID userId,
                                                      @Valid @RequestBody ChangeRoleRequest body) {
@@ -118,6 +120,7 @@ public class TenantMemberController {
     }
 
     /** Returns the new temporary password once — the admin-side half of "I forgot mine". */
+    @Operation(operationId = "resetTenantMemberPassword")
     @PostMapping("/{userId}/password")
     public ResponseEntity<CreatedMemberResponse> resetPassword(@PathVariable UUID userId) {
         String password = members.resetPassword(currentUser.require(), userId);
@@ -133,6 +136,7 @@ public class TenantMemberController {
      * 200 with what the removal did, rather than 204: the owner is told which projects are now
      * theirs to look after, which a bare "done" could not say.
      */
+    @Operation(operationId = "removeTenantMember")
     @DeleteMapping("/{userId}")
     public RemovedMemberResponse remove(@PathVariable UUID userId) {
         MemberDepartureService.Departure departure =

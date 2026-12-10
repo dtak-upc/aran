@@ -21,8 +21,8 @@ import type {
 
 /**
  * The suggestion rules behind the "shape as cube" wizard, tested where they live: pure
- * functions over an evidence payload, no DOM and no backend (this project has no jsdom, and
- * these need none). What is asserted here is deliberately the *judgement*, not the plumbing —
+ * functions over an evidence payload, no DOM and no backend (the node `unit` project; these need
+ * neither). What is asserted here is deliberately the *judgement*, not the plumbing —
  * that a dimension-shaped class is demoted with a reason rather than hidden, that a
  * HYPOTHESIS edge is never pre-ticked, that a join key is offered-and-excluded rather than
  * silently dropped, and that two columns with similar distinct counts are not called a

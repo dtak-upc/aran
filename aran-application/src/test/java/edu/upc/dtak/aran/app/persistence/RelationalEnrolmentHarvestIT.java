@@ -9,6 +9,7 @@ import edu.upc.dtak.aran.core.domain.DeclaredForeignKey;
 import edu.upc.dtak.aran.core.domain.DeclaredForeignKeyRepository;
 import edu.upc.dtak.aran.core.domain.Project;
 import edu.upc.dtak.aran.core.domain.ProjectMember;
+import edu.upc.dtak.aran.core.domain.ProjectRole;
 import edu.upc.dtak.aran.core.domain.ProjectRepository;
 import edu.upc.dtak.aran.core.domain.RelationalCatalogHarvestTrigger;
 import edu.upc.dtak.aran.core.domain.RelationalDatabaseRepository;
@@ -130,7 +131,7 @@ class RelationalEnrolmentHarvestIT extends BaseIntegrationTest {
         project = projects.save(ctx, new Project(
                 UUID.randomUUID(), tenantId, "Harvest-" + suffix, "", userId, Instant.now()));
         projects.addMember(ctx, new ProjectMember(
-                UUID.randomUUID(), project.id(), userId, Instant.now()));
+                UUID.randomUUID(), project.id(), userId, Instant.now(), ProjectRole.ADMIN));
         repository = (RelationalDatabaseRepository) repositories.save(ctx, new RelationalDatabaseRepository(
                 UUID.randomUUID(), project.id(), tenantId, "src-" + suffix, "",
                 "POSTGRESQL", "localhost", 5432, "srcdb", "u", "pw", "public", true));

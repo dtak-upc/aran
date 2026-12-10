@@ -18,11 +18,16 @@ export class RepositoriesPage {
     // disabled beside `repos-load-error`, and this click then times out on a visible error
     // instead of being retried past it.
     await this.page.getByTestId('repos-new-button').click();
-    await expect(this.page.getByTestId(`repos-project-${projectName}`)).toBeVisible();
-
-    await this.page.getByTestId(`repos-project-${projectName}`).click();
-    await this.page.getByTestId('repos-project-confirm').click();
+    // With one project the caller may change, the form opens on it without asking which.
+    const pick = this.page.getByTestId(`repos-project-${projectName}`);
+    const formProject = this.page.getByTestId('repo-form-project');
+    await expect(pick.or(formProject)).toBeVisible();
+    if (await pick.isVisible()) {
+      await pick.click();
+      await this.page.getByTestId('repos-project-confirm').click();
+    }
     await expect(this.page.getByTestId('repo-name-input')).toBeVisible();
+    await expect(formProject).toContainText(projectName);
   }
 
   /**
@@ -41,12 +46,23 @@ export class RepositoriesPage {
     return row;
   }
 
+  /**
+   * Pick a kind in the connector gallery (UI Tier C3, J2-F18) — the radio-card group that replaced
+   * the kind dropdown — and wait for the card to report itself selected, so a kind the instance
+   * cannot serve (disabled) fails here by name instead of filling the wrong form.
+   */
+  private async chooseKind(type: string): Promise<void> {
+    const card = this.page.getByTestId(`repo-kind-${type}`);
+    await card.click();
+    await expect(card).toHaveAttribute('data-selected', 'true');
+  }
+
   /** Upload-only since D1: a name is all a file-system repository takes. */
   async createFileSystem(projectName: string, name: string): Promise<void> {
     await this.openDialogFor(projectName);
     await this.page.getByTestId('repo-name-input').fill(name);
     await this.page.getByTestId('repo-description-input').fill('e2e uploads');
-    await this.page.getByTestId('repo-type-select').selectOption('FILE_SYSTEM');
+    await this.chooseKind('FILE_SYSTEM');
     await expect(this.page.getByTestId('repo-filesystem-upload-note')).toBeVisible();
     await this.page.getByTestId('repo-submit').click();
     await this.expectRow(name, projectName, 'FILE SYSTEM');
@@ -71,18 +87,23 @@ export class RepositoriesPage {
     await expect(this.page.getByTestId('repos-toast')).toContainText(message, { timeout: 60_000 });
   }
 
-  /** Points at the compose `source-postgres` service seeded with `affiliations`. */
-  async createPostgres(projectName: string, name: string): Promise<void> {
+  /**
+   * Points at the compose `source-postgres` service seeded with `affiliations`. `federated` ticks
+   * "Federated Execution": queries then read the database live, and a table imported from it also
+   * keeps a lake copy — a dual-access dataset, the one shape placement chooses between (q3).
+   */
+  async createPostgres(projectName: string, name: string, opts: { federated?: boolean } = {}): Promise<void> {
     await this.openDialogFor(projectName);
     await this.page.getByTestId('repo-name-input').fill(name);
     await this.page.getByTestId('repo-description-input').fill('e2e federated source');
-    await this.page.getByTestId('repo-type-select').selectOption('RELATIONAL_DB');
+    await this.chooseKind('RELATIONAL_DB');
     await this.page.getByTestId('repo-host-input').fill('localhost');
     await this.page.getByTestId('repo-port-input').fill(String(PORTS.sourcePostgres));
     await this.page.getByTestId('repo-database-input').fill('sourcedb');
     await this.page.getByTestId('repo-schema-input').fill('public');
     await this.page.getByTestId('repo-username-input').fill('source');
     await this.page.getByTestId('repo-password-input').fill('source');
+    if (opts.federated) await this.page.getByTestId('repo-federated-input').check();
     await this.page.getByTestId('repo-submit').click();
     await this.expectRow(name, projectName, 'RELATIONAL DB');
   }

@@ -2,14 +2,16 @@ package edu.upc.dtak.aran.operators.bootstrapping;
 
 import edu.upc.dtak.aran.core.domain.ObjectStorageExtractor;
 import edu.upc.dtak.aran.core.domain.ObjectStorageRepository;
+import edu.upc.dtak.aran.core.domain.ParquetExtract;
+import edu.upc.dtak.aran.core.net.OutboundAddressGuard;
 import edu.upc.dtak.aran.core.source.DuckDbS3Config;
+import edu.upc.dtak.aran.core.source.SnapshotFormats;
 import edu.upc.dtak.aran.core.util.DuckDbSession;
 import edu.upc.dtak.aran.core.util.Names;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
-import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import org.jspecify.annotations.NullMarked;
@@ -44,18 +46,26 @@ import org.springframework.stereotype.Component;
 @Component
 public final class DuckDbObjectStorageExtractor implements ObjectStorageExtractor {
 
+    private final OutboundAddressGuard addressGuard;
+
+    public DuckDbObjectStorageExtractor(OutboundAddressGuard addressGuard) {
+        this.addressGuard = addressGuard;
+    }
+
     @Override
-    public Extracted extract(ObjectStorageRepository repository, String objectKey, String format,
-                             long maxBytes) {
+    public ParquetExtract extract(ObjectStorageRepository repository, String objectKey, String format,
+                                  long maxBytes) {
+        // The endpoint was screened when it was saved, but it may resolve elsewhere now: screen
+        // it where it is dialled, as the other extractors do.
+        addressGuard.checkRepository(repository);
         String normalizedFormat = ObjectStorageBootstrap.normalizeFormat(format);
         String s3Url = "s3://" + repository.bucketName() + "/" + objectKey;
-        String readExpr = ObjectStorageBootstrap.readExpression(normalizedFormat, s3Url);
+        String readExpr = SnapshotFormats.readExpression(normalizedFormat, s3Url);
         DuckDbS3Config s3 = DuckDbS3Config.from(repository);
 
         Path parquet = null;
         try {
             parquet = Files.createTempFile("aran-obj-extract-", ".parquet");
-            String targetLiteral = Names.sqlLiteral(parquet.toAbsolutePath().toString());
 
             try (Connection conn = DuckDbSession.open();
                  Statement stmt = conn.createStatement()) {
@@ -72,28 +82,9 @@ public final class DuckDbObjectStorageExtractor implements ObjectStorageExtracto
                             "failed to bind S3 credentials for bucket '" + repository.bucketName() + "'");
                 }
 
-                // COPY TO overwrites, but the temp file already exists (createTempFile made it) and
-                // DuckDB's COPY refuses to clobber unless told; delete it first so COPY writes fresh.
-                Files.deleteIfExists(parquet);
-                try {
-                    stmt.execute("COPY (SELECT * FROM " + readExpr + ") TO '" + targetLiteral
-                            + "' (FORMAT PARQUET)");
-                } catch (SQLException e) {
-                    // readExpr names read_parquet('s3://bucket/key') only — no secret — so echoing
-                    // the message is safe and is the most useful thing when a key/region/object is
-                    // wrong.
-                    throw new IllegalStateException(
-                            "failed to copy object '" + s3Url + "': " + e.getMessage(), e);
-                }
-
-                long sizeBytes = Files.size(parquet);
-                if (sizeBytes > maxBytes) {
-                    throw new IllegalStateException("object '" + s3Url + "' produced " + sizeBytes
-                            + " bytes of parquet, over the " + maxBytes + "-byte import ceiling");
-                }
-
-                long rowCount = countRows(stmt, targetLiteral);
-                return new Extracted(Files.readAllBytes(parquet), rowCount);
+                // readExpr names read_parquet('s3://bucket/key') only — no secret.
+                String subject = "object '" + s3Url + "'";
+                return ParquetCopy.copy(stmt, readExpr, parquet, maxBytes, subject, subject);
             }
         } catch (SQLException e) {
             throw new IllegalStateException("DuckDB error copying object storage: " + e.getMessage(), e);
@@ -109,13 +100,6 @@ public final class DuckDbObjectStorageExtractor implements ObjectStorageExtracto
                     // otherwise successful copy.
                 }
             }
-        }
-    }
-
-    private static long countRows(Statement stmt, String targetLiteral) throws SQLException {
-        try (ResultSet rs = stmt.executeQuery(
-                "SELECT count(*) FROM read_parquet('" + targetLiteral + "')")) {
-            return rs.next() ? rs.getLong(1) : 0L;
         }
     }
 }

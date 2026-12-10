@@ -1,8 +1,13 @@
 package edu.upc.dtak.aran.core.service;
 
+import java.time.Duration;
+import java.time.temporal.ChronoUnit;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Properties;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Registry holding JDBC driver metadata (class names, download URLs, URL templates, and SHA-256 hashes).
@@ -16,7 +21,84 @@ public final class JdbcDriverRegistry {
             String urlTemplate,
             String jarDownloadUrl,
             String expectedSha256
-    ) {}
+    ) {
+        /**
+         * The JDBC URL for one database: every JDBC connection Aran opens to a relational
+         * source — the connection test, the table listing and preview, the extract, the harvest
+         * and the live bootstrap — builds it here, so none can reach a different database from the
+         * others.
+         */
+        public String url(String host, int port, String database) {
+            return urlTemplate
+                    .replace("{host}", host)
+                    .replace("{port}", String.valueOf(port))
+                    .replace("{database}", database);
+        }
+    }
+
+    /**
+     * How long a connect to a relational source may take. A host that is down refuses in
+     * milliseconds, but a blackholed one (a firewall dropping packets) answers nothing, and an
+     * unbounded connect then waits out the OS's TCP retry schedule (60 to 130 s) inside a web
+     * request. Bounded per connection rather than with {@code DriverManager.setLoginTimeout},
+     * which is JVM-global state shared with the connection pool.
+     */
+    public static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(10);
+
+    /**
+     * How long an interactive probe (connection test, table list, preview) may wait between two
+     * packets. Without it a server that accepts and then never speaks holds the request for ever.
+     * A bulk extract passes no socket timeout: it reads a whole table, and a long gap between
+     * packets is legitimate there.
+     */
+    public static final Duration PROBE_SOCKET_TIMEOUT = Duration.ofSeconds(60);
+
+    /**
+     * The unit each driver reads its {@code connectTimeout} and {@code socketTimeout} properties
+     * in, as each driver documents them: seconds for PgJDBC, milliseconds for MySQL Connector/J
+     * and MariaDB Connector/J. One shared number would mean "10 milliseconds" on two of the three
+     * and fail every connection. An engine missing here (Oracle, SQL Server, HBase) gets its
+     * credentials only: a property name nobody has checked against its driver is worse than no
+     * bound.
+     */
+    private static final Map<String, ChronoUnit> TIMEOUT_UNITS = Map.of(
+            "POSTGRESQL", ChronoUnit.SECONDS,
+            "MYSQL", ChronoUnit.MILLIS,
+            "MARIADB", ChronoUnit.MILLIS);
+
+    /**
+     * Every connection Aran opens to a relational source takes its driver properties here: the
+     * credentials, {@link #CONNECT_TIMEOUT}, and {@code socketTimeout} when given, each in the
+     * engine driver's own property and unit.
+     */
+    public static Properties connectionProperties(@Nullable String engine, @Nullable String user,
+            @Nullable String password, @Nullable Duration socketTimeout) {
+        Properties props = credentials(user, password);
+        ChronoUnit unit = engine == null ? null : TIMEOUT_UNITS.get(engine.toUpperCase(Locale.ROOT).trim());
+        if (unit != null) {
+            props.setProperty("connectTimeout", inUnit(CONNECT_TIMEOUT, unit));
+            if (socketTimeout != null) {
+                props.setProperty("socketTimeout", inUnit(socketTimeout, unit));
+            }
+        }
+        return props;
+    }
+
+    private static String inUnit(Duration d, ChronoUnit unit) {
+        return String.valueOf(unit == ChronoUnit.SECONDS ? d.toSeconds() : d.toMillis());
+    }
+
+    /** The driver properties carrying a connection's credentials; an absent one is left unset. */
+    public static Properties credentials(@Nullable String user, @Nullable String password) {
+        Properties props = new Properties();
+        if (user != null) {
+            props.setProperty("user", user);
+        }
+        if (password != null) {
+            props.setProperty("password", password);
+        }
+        return props;
+    }
 
     private static final Map<String, DriverMetadata> REGISTRY = new HashMap<>();
 

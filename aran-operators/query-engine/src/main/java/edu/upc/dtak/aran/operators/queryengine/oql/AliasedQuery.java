@@ -6,11 +6,10 @@ import org.jspecify.annotations.Nullable;
 import java.util.List;
 
 /**
- * Internal alias-based OQL AST used by {@link OqlPlanner}.
+ * Internal alias-based OQL AST used by {@code OqlPlanner}.
  *
  * <p>Produced by {@link OqlLowerer}. Projections include aggregate functions; group-by keys and
  * having predicates are expressed in terms of synthetic aliases (t0, t1 …).
- * Must not be deleted until Phase 15 (OqlRewriter retirement).
  */
 @NullMarked
 public final class AliasedQuery {
@@ -42,22 +41,20 @@ public final class AliasedQuery {
             return new Projection(alias, property, as, false, fn);
         }
         public boolean isAggregate() { return aggFn != null; }
-    }
 
-    public enum Op {
-        EQ("="), NE("<>"), LT("<"), LE("<="), GT(">"), GE(">="),
-        IS_NULL("IS NULL"), IS_NOT_NULL("IS NOT NULL");
-        private final String sql;
-        Op(String sql) { this.sql = sql; }
-        public String sql() { return sql; }
-    }
-
-    public record Predicate(String alias, String property, Op op, String literal, boolean or) {
-        /** Backward-compatible constructor: or=false. */
-        Predicate(String alias, String property, Op op, String literal) {
-            this(alias, property, op, literal, false);
+        /**
+         * The name of this projection's output column: its {@code AS} alias, else the aggregate's
+         * display name, else the property. The planner names the column with it and ORDER BY
+         * looks the column up by it, so the two cannot disagree. A star names a column per
+         * property and has no single name.
+         */
+        public String outputName() {
+            if (star) throw new IllegalStateException("A star projection has no single output name.");
+            return as != null ? as : aggFn != null ? aggFn.display() : property;
         }
     }
+
+    public record Predicate(String alias, String property, OqlQuery.Op op, String literal, boolean or) {}
 
     /** A group-by key expressed with a synthetic alias instead of a class name. */
     public record GroupKey(String alias, String property) {}
@@ -76,7 +73,7 @@ public final class AliasedQuery {
             OqlQuery.@Nullable AggFn aggFn,
             @Nullable String alias,
             @Nullable String property,
-            Op op,
+            OqlQuery.Op op,
             String literal
     ) {}
 

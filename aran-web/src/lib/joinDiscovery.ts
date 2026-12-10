@@ -8,7 +8,9 @@
  * state rather than guessing one from an empty list.
  */
 
+import { plural } from './format'
 import { iriFragment } from './iri'
+import { wireList } from './wireJson'
 import type { ModelMapping } from '@/services/types'
 
 export type DiscoveryMethod = 'ml' | 'exact'
@@ -70,17 +72,6 @@ function count(raw: unknown): number | null {
   return Number.isFinite(n) ? n : null
 }
 
-function jsonList<T>(raw: unknown): T[] {
-  if (Array.isArray(raw)) return raw as T[]
-  if (typeof raw !== 'string' || raw === '') return []
-  try {
-    const parsed: unknown = JSON.parse(raw)
-    return Array.isArray(parsed) ? (parsed as T[]) : []
-  } catch {
-    return []
-  }
-}
-
 export function parseDiscoveryResult(
   data: Record<string, string> | undefined,
   ctx: { runId: number; threshold: number; method: DiscoveryMethod },
@@ -90,10 +81,10 @@ export function parseDiscoveryResult(
     runId: ctx.runId,
     threshold: ctx.threshold,
     method: ctx.method,
-    candidates: jsonList<JoinCandidate>(d.candidates),
+    candidates: wireList<JoinCandidate>(d.candidates) ?? [],
     degraded: d.degraded === 'true' || d.degraded === true,
     reason: typeof d.reason === 'string' && d.reason !== '' ? d.reason : null,
-    failedColumns: jsonList<string>(d.failedColumns),
+    failedColumns: wireList<string>(d.failedColumns) ?? [],
     pairsScored: count(d.pairsScored),
     unsampledPairs: count(d.unsampledPairs),
     profiledColumnsA: count(d.profiledColumnsA),
@@ -117,8 +108,6 @@ export function discoveryState(run: JoinDiscoveryRun): DiscoveryState {
   if (run.pairsScored !== null && run.pairsScored > 0 && run.unsampledPairs === run.pairsScored) return 'unmeasured'
   return 'none'
 }
-
-const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`
 
 /** The pairs whose overlap was actually measured, when the server said. */
 function measuredPairs(run: JoinDiscoveryRun): number | null {

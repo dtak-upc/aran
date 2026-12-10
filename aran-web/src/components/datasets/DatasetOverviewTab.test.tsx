@@ -30,9 +30,9 @@ describe('DatasetOverviewTab source schema (J2-F13)', () => {
 
   it('says why there is no schema instead of implying profiling would make one', () => {
     const pending = render({ datasetId: 'ds-1', status: 'ready', columns: [] }, { ...DATASET, bootstrapStatus: 'PENDING' })
-    expect(pending).toContain('Bootstrapping')
+    expect(pending).toContain('Its columns are being read')
     const failed = render({ datasetId: 'ds-1', status: 'ready', columns: [] }, { ...DATASET, bootstrapStatus: 'FAILED' })
-    expect(failed).toContain('bootstrap failed')
+    expect(failed).toContain('Its columns could not be read')
   })
 
   it('renders a failed load as a failure with a retry, never as an empty schema', () => {

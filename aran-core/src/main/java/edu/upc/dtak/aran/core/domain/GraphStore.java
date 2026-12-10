@@ -9,6 +9,10 @@ import org.jspecify.annotations.Nullable;
 
 /**
  * Agnostic Port interface for querying, modifying, and versioning semantic RDF triple graphs.
+ *
+ * <p>Each project has its own live schema ({@link SchemaGraphs#active}), so every method about the
+ * live schema takes the project. There is no organization-wide answer: a missing project is an
+ * error, never "all projects".
  */
 @NullMarked
 public interface GraphStore {
@@ -30,14 +34,18 @@ public interface GraphStore {
      * SPARQL {@code COPY}, the same primitive {@code promote} documents as truncating whatever
      * is already in the target graph.
      */
-    GraphVersion replaceDraft(TenantContext tenant, Model fullGraph, AuditedActor actor);
+    GraphVersion replaceDraft(TenantContext tenant, UUID projectId, Model fullGraph, AuditedActor actor);
 
-    /** Promote a draft graph version to active. */
-    GraphVersion promote(TenantContext tenant, UUID draftVersionId, AuditedActor actor);
+    /**
+     * Promote a draft graph version to the project's live schema.
+     *
+     * @throws IllegalArgumentException when the draft is not one of the project's versions
+     */
+    GraphVersion promote(TenantContext tenant, UUID projectId, UUID draftVersionId, AuditedActor actor);
 
-    /** Retrieve the currently active graph version of the tenant. */
+    /** The project's ACTIVE graph version, or null when the project has published none. */
     @Nullable
-    GraphVersion currentVersion(TenantContext tenant);
+    GraphVersion currentVersion(TenantContext tenant, UUID projectId);
 
     /**
      * Read a specific historical/active graph version as an immutable snapshot. Used
@@ -47,7 +55,7 @@ public interface GraphStore {
     Model readVersion(TenantContext tenant, UUID versionId);
 
     /**
-     * Write {@code fullGraph} as a replacement draft, but only if the tenant's active
+     * Write {@code fullGraph} as a replacement draft, but only if the project's active
      * version is still {@code expectedActiveVersionId}; otherwise throw
      * {@link StaleGraphBaseException}. This is the optimistic-concurrency guard that
      * makes an incremental write safe against a concurrent promote: read the base
@@ -57,14 +65,15 @@ public interface GraphStore {
      * expected id and, on a match, reuses {@link #replaceDraft}. Implementations with a
      * cheaper atomic path may override.
      */
-    default GraphVersion replaceDraftFromBase(TenantContext tenant, UUID expectedActiveVersionId,
+    default GraphVersion replaceDraftFromBase(TenantContext tenant, UUID projectId,
+                                              UUID expectedActiveVersionId,
                                               Model fullGraph, AuditedActor actor) {
-        GraphVersion active = currentVersion(tenant);
+        GraphVersion active = currentVersion(tenant, projectId);
         UUID activeId = active == null ? null : active.id();
         if (!Objects.equals(activeId, expectedActiveVersionId)) {
             throw new StaleGraphBaseException(expectedActiveVersionId, activeId);
         }
-        return replaceDraft(tenant, fullGraph, actor);
+        return replaceDraft(tenant, projectId, fullGraph, actor);
     }
 
     /** Add triples (Jena Model) directly to a specific named graph. */

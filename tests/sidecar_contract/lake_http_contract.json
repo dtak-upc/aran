@@ -1,0 +1,211 @@
+{
+  "about": "Every aran-lake route Aran calls: the health probe (an entry with a caller, checked by aran-application's ComponentHealthIndicatorsTest), then the routes the Java client (HttpLakeClient) calls, in the order an upload, a download and an import call them. aran-adapter-persistence's LakeHttpContractTest drives the real client against a stub built from the client's entries; aran-lake's test_java_client_contract.py sends each sample request to the real lake. See README.md beside this file.",
+  "types": "A field's type is string, integer, boolean or object, with |null when the value may be null. A JSON object nests fields; a one-element list means a list whose items have that shape.",
+  "placeholders": "{{tenant}} is the calling tenant, {{base}} the stub's own address (Java only), {{<route>.<field>}} a field of an earlier route's response.",
+  "routes": [
+    {
+      "name": "health",
+      "caller": "ComponentHealthIndicators",
+      "method": "GET",
+      "path": "/health",
+      "headers": [],
+      "status": 200,
+      "response": {},
+      "sample": {
+        "path": {},
+        "response": {}
+      }
+    },
+    {
+      "name": "init_upload",
+      "method": "POST",
+      "path": "/api/datasets/{dataset_id}/snapshots/init",
+      "headers": ["Authorization", "X-Tenant-Id", "X-Actor-Id", "X-Correlation-ID"],
+      "request": {
+        "declared_size_bytes": "integer",
+        "content_type": "string",
+        "format_options": "object"
+      },
+      "status": 201,
+      "response": {
+        "upload_id": "string",
+        "upload_url": "string"
+      },
+      "sample": {
+        "path": {"dataset_id": "0b6f6c1e-4a52-4d6b-9a57-3c0e8f1d2a10"},
+        "request": {
+          "declared_size_bytes": 14,
+          "content_type": "text/csv",
+          "format_options": {}
+        },
+        "response": {
+          "upload_id": "5e1d7c2a-9b0f-4c38-8a61-2f4e6d9b7c01",
+          "upload_url": "{{base}}/object-store/staged"
+        }
+      }
+    },
+    {
+      "name": "complete_upload",
+      "method": "POST",
+      "path": "/api/snapshots/uploads/{upload_id}/complete",
+      "headers": ["Authorization", "X-Tenant-Id", "X-Actor-Id", "X-Correlation-ID"],
+      "request": {
+        "content_hash": "string",
+        "actual_size_bytes": "integer"
+      },
+      "status": 201,
+      "response": {
+        "id": "string"
+      },
+      "sample": {
+        "staged_bytes": "id,name\n1,ada\n",
+        "path": {"upload_id": "{{init_upload.upload_id}}"},
+        "request": {
+          "content_hash": "9b3b4f0a200b3be4cc5c032abb8af321bf7643227b07c8171694cb3688095da6",
+          "actual_size_bytes": 14
+        },
+        "response": {
+          "id": "a3c9e5f1-2d7b-4e08-b6a4-8f1c0d2e3b45"
+        }
+      }
+    },
+    {
+      "name": "download_snapshot",
+      "method": "GET",
+      "path": "/api/snapshots/{snapshot_id}/download",
+      "headers": ["Authorization", "X-Tenant-Id", "X-Correlation-ID"],
+      "status": 200,
+      "response": {
+        "download_url": "string",
+        "content_type": "string|null"
+      },
+      "sample": {
+        "path": {"snapshot_id": "{{complete_upload.id}}"},
+        "response": {
+          "download_url": "{{base}}/object-store/snapshot",
+          "content_type": "text/csv"
+        }
+      }
+    },
+    {
+      "name": "storage_usage",
+      "method": "GET",
+      "path": "/api/tenants/{tenant_id}/storage",
+      "headers": ["Authorization", "X-Tenant-Id", "X-Correlation-ID"],
+      "query": {"dataset_limit": "integer"},
+      "status": 200,
+      "response": {
+        "snapshot_count": "integer",
+        "logical_bytes": "integer",
+        "physical_bytes": "integer",
+        "oldest_snapshot_at": "string|null",
+        "newest_snapshot_at": "string|null",
+        "datasets": [
+          {
+            "dataset_id": "string",
+            "snapshot_count": "integer",
+            "logical_bytes": "integer"
+          }
+        ]
+      },
+      "sample": {
+        "path": {"tenant_id": "{{tenant}}"},
+        "query": {"dataset_limit": 50},
+        "response": {
+          "snapshot_count": 1,
+          "logical_bytes": 14,
+          "physical_bytes": 14,
+          "oldest_snapshot_at": "2026-12-09T10:00:00+00:00",
+          "newest_snapshot_at": "2026-12-09T10:00:00+00:00",
+          "datasets": [
+            {
+              "dataset_id": "0b6f6c1e-4a52-4d6b-9a57-3c0e8f1d2a10",
+              "snapshot_count": 1,
+              "logical_bytes": 14
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "snapshot_inventory",
+      "method": "GET",
+      "path": "/api/tenants/{tenant_id}/snapshot-inventory",
+      "headers": ["Authorization", "X-Tenant-Id", "X-Correlation-ID"],
+      "query": {"limit": "integer", "offset": "integer"},
+      "status": 200,
+      "response": [
+        {
+          "id": "string",
+          "dataset_id": "string",
+          "size_bytes": "integer",
+          "content_hash": "string"
+        }
+      ],
+      "sample": {
+        "path": {"tenant_id": "{{tenant}}"},
+        "query": {"limit": 1000, "offset": 0},
+        "response": [
+          {
+            "id": "a3c9e5f1-2d7b-4e08-b6a4-8f1c0d2e3b45",
+            "dataset_id": "0b6f6c1e-4a52-4d6b-9a57-3c0e8f1d2a10",
+            "size_bytes": 14,
+            "content_hash": "9b3b4f0a200b3be4cc5c032abb8af321bf7643227b07c8171694cb3688095da6"
+          }
+        ]
+      }
+    },
+    {
+      "name": "start_import",
+      "method": "POST",
+      "path": "/api/imports",
+      "headers": ["Authorization", "X-Tenant-Id", "X-Actor-Id", "X-Correlation-ID"],
+      "request": {
+        "dataset_id": "string",
+        "source": {
+          "kind": "string",
+          "connection_string": "string",
+          "query": "string"
+        }
+      },
+      "status": 202,
+      "response": {
+        "job_id": "string"
+      },
+      "sample": {
+        "path": {},
+        "request": {
+          "dataset_id": "0b6f6c1e-4a52-4d6b-9a57-3c0e8f1d2a10",
+          "source": {
+            "kind": "postgres",
+            "connection_string": "postgresql://contract:contract@127.0.0.1:9/contract",
+            "query": "SELECT 1 AS one"
+          }
+        },
+        "response": {
+          "job_id": "c7d2e4f6-1a3b-4c5d-8e9f-0a1b2c3d4e5f"
+        }
+      }
+    },
+    {
+      "name": "lake_job",
+      "method": "GET",
+      "path": "/api/jobs/{job_id}",
+      "headers": ["Authorization", "X-Tenant-Id", "X-Correlation-ID"],
+      "status": 200,
+      "response": {
+        "status": "string",
+        "result": "object|null",
+        "error_message": "string|null"
+      },
+      "sample": {
+        "path": {"job_id": "{{start_import.job_id}}"},
+        "response": {
+          "status": "SUCCEEDED",
+          "result": {"snapshot_id": "a3c9e5f1-2d7b-4e08-b6a4-8f1c0d2e3b45"},
+          "error_message": null
+        }
+      }
+    }
+  ]
+}

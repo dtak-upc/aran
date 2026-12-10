@@ -1,7 +1,7 @@
 package edu.upc.dtak.aran.operators.queryengine.plan;
 
-import edu.upc.dtak.aran.core.util.Names;
 import edu.upc.dtak.aran.operators.queryengine.MappingCatalog;
+import edu.upc.dtak.aran.operators.queryengine.ViewNames;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.Aggregate;
 import org.apache.calcite.rel.core.Filter;
@@ -55,31 +55,22 @@ public record PlanShape(Node root) {
 
     /**
      * Scan annotations for every view a plan over {@code catalog} can reference: each
-     * {@code u_} member view gets its dataset's access mode; each {@code int_} class view
-     * gets the member consensus, or {@code MIXED} — an integrated class may genuinely mix
-     * a live source with snapshot ones, and hiding that would misreport placement.
+     * {@code u_} member view gets its dataset's access mode. No {@code int_} class view is
+     * annotated, because no plan scans one — {@link OqlPlanner} unfolds every class into its
+     * members, so an integrated class that mixes a live source with snapshot ones shows each
+     * member's own mode.
      */
     public static Map<String, String> accessAnnotations(
             MappingCatalog catalog, Function<String, String> accessByDatasetId) {
         Map<String, String> out = new LinkedHashMap<>();
         for (MappingCatalog.IntegratedClass cls : catalog.classes().values()) {
-            String consensus = null;
-            boolean mixed = false;
             for (MappingCatalog.SourceView sv : cls.sources()) {
                 String access = accessByDatasetId.apply(sv.datasetId());
                 out.put(WrapperTable.viewName(sv, cls), "access=" + access);
                 // An EXPANDED member's plan bottoms out in the raw src_ relation rather than the
                 // u_ view; without this entry that leaf shape rendered unannotated — silently
                 // under-reporting placement now that the mode can flip per query.
-                out.put("src_" + Names.sqlName(sv.datasetId()), "access=" + access);
-                if (consensus == null) {
-                    consensus = access;
-                } else if (!consensus.equals(access)) {
-                    mixed = true;
-                }
-            }
-            if (consensus != null) {
-                out.put("int_" + Names.sqlName(cls.iri()), "access=" + (mixed ? "MIXED" : consensus));
+                out.put(ViewNames.srcView(sv.datasetId()), "access=" + access);
             }
         }
         return out;

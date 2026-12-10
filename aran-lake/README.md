@@ -51,12 +51,14 @@ curl http://localhost:8085/health
 
 # OpenAPI docs
 open http://localhost:8085/docs
-
-# Run the example: upload a CSV, then query it
-cd examples
-pip install httpx pyarrow pandas
-python upload_csv.py
 ```
+
+The scripts in `examples/` do not run against this compose service. They call
+`http://localhost:8080`, and an upload goes to a presigned URL whose host is
+the lake's S3 endpoint, which inside this compose network is `garage`, a name
+the host cannot resolve. Run them against the service started as in
+[Development](#development) below, which listens on 8080 and reaches Garage on
+`localhost:3900`.
 
 ## Development
 
@@ -76,6 +78,11 @@ docker compose up -d postgres garage garage-init
 cp .env.example .env                  # the settings are read from the environment or .env
 .venv/bin/alembic upgrade head
 .venv/bin/uvicorn aran_lake.main:app --reload --port 8080
+
+# Then, in another shell: upload a CSV and query it
+cd examples
+pip install httpx pyarrow pandas
+python upload_csv.py
 ```
 
 To run the lake beside the rest of a development stack, use `make aran-lake` from the
@@ -112,8 +119,7 @@ aran-lake/
 ├── tests/                  # pytest, Postgres via Testcontainers
 ├── Dockerfile
 ├── docker-compose.yml
-├── pyproject.toml          # uv-managed; ruff + mypy + pytest configured
-└── .github/workflows/ci.yml
+└── pyproject.toml          # uv-managed; mypy + pytest configured (ruff: the repo-root ruff.toml)
 ```
 
 ## Configuration

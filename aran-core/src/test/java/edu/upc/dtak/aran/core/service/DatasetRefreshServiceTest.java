@@ -1,20 +1,16 @@
 package edu.upc.dtak.aran.core.service;
 
 import edu.upc.dtak.aran.core.domain.DatasetRefresh;
-import edu.upc.dtak.aran.core.domain.DatasetRefreshRepository;
 import edu.upc.dtak.aran.core.domain.Membership;
 import edu.upc.dtak.aran.core.domain.TenantRole;
 import edu.upc.dtak.aran.core.domain.User;
 import edu.upc.dtak.aran.core.domain.UserRepository;
+import edu.upc.dtak.aran.core.fake.InMemoryDatasetRefreshRepository;
 import edu.upc.dtak.aran.core.identity.AuthenticatedUser;
 import edu.upc.dtak.aran.core.source.RefreshPolicy;
-import edu.upc.dtak.aran.core.tenant.TenantContext;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -58,39 +54,8 @@ class DatasetRefreshServiceTest {
     @Mock private IdentityService identity;
     @Mock private UserRepository users;
 
-    private final InMemoryRefreshes store = new InMemoryRefreshes();
+    private final InMemoryDatasetRefreshRepository store = new InMemoryDatasetRefreshRepository();
     private DatasetRefreshService service;
-
-    /** Records saves so the tests can assert on state rather than on interactions. */
-    private static final class InMemoryRefreshes implements DatasetRefreshRepository {
-        final Map<UUID, DatasetRefresh> byDataset = new LinkedHashMap<>();
-        final List<DatasetRefresh> due = new ArrayList<>();
-        Instant claimedAt;
-        int claimedLimit;
-
-        @Override public Optional<DatasetRefresh> findByDataset(TenantContext t, UUID datasetId) {
-            return Optional.ofNullable(byDataset.get(datasetId));
-        }
-
-        @Override public List<DatasetRefresh> findAllByRepository(TenantContext t, UUID repositoryId) {
-            return List.copyOf(byDataset.values());
-        }
-
-        @Override public DatasetRefresh save(TenantContext t, DatasetRefresh refresh) {
-            byDataset.put(refresh.datasetId(), refresh);
-            return refresh;
-        }
-
-        @Override public void delete(TenantContext t, UUID datasetId) {
-            byDataset.remove(datasetId);
-        }
-
-        @Override public List<DatasetRefresh> claimDue(Instant now, int limit) {
-            claimedAt = now;
-            claimedLimit = limit;
-            return List.copyOf(due);
-        }
-    }
 
     private static AuthenticatedUser caller() {
         return new AuthenticatedUser(CREATOR, "sub", TENANT, TenantRole.OWNER);
@@ -236,5 +201,21 @@ class DatasetRefreshServiceTest {
         assertThat(store.claimedLimit)
                 .isEqualTo(DatasetRefreshService.MAX_PER_POLL)
                 .isLessThan(1000);
+    }
+
+    @Test
+    @DisplayName("a due dataset that is already being refreshed is skipped quietly — no failed refresh, no error on its row")
+    void a_busy_dataset_is_skipped_quietly() {
+        DatasetRefresh due = manual().withPolicy(new RefreshPolicy.Every(Duration.ofHours(1)), NOW);
+        store.due.add(due);
+        store.save(null, due);
+        when(datasets.refreshDataset(any(), any(), any(), any(), any())).thenThrow(new ConflictException(
+                DatasetVersionService.DATASET_BUSY, "'orders' is already being refreshed from its upstream."));
+
+        assertThat(service.runDue(NOW)).isZero();
+
+        assertThat(store.byDataset.get(DATASET).lastError())
+                .describedAs("the refresh under way is not a failure of the schedule; it will bring the copy up to date")
+                .isNull();
     }
 }

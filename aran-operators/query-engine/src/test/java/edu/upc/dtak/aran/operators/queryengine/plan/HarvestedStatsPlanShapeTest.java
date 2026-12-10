@@ -31,7 +31,7 @@ import org.junit.jupiter.api.Test;
  * onto its one-sided "referenced key" branch instead of the symmetric default formula — and it was
  * *that* asymmetry, not a genuine reordering mechanism, that happened to change which physical plan
  * Volcano preferred. Once the key-detection bug was fixed (HARVESTED profiles are never eligible as
- * keys — see {@code AranStatisticTest}/{@code WrapperStatisticTest}), the flip stopped happening.
+ * keys — see {@code WrapperStatisticTest}), the flip stopped happening.
  * The right signal to assert on is the join's row-count <em>estimate</em>, not which input becomes
  * {@code inputs().get(0)}: {@code JOIN_COMMUTE} and {@code JoinPushThroughJoinRule.LEFT/RIGHT} ARE
  * registered in {@code AranRules}, so which physical input lands on the build side genuinely can be
@@ -143,7 +143,7 @@ class HarvestedStatsPlanShapeTest {
         var schema = AranSchema.create(harvested);
         var config = org.apache.calcite.tools.Frameworks.newConfigBuilder().defaultSchema(schema).build();
         var builder = org.apache.calcite.tools.RelBuilder.create(config);
-        builder.scan("int_Federated");
+        builder.scan("u_ds_federated_Federated");
         RelNode scan = builder.build();
 
         Double rowCount = scan.getCluster().getMetadataQuery().getRowCount(scan);

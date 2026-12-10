@@ -25,7 +25,6 @@ equalities, never ceilings.
 from __future__ import annotations
 
 import os
-from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -34,20 +33,20 @@ tc_postgres = pytest.importorskip("testcontainers.postgres")
 
 from fastapi.testclient import TestClient  # noqa: E402 — after the importorskip guard
 from freyja.api.profile_api import app  # noqa: E402
+from freyja.tests.support import (  # noqa: E402
+    ALIAS,
+    AUTH,
+    AUTH_SECRET,
+    CLASS_NS,
+    LakeTripwire,
+    flat_wrapper,
+    postgres_binding,
+    skip_without_live_containers,
+)
 
 pytestmark = pytest.mark.docker
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
-
-# Same escape hatch the Java and lake suites honour: its presence means no
-# bridge networking, so a second, independent database cannot be started.
-CONTAINER_INFO_PATH = REPO_ROOT / ".container-info.json"
-
-AUTH_SECRET = "test-shared-secret"
-AUTH = {"Authorization": f"Bearer {AUTH_SECRET}"}
-
 ROWS = 20_000
-CLASS_NS = "http://www.essi.upc.edu/DTIM/NextiaDI/DataSource/Schema/venue/"
 
 SEED_SQL = f"""
 CREATE TABLE venue AS
@@ -59,22 +58,9 @@ FROM generate_series(1, {ROWS}) AS i;
 """
 
 
-def _docker_available() -> bool:
-    try:
-        import docker
-
-        docker.from_env().ping()
-        return True
-    except Exception:
-        return False
-
-
 @pytest.fixture(scope="module")
 def source():
-    if CONTAINER_INFO_PATH.exists():
-        pytest.skip("constrained Docker: no bridge networking")
-    if not _docker_available():
-        pytest.skip("no Docker daemon")
+    skip_without_live_containers()
     with tc_postgres.PostgresContainer(
         image="postgres:17-alpine",
         username="srcuser",
@@ -88,38 +74,11 @@ def source():
         yield pg
 
 
-def _sql_literal(value: str) -> str:
-    return value.replace("'", "''")
-
-
-_REPO_HEX = "0f1e2d3c4b5a69788796a5b4c3d2e1f0"
-_ALIAS = f"aran_attach_{_REPO_HEX}"
-
-
 def _postgres_binding(pg, table: str) -> tuple[str, list[str]]:
-    """PostgresEngine.federatedScan, spelled the same way: (expression, setup_sql)."""
-    secret = f"aran_pg_{_REPO_HEX}"
-    setup = [
-        "INSTALL postgres",
-        "LOAD postgres",
-        f"CREATE OR REPLACE TEMPORARY SECRET {secret} (TYPE postgres"
-        f", HOST '{_sql_literal(pg.get_container_host_ip())}'"
-        f", PORT {pg.get_exposed_port(5432)}"
-        f", DATABASE 'srcdb', USER 'srcuser', PASSWORD 'srcpw')",
-        f"ATTACH IF NOT EXISTS '' AS {_ALIAS} (TYPE postgres, SECRET {secret}, READ_ONLY)",
-    ]
-    return f'{_ALIAS}."public"."{table}"', setup
-
-
-def _flat_wrapper(columns: list[str]) -> str:
-    """WrapperSqlBuilder.buildFlat: each column projected AS its source-property IRI."""
-    projections = ", ".join(f'"{c}" AS "{CLASS_NS}{c}"' for c in columns)
-    return f"SELECT {projections} FROM ${{SNAPSHOT}}"
-
-
-class _LakeTripwire:
-    def __init__(self, *args, **kwargs):
-        raise AssertionError("the federated path must never construct a lake executor")
+    return postgres_binding(
+        pg.get_container_host_ip(), pg.get_exposed_port(5432),
+        database="srcdb", user="srcuser", password="srcpw", table=table,
+    )
 
 
 @patch.dict(
@@ -134,7 +93,7 @@ class _LakeTripwire:
 def test_the_whole_suite_runs_over_a_live_postgres_read_with_nothing_staged(source):
     columns = ["venue_id", "city", "capacity", "note"]
     expression, setup_sql = _postgres_binding(source, "venue")
-    with patch("freyja.operator.profile_operator.LakeQueryExecutor", _LakeTripwire), \
+    with patch("freyja.operator.profile_operator.LakeQueryExecutor", LakeTripwire), \
             TestClient(app) as client:
         response = client.post(
             "/operators/profile",
@@ -145,7 +104,7 @@ def test_the_whole_suite_runs_over_a_live_postgres_read_with_nothing_staged(sour
                     "expression": expression,
                     "setup_sql": setup_sql,
                 },
-                "wrapper_sql": _flat_wrapper(columns),
+                "wrapper_sql": flat_wrapper(columns),
                 "varchar_only": False,
                 "max_concurrent_column_queries": 4,
             },
@@ -192,7 +151,7 @@ def test_the_scan_binding_is_the_only_relation_and_the_local_filesystem_is_shut(
         catalogs = ex.fetch_table(
             "SELECT database_name FROM duckdb_databases() WHERE NOT internal"
         )
-        assert {c["database_name"] for c in catalogs} == {"memory", _ALIAS}
+        assert {c["database_name"] for c in catalogs} == {"memory", ALIAS}
         # Nothing on the connection hands the password back: the view body
         # names the attached table, and the secret is redacted.
         bodies = ex.fetch_table("SELECT sql FROM duckdb_views() WHERE NOT internal")

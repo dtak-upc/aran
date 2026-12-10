@@ -7,6 +7,7 @@ import edu.upc.dtak.aran.core.domain.FileSystemRepository;
 import edu.upc.dtak.aran.core.domain.IcebergCatalogClient;
 import edu.upc.dtak.aran.core.domain.IcebergRestRepository;
 import edu.upc.dtak.aran.core.domain.RelationalDatabaseRepository;
+import edu.upc.dtak.aran.core.net.OutboundAddressGuard;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -21,6 +22,8 @@ import org.junit.jupiter.api.Test;
  */
 class FederatedProfilingBindingTest {
 
+    private static final OutboundAddressGuard GUARD = new OutboundAddressGuard(false);
+
     private static IcebergCatalogClient catalogAnswering(String metadataLocation) {
         return new IcebergCatalogClient() {
             @Override public Map<String, String> config(IcebergRestRepository repository) {
@@ -31,7 +34,7 @@ class FederatedProfilingBindingTest {
             }
             @Override public IcebergTable loadTable(IcebergRestRepository repository,
                                                     String tableIdentifier) {
-                return new IcebergTable(metadataLocation, List.of());
+                return new IcebergTable(metadataLocation, List.of(), List.of(), List.of());
             }
         };
     }
@@ -47,10 +50,10 @@ class FederatedProfilingBindingTest {
     void relationalBinding() {
         RelationalDatabaseRepository repo = new RelationalDatabaseRepository(
                 UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), "repo", "",
-                "POSTGRESQL", "db-host", 5432, "db", "user", "pw-sentinel", "public", true);
+                "POSTGRESQL", "127.0.0.1", 5432, "db", "user", "pw-sentinel", "public", true);
 
         FederatedProfilingBinding binding =
-                FederatedProfilingBinding.forDataset(repo, "people", null);
+                FederatedProfilingBinding.forDataset(repo, "people", null, GUARD);
         FederatedScan scan = edu.upc.dtak.aran.core.domain.drift.FederatedScanExpression
                 .forRepository(repo, "people");
 
@@ -60,7 +63,7 @@ class FederatedProfilingBindingTest {
         assertThat(binding.setupSql()).isEqualTo(scan.setupSql());
         assertThat(binding.setupSql()).first().isEqualTo("INSTALL postgres");
         assertThat(binding.setupSql()).last().asString()
-                .startsWith("ATTACH IF NOT EXISTS ''").contains("TYPE postgres");
+                .startsWith("ATTACH IF NOT EXISTS 'connect_timeout=10'").contains("TYPE postgres");
         assertThat(binding.toString()).doesNotContain("pw-sentinel");
     }
 
@@ -69,10 +72,10 @@ class FederatedProfilingBindingTest {
     void mysqlBinding() {
         RelationalDatabaseRepository repo = new RelationalDatabaseRepository(
                 UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), "repo", "",
-                "MYSQL", "db-host", 3306, "db", "user", "pw", "public", true);
+                "MYSQL", "127.0.0.1", 3306, "db", "user", "pw", "public", true);
 
         FederatedProfilingBinding binding =
-                FederatedProfilingBinding.forDataset(repo, "people", null);
+                FederatedProfilingBinding.forDataset(repo, "people", null, GUARD);
         FederatedScan scan = edu.upc.dtak.aran.core.domain.drift.FederatedScanExpression
                 .forRepository(repo, "people");
 
@@ -88,7 +91,7 @@ class FederatedProfilingBindingTest {
     void icebergS3Binding() {
         FederatedProfilingBinding binding = FederatedProfilingBinding.forDataset(
                 icebergRepo("tok"), "db.people",
-                catalogAnswering("s3://lake/db/people/metadata/00007.metadata.json"));
+                catalogAnswering("s3://lake/db/people/metadata/00007.metadata.json"), GUARD);
 
         assertThat(binding).isNotNull();
         assertThat(binding.expression())
@@ -106,12 +109,22 @@ class FederatedProfilingBindingTest {
     void icebergHttpBinding() {
         FederatedProfilingBinding binding = FederatedProfilingBinding.forDataset(
                 icebergRepo("bearer-tok"), "db.people",
-                catalogAnswering("http://other-aran/api/iceberg/files/p/s/m.json"));
+                catalogAnswering("http://localhost:8181/api/iceberg/files/p/s/m.json"), GUARD);
 
         assertThat(binding).isNotNull();
         assertThat(binding.setupSql().get(4))
                 .startsWith("CREATE OR REPLACE SECRET aran_ice_profile_http (TYPE HTTP")
-                .contains("BEARER_TOKEN 'bearer-tok'");
+                .contains("BEARER_TOKEN 'bearer-tok'")
+                .endsWith(", SCOPE 'http://localhost:8181/')");
+    }
+
+    @Test
+    @DisplayName("a metadata location the catalog names at a link-local address is refused, so no binding is built")
+    void catalogNamedLocationScreened() {
+        assertThatThrownBy(() -> FederatedProfilingBinding.forDataset(icebergRepo("bearer-tok"),
+                "db.people", catalogAnswering("http://169.254.169.254/latest/m.json"), GUARD))
+                .isInstanceOf(OutboundAddressGuard.BlockedHostException.class)
+                .hasMessageContaining("link-local");
     }
 
     @Test
@@ -120,12 +133,40 @@ class FederatedProfilingBindingTest {
         assertThat(FederatedProfilingBinding.forDataset(
                 new FileSystemRepository(UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(),
                         "files", ""),
-                "orphan", null)).isNull();
-        assertThat(FederatedProfilingBinding.forDataset(null, "x", null)).isNull();
+                "orphan", null, GUARD)).isNull();
+        assertThat(FederatedProfilingBinding.forDataset(null, "x", null, GUARD)).isNull();
         // A dataset believed live must not silently misreport a missing client as "unsupported".
         assertThatThrownBy(() -> FederatedProfilingBinding.forDataset(
-                icebergRepo("tok"), "db.people", null))
+                icebergRepo("tok"), "db.people", null, GUARD))
                 .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    @DisplayName("a stored target that now resolves to a link-local address is refused before any binding or catalog call")
+    void storedTargetScreenedAgain() {
+        RelationalDatabaseRepository metadata = new RelationalDatabaseRepository(
+                UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), "repo", "",
+                "POSTGRESQL", "169.254.169.254", 5432, "db", "user", "pw", "public", true);
+        assertThatThrownBy(() -> FederatedProfilingBinding.forDataset(metadata, "people", null, GUARD))
+                .isInstanceOf(OutboundAddressGuard.BlockedHostException.class)
+                .hasMessageContaining("link-local");
+
+        IcebergRestRepository catalog = new IcebergRestRepository(UUID.randomUUID(), UUID.randomUUID(),
+                UUID.randomUUID(), "lakehouse", "", "http://169.254.169.254/catalog", "prod", "tok",
+                "S3", "", "", "", "");
+        IcebergCatalogClient mustNotBeCalled = new IcebergCatalogClient() {
+            @Override public Map<String, String> config(IcebergRestRepository repository) {
+                throw new AssertionError("the catalog was called");
+            }
+            @Override public List<String> listTables(IcebergRestRepository repository) {
+                throw new AssertionError("the catalog was called");
+            }
+            @Override public IcebergTable loadTable(IcebergRestRepository repository, String id) {
+                throw new AssertionError("the catalog was called");
+            }
+        };
+        assertThatThrownBy(() -> FederatedProfilingBinding.forDataset(catalog, "db.people", mustNotBeCalled, GUARD))
+                .isInstanceOf(OutboundAddressGuard.BlockedHostException.class);
     }
 
     @Test
@@ -133,9 +174,40 @@ class FederatedProfilingBindingTest {
     void toStringRedacts() {
         FederatedProfilingBinding binding = FederatedProfilingBinding.forDataset(
                 icebergRepo("bearer-tok"), "db.people",
-                catalogAnswering("s3://lake/m.json"));
+                catalogAnswering("s3://lake/m.json"), GUARD);
 
         assertThat(binding.toString())
                 .doesNotContain("SEKRET").doesNotContain("bearer-tok").doesNotContain("s3://");
+    }
+
+    @Test
+    @DisplayName("a metadata location on the local disk is refused, so no binding is built")
+    void localLocationRefused() {
+        assertThatThrownBy(() -> FederatedProfilingBinding.forDataset(icebergRepo("bearer-tok"),
+                "db.people", catalogAnswering("/etc/aran/v1.metadata.json"), GUARD))
+                .isInstanceOf(OutboundAddressGuard.BlockedHostException.class)
+                .hasMessageContaining("a local path");
+    }
+
+    @Test
+    @DisplayName("a table whose metadata names a local manifest list is refused, so no binding is built")
+    void localManifestListRefused() {
+        IcebergCatalogClient catalog = new IcebergCatalogClient() {
+            @Override public Map<String, String> config(IcebergRestRepository repository) {
+                return Map.of();
+            }
+            @Override public List<String> listTables(IcebergRestRepository repository) {
+                return List.of();
+            }
+            @Override public IcebergTable loadTable(IcebergRestRepository repository, String id) {
+                return new IcebergTable("s3://lake/db/people/metadata/v1.metadata.json", List.of(),
+                        List.of("s3://lake/db/people"), List.of("/etc/aran/snap-1.avro"));
+            }
+        };
+
+        assertThatThrownBy(() -> FederatedProfilingBinding.forDataset(icebergRepo("bearer-tok"),
+                "db.people", catalog, GUARD))
+                .isInstanceOf(OutboundAddressGuard.BlockedHostException.class)
+                .hasMessageContaining("a local path");
     }
 }

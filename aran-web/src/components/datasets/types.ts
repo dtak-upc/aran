@@ -1,23 +1,26 @@
 /** Shared shapes between DatasetsListView and its extracted panels. */
 
-import type { Dataset } from '@/services/types';
+import type { Dataset, RepositoryType } from '@/services/types';
+
+/** The id of the dataset page's read-only note, which every disabled control on its tabs names. */
+export const DATASET_READ_ONLY_NOTE = 'dataset-read-only';
 
 export interface AggregatedDataset extends Dataset {
   idx: string;
   projectName: string;
   projectColor: string;
   repoName: string;
-  repoType: string;
+  repoType: RepositoryType;
   projectId: string;
 }
 
 /**
  * The identity of what the wrapper editor is currently editing: one dataset's one source class.
  *
- * **V49.** `DatasetsListView` seeds the editor from the model exactly when this value changes, and
- * never on a bare model reload. It has to be a value and not the `modelSources` array, because
- * `loadModelForDataset` allocates a fresh array every time it runs — so an effect keyed on that
- * array re-fired on every reload and overwrote whatever the user had typed with the stored
+ * **V49.** The model session (`modelSession.ts`, `seeded()`) seeds the editor from the model
+ * exactly when this value changes, and never on a bare model reload. It has to be a value and not
+ * the `modelSources` array, because every model read yields a fresh array — so seeding keyed on
+ * that array re-fired on every reload and overwrote whatever the user had typed with the stored
  * wrapper, which the Validate & Preview and Save handlers then sent to the server.
  *
  * `null` means nothing is selected (the detail panel is closed, or the dataset is not enrolled),

@@ -18,7 +18,6 @@
 #                  ./gradlew :aran-application:bootRun for fast dev loops.
 #    demo        — adds the seminar source database.
 #    observability — adds an OTLP collector + Prometheus.
-#                  See docker/observability/ for Grafana dashboards.
 #
 #  Usage:
 #    docker compose up -d                        # deps only (dev mode)
@@ -27,8 +26,9 @@
 #    docker compose down                         # stop
 #    docker compose down -v                      # stop + wipe volumes
 #
-#  ⚠ DEV-ONLY CREDENTIALS — see the warning block at the top of the
-#    previous compose file. Everything here is for localhost only.
+#  ⚠ DEV-ONLY CREDENTIALS. Everything here is for localhost only: every published port binds
+#  to 127.0.0.1 unless ARAN_DEV_BIND says otherwise, because these services carry published
+#  default passwords and Fuseki accepts SPARQL updates.
 # ===========================================================================
 services:
 
@@ -45,7 +45,7 @@ services:
       # ⚠ DEV-ONLY — override via POSTGRES_PASSWORD env var in production
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-aran}
     ports:
-      - "5432:5432"
+      - "${ARAN_DEV_BIND:-127.0.0.1}:5432:5432"
     volumes:
       - aran-postgres-data:/var/lib/postgresql/data
     healthcheck:
@@ -84,7 +84,7 @@ services:
       # publishes 5433 (aran-lake/docker-compose.yml), which `./aran start` brings
       # up — so a demo-sources on 5433 could not run beside the stack it is meant
       # to demo. The e2e stack owns the 554xx range.
-      - "5434:5432"
+      - "${ARAN_DEV_BIND:-127.0.0.1}:5434:5432"
     volumes:
       - ./demo/seminar/source-db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
       - aran-demo-sources-data:/var/lib/postgresql/data
@@ -105,7 +105,7 @@ services:
       KC_BOOTSTRAP_ADMIN_PASSWORD: ${KC_ADMIN_PASSWORD:-admin}
       KC_HEALTH_ENABLED: "true"
     ports:
-      - "8080:8080"
+      - "${ARAN_DEV_BIND:-127.0.0.1}:8080:8080"
     volumes:
       - ./keycloak/import:/opt/keycloak/data/import
       # The Aran login theme. Mounted rather than baked into an image so it can be
@@ -127,7 +127,7 @@ services:
     container_name: aran-fuseki
     restart: unless-stopped
     ports:
-      - "3030:3030"
+      - "${ARAN_DEV_BIND:-127.0.0.1}:3030:3030"
     environment:
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin}
     volumes:
@@ -149,9 +149,8 @@ services:
     volumes:
       - ./docker/observability/otel-collector.yaml:/etc/otelcol-contrib/config.yaml
     ports:
-      - "4318:4318"   # OTLP HTTP
-      - "4317:4317"   # OTLP gRPC
-    depends_on: []
+      - "${ARAN_DEV_BIND:-127.0.0.1}:4318:4318"   # OTLP HTTP
+      - "${ARAN_DEV_BIND:-127.0.0.1}:4317:4317"   # OTLP gRPC
 
   prometheus:
     image: prom/prometheus:v2.52.0
@@ -163,7 +162,7 @@ services:
     volumes:
       - ./docker/observability/prometheus.yml:/etc/prometheus/prometheus.yml
     ports:
-      - "9090:9090"
+      - "${ARAN_DEV_BIND:-127.0.0.1}:9090:9090"
 
 volumes:
   aran-postgres-data:

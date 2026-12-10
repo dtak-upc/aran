@@ -2,7 +2,8 @@ package edu.upc.dtak.aran.app.iceberg;
 
 import edu.upc.dtak.aran.adapter.iceberg.IcebergProductTable;
 import edu.upc.dtak.aran.app.identity.CurrentUserResolver;
-import edu.upc.dtak.aran.app.jdbc.ProductRegistry;
+import edu.upc.dtak.aran.app.products.ProductRegistry;
+import edu.upc.dtak.aran.app.testsupport.FixedProductRegistry;
 import edu.upc.dtak.aran.core.domain.DataProduct;
 import edu.upc.dtak.aran.core.domain.LakeClient;
 import edu.upc.dtak.aran.core.domain.LicenseEntitlements;
@@ -64,6 +65,7 @@ class IcebergFileControllerTest {
     private static final UUID TENANT = UUID.fromString("11111111-0000-0000-0000-00000000000f");
     private static final UUID USER = UUID.fromString("22222222-0000-0000-0000-00000000000f");
     private static final UUID PRODUCT = UUID.fromString("55555555-0000-0000-0000-00000000000f");
+    private static final UUID PROJECT = UUID.fromString("66666666-0000-0000-0000-00000000000f");
     private static final String SNAPSHOT = "snap-metered";
     private static final byte[] PARQUET =
             "PAR1-fake-bytes-with-a-known-length-PAR1".getBytes(StandardCharsets.UTF_8);
@@ -79,7 +81,7 @@ class IcebergFileControllerTest {
     }
 
     private static DataProduct materialized() {
-        return DataProduct.draft(PRODUCT, TENANT, UUID.randomUUID(), "papers per year", null,
+        return DataProduct.draft(PRODUCT, TENANT, PROJECT, "papers per year", null,
                         "SELECT Paper.year FROM Paper", UUID.randomUUID(), null, Instant.EPOCH,
                         ProductAccessMode.MATERIALIZED)
                 .materialized(SNAPSHOT, 42L,
@@ -98,7 +100,7 @@ class IcebergFileControllerTest {
         Files.deleteIfExists(Path.of(System.getProperty("java.io.tmpdir"), "aran-iceberg-data",
                 TENANT + "-" + SNAPSHOT + ".parquet"));
 
-        ProductRegistry registry = ignored -> ProductCatalog.of(List.of(materialized()));
+        ProductRegistry registry = new FixedProductRegistry(PROJECT, () -> List.of(materialized()));
         service = new IcebergProductService(registry, lake);
     }
 
@@ -142,6 +144,8 @@ class IcebergFileControllerTest {
         assertThat(event.byteCount()).isEqualTo(PARQUET.length);
         assertThat(event.tenantId()).isEqualTo(TENANT);
         assertThat(event.userId()).isEqualTo(USER);
+        // C1: on the product's own row, so its page counts this read (V49).
+        assertThat(event.productId()).isEqualTo(PRODUCT);
     }
 
     @Test
@@ -188,6 +192,10 @@ class IcebergFileControllerTest {
 
         @Override public UsageTotals totals(UUID tenantId, Instant since) {
             return new UsageTotals(0, 0, 0, 0, 0);
+        }
+
+        @Override public ProductUsage productUsage(UUID tenantId, UUID productId, Instant since) {
+            return new ProductUsage(List.of(), List.of());
         }
     }
 

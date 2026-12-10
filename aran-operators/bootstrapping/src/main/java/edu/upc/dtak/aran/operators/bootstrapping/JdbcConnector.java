@@ -19,7 +19,8 @@ import org.springframework.stereotype.Component;
  *
  * <p>It claims a descriptor by the presence of connection details rather than by a content type or
  * a filename, so it is mutually exclusive with the file connectors by construction rather than by
- * a rule someone has to remember. {@code SourceConnectors} enforces that exclusivity at startup.
+ * a rule someone has to remember. A descriptor two connectors claim anyway is refused when it is
+ * resolved ({@code SourceConnectors.forSource}).
  *
  * <p>Whether a table is then read live or from a lake copy is not decided here: {@code
  * SourceAccess} grants FEDERATED only to an engine with a DuckDB scanner

@@ -216,7 +216,7 @@ class OqlParserTest {
     void astRecordsExist() {
         var proj = OqlQuery.Projection.of("Artworks", "title", null);
         var step = new OqlQuery.PathStep("Artworks", "hasArtist", "IArtist");
-        var filter = new OqlQuery.Filter("Artworks", "year", OqlQuery.Op.GT, "'2000'");
+        var filter = new OqlQuery.Filter("Artworks", "year", OqlQuery.Op.GT, "'2000'", false);
         assertThat(proj.className()).isEqualTo("Artworks");
         assertThat(step.joinProperty()).isEqualTo("hasArtist");
         assertThat(filter.op()).isEqualTo(OqlQuery.Op.GT);
@@ -281,6 +281,17 @@ class OqlParserTest {
         assertThat(hp.className()).isEqualTo("Artworks");
         assertThat(hp.property()).isEqualTo("price");
         assertThat(hp.op()).isEqualTo(OqlQuery.Op.GE);
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @ValueSource(strings = {"SUM", "AVG", "MIN", "MAX"})
+    @DisplayName("HAVING refuses a star under anything but COUNT, as SELECT does, instead of reading it as COUNT(*)")
+    void havingRefusesAStarUnderAnythingButCount(String fn) {
+        String oql = "SELECT Artworks.year, COUNT(*) AS n FROM Artworks GROUP BY Artworks.year"
+                + " HAVING " + fn + "(*) > 2";
+        assertThatThrownBy(() -> OqlParser.parse(oql))
+                .isInstanceOf(OqlParser.OqlParseException.class)
+                .hasMessage("Only COUNT(*) is allowed; " + fn + "(*) is not valid");
     }
 
     @Test

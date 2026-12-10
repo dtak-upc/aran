@@ -99,7 +99,7 @@ public final class ProfileStatsSource {
      * caller's cue to fall back to the SNAPSHOT path instead.
      */
     public static DatasetStats wrapperOutputFor(List<ColumnProfile> profiles, String classIri) {
-        return subjectProfilesFor(profiles, classIri, "WRAPPER_OUTPUT");
+        return subjectProfilesFor(profiles, classIri, ColumnProfile.SUBJECT_WRAPPER_OUTPUT);
     }
 
     /**
@@ -111,7 +111,7 @@ public final class ProfileStatsSource {
      * stale row of the other subject cannot shadow fresh evidence.
      */
     public static DatasetStats federatedLiveFor(List<ColumnProfile> profiles, String classIri) {
-        return subjectProfilesFor(profiles, classIri, "FEDERATED_LIVE");
+        return subjectProfilesFor(profiles, classIri, ColumnProfile.SUBJECT_FEDERATED_LIVE);
     }
 
     private static DatasetStats subjectProfilesFor(List<ColumnProfile> profiles, String classIri,

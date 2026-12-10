@@ -5,10 +5,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
-import java.sql.Connection;
-import java.sql.DriverManager;
-import java.sql.ResultSet;
-import java.sql.Statement;
 import java.time.Duration;
 import java.util.List;
 import java.util.Set;
@@ -16,6 +12,9 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import static edu.upc.dtak.aran.core.testing.ParquetFiles.columnNames;
+import static edu.upc.dtak.aran.core.testing.ParquetFiles.firstRowText;
+import static edu.upc.dtak.aran.core.testing.ParquetFiles.rowCount;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -94,8 +93,8 @@ class SingerTapRunnerTest {
         Path parquet = runner.run(command, "users", LIMIT);
         try {
             assertThat(parquet).exists();
-            assertThat(rowsIn(parquet)).isEqualTo(2);
-            assertThat(columnsIn(parquet)).containsExactlyInAnyOrder("id", "name");
+            assertThat(rowCount(parquet)).isEqualTo(2);
+            assertThat(columnNames(parquet)).containsExactlyInAnyOrder("id", "name");
         } finally {
             Files.deleteIfExists(parquet);
         }
@@ -111,7 +110,7 @@ class SingerTapRunnerTest {
 
         Path parquet = runner.run(command, "users", LIMIT);
         try {
-            assertThat(rowsIn(parquet)).isEqualTo(2);
+            assertThat(rowCount(parquet)).isEqualTo(2);
         } finally {
             Files.deleteIfExists(parquet);
         }
@@ -129,7 +128,7 @@ class SingerTapRunnerTest {
 
         Path parquet = runner.run(command, "users", LIMIT);
         try {
-            assertThat(rowsIn(parquet)).isEqualTo(1);
+            assertThat(rowCount(parquet)).isEqualTo(1);
         } finally {
             Files.deleteIfExists(parquet);
         }
@@ -240,56 +239,14 @@ class SingerTapRunnerTest {
 
         Path parquet = runner.run(command, "e", LIMIT);
         try {
-            assertThat(valueIn(parquet, "leaked"))
+            assertThat(firstRowText(parquet, "leaked"))
                     .describedAs("%s must not reach the tap", leaked)
                     .isEmpty();
-            assertThat(valueIn(parquet, "path_present"))
+            assertThat(firstRowText(parquet, "path_present"))
                     .describedAs("PATH is allowlisted — a tap that cannot find its own tools is useless")
                     .isEqualTo("yes");
         } finally {
             Files.deleteIfExists(parquet);
         }
-    }
-
-    // ── reading the result back ──────────────────────────────────────────────
-
-    private static long rowsIn(Path parquet) throws Exception {
-        try (ResultSet rs = query("SELECT count(*) FROM read_parquet('" + esc(parquet) + "')")) {
-            rs.next();
-            return rs.getLong(1);
-        }
-    }
-
-    /** The single row's value for {@code column}, as text. */
-    private static String valueIn(Path parquet, String column) throws Exception {
-        try (ResultSet rs = query("SELECT \"" + column + "\" FROM read_parquet('"
-                + esc(parquet) + "')")) {
-            rs.next();
-            String value = rs.getString(1);
-            return value == null ? "" : value;
-        }
-    }
-
-    private static List<String> columnsIn(Path parquet) throws Exception {
-        List<String> names = new java.util.ArrayList<>();
-        try (ResultSet rs = query("DESCRIBE SELECT * FROM read_parquet('" + esc(parquet) + "')")) {
-            while (rs.next()) {
-                names.add(rs.getString("column_name"));
-            }
-        }
-        return names;
-    }
-
-    /** The connection is closed with the ResultSet by the caller's try-with-resources. */
-    private static ResultSet query(String sql) throws Exception {
-        Class.forName("org.duckdb.DuckDBDriver");
-        Connection conn = DriverManager.getConnection("jdbc:duckdb:");
-        Statement stmt = conn.createStatement();
-        stmt.closeOnCompletion();
-        return stmt.executeQuery(sql);
-    }
-
-    private static String esc(Path path) {
-        return path.toAbsolutePath().toString().replace("'", "''");
     }
 }

@@ -1,6 +1,7 @@
 package edu.upc.dtak.aran.core.service;
 
 import edu.upc.dtak.aran.core.domain.GraphStore;
+import edu.upc.dtak.aran.core.domain.NxVocab;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -46,9 +47,7 @@ import org.springframework.stereotype.Service;
 @NullMarked
 public class SchemaDiffService {
 
-    /** Per-class wrapper SQL — mirrors {@code WrapperVocab.WRAPPER_SQL} (bootstrapping module). */
-    private static final Property WRAPPER_SQL =
-            ResourceFactory.createProperty("http://www.essi.upc.edu/DTIM/NextiaDI/wrapperSql");
+    private static final Property WRAPPER_SQL = ResourceFactory.createProperty(NxVocab.WRAPPER_SQL);
 
     private final GraphStore graphStore;
 
@@ -101,9 +100,7 @@ public class SchemaDiffService {
     }
 
     private Model load(TenantContext tenant, UUID versionId) {
-        String graphUri = "urn:aran:schema:version:" + versionId;
-        String sparql = "CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <" + graphUri + "> { ?s ?p ?o } }";
-        return graphStore.query(tenant, sparql);
+        return graphStore.readVersion(tenant, versionId);
     }
 
     /** Extract every {@code rdfs:Class} with its property set and wrapper SQL. */

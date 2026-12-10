@@ -7,6 +7,7 @@ import edu.upc.dtak.aran.core.domain.ApiTokenRepository;
 import edu.upc.dtak.aran.core.domain.ApiTokenScope;
 import edu.upc.dtak.aran.core.identity.AuthenticatedUser;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
+import edu.upc.dtak.aran.core.util.Sha256;
 import org.jspecify.annotations.NullMarked;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -14,14 +15,11 @@ import org.jspecify.annotations.Nullable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Base64;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -112,7 +110,7 @@ public class ApiTokenService {
         Instant now = Instant.now();
         ApiToken token = new ApiToken(
                 UUID.randomUUID(),
-                UUID.fromString(tenant.value()),
+                tenant.uuid(),
                 userId,
                 name.trim(),
                 hash(secret),
@@ -165,9 +163,9 @@ public class ApiTokenService {
     @Transactional
     public ApiToken revokeAsOwner(AuthenticatedUser owner, UUID tokenId) {
         if (!owner.canAdministerTenant()) {
-            throw new AccessDeniedException("only a tenant owner can revoke another member's token");
+            throw new AccessDeniedException("only an organization owner can revoke another member's token");
         }
-        TenantContext tenant = new TenantContext(owner.tenantId().toString());
+        TenantContext tenant = owner.tenant();
         ApiToken token = repository.findById(tenant, tokenId)
                 .orElseThrow(() -> new ResourceNotFoundException("no such token: " + tokenId));
         if (token.revokedAt() != null) {
@@ -249,11 +247,6 @@ public class ApiTokenService {
 
     /** Hex SHA-256 of the token string — what the database stores. */
     static String hash(String token) {
-        try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            return HexFormat.of().formatHex(digest.digest(token.getBytes(StandardCharsets.UTF_8)));
-        } catch (Exception e) {
-            throw new IllegalStateException("SHA-256 unavailable", e);
-        }
+        return Sha256.hex(token);
     }
 }

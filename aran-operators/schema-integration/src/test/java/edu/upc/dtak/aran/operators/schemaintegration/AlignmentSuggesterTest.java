@@ -1,6 +1,7 @@
 package edu.upc.dtak.aran.operators.schemaintegration;
 
 import edu.upc.dtak.aran.core.domain.ColumnProfile;
+import edu.upc.dtak.aran.core.domain.ColumnProfiles;
 import edu.upc.dtak.aran.core.domain.Dataset;
 import edu.upc.dtak.aran.core.source.Harvest;
 import edu.upc.dtak.aran.core.source.HarvestedColumnProfiles;
@@ -226,16 +227,12 @@ class AlignmentSuggesterTest {
     class SuggestWithHarvestedRows {
 
         private ColumnProfile measured(UUID datasetId, String column, List<String> commonValues) {
-            return new ColumnProfile(
-                    UUID.randomUUID(), datasetId, column, 0, "VARCHAR",
-                    20, 3.0, 1.0, 0.0,
-                    1, 1, 1, 0, 0,
-                    0, 0, 0, 0,
-                    10, 3, 6,
-                    1, 1, 1, 1, 0,
-                    null, null,
-                    false, false,
-                    commonValues, List.of());
+            return ColumnProfiles.column(column).datasetId(datasetId)
+                    .cardinality(20).entropy(3.0).uniqueness(1.0)
+                    .frequencyAvg(1).frequencyMin(1).frequencyMax(1)
+                    .lenMaxWord(10).lenMinWord(3).lenAvgWord(6)
+                    .numberWords(1).wordsCntMax(1).wordsCntMin(1).wordsCntAvg(1)
+                    .commonValues(commonValues).build();
         }
 
         /** The real writer, so the row's shape is whatever a harvest actually produces. */

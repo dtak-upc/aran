@@ -130,3 +130,29 @@ describe('node accessibility (J4-F3)', () => {
     expect(nodeChain).toContain(".on('keydown'")
   })
 })
+
+/**
+ * J4-F20: on a 60-property source the user could not find `author_id` among overlapping boxes, and
+ * a class differed from a property by a 4 px dot. Each kind has its own outline now, and a box is as
+ * wide as its label, within bounds.
+ */
+describe('node shapes and widths (J4-F20)', () => {
+  it('gives each kind a distinct outline, and names it for the legend', () => {
+    const shapes = ['class', 'integrated', 'datatype', 'object', 'xsd'].map((t) => AranSchemaGraph.nodeShape(t))
+    const outlines = shapes.map((s) => `${s.rx}|${s.dash}|${s.bar}|${s.double ?? false}`)
+    expect(new Set(outlines).size).toBe(shapes.length)
+    expect(shapes.map((s) => s.label)).toEqual(['Class', 'Integrated class', 'Property', 'Relationship', 'Datatype (xsd)'])
+    expect(AranSchemaGraph.nodeShape('mystery')).toEqual(AranSchemaGraph.nodeShape('class'))
+  })
+
+  it('measures a box by its label, within bounds', () => {
+    const short = AranSchemaGraph.nodeWidth({ id: 'a', label: 'id' })
+    const long = AranSchemaGraph.nodeWidth({ id: 'b', label: 'citation_count_normalised' })
+    const huge = AranSchemaGraph.nodeWidth({ id: 'c', label: 'x'.repeat(200) })
+    expect(short).toBe(84)
+    expect(long).toBeGreaterThan(short)
+    expect(huge).toBe(220)
+    // A source qualifier (F18) widens the box too.
+    expect(AranSchemaGraph.nodeWidth({ id: 'd', label: 'id', sublabel: 'researchers_with_affiliations.csv' })).toBeGreaterThan(short)
+  })
+})

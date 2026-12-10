@@ -3,7 +3,7 @@ Jobs endpoint.
 
 GET /api/jobs/{job_id}   poll job status
 
-The other endpoints (snapshots/profile/imports) create jobs;
+``POST /api/imports`` creates jobs;
 this endpoint is the read side. Status machine:
 
   PENDING  → RUNNING → SUCCEEDED   (result available in ``result`` field)

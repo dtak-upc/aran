@@ -27,7 +27,7 @@ import time
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
-from .errors import AranError
+from .errors import AranError, AranJobError
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from ._connection import Connection
@@ -202,6 +202,7 @@ def register_dataframe(
     does it on bootstrap — and be aware that proposals made before it finishes are
     weaker than they look.
 
+    :param project_id: the project's id or its handle.
     :param timeout: seconds to wait for bootstrapping and profiling together. Raises
         rather than returning a dataset whose statistics are still being computed.
     """
@@ -209,7 +210,7 @@ def register_dataframe(
     metadata = json.dumps({"name": name, "description": "Registered from a DataFrame"})
 
     response = connection.post_multipart(
-        f"/api/projects/{project_id}/repositories/{repository_id}/datasets",
+        connection.project_path(project_id, f"/repositories/{repository_id}/datasets"),
         fields={"dataset": (None, metadata, "application/json")},
         files={"file": (f"{name}.parquet", payload, "application/vnd.apache.parquet")},
     )
@@ -238,7 +239,7 @@ def register_dataframe(
             wait_for_job(connection, str(bootstrap_job_id), timeout=timeout,
                          poll_interval=poll_interval)
         profile_dataset(connection, dataset_id=str(dataset_id),
-                        snapshot_id=str(snapshot_id),
+                        snapshot_id=str(snapshot_id), project_id=project_id,
                         timeout=max(0.0, deadline - time.monotonic()),
                         poll_interval=poll_interval)
 
@@ -250,6 +251,7 @@ def profile_dataset(
     *,
     dataset_id: str,
     snapshot_id: str,
+    project_id: str | None = None,
     timeout: float = 300.0,
     poll_interval: float = 1.0,
 ) -> Mapping[str, Any]:
@@ -258,7 +260,20 @@ def profile_dataset(
     Submitted as a job rather than invoked inline because profiling reads every column of
     the snapshot through the freyja sidecar — this is the same asynchronous operation the
     UI runs on bootstrap, not a client-side shortcut around it.
+
+    The job belongs to the dataset's project, and only that project's readers can follow
+    it, so the request names the project: ``project_id`` (its id or handle), else the
+    connection's. Aran refuses a dataset of another project. When neither names one the
+    request carries none and Aran files the job under the dataset's own project; refusing
+    here would break a call the server answers.
     """
+    parameters = {
+        "snapshotId": snapshot_id,
+        "datasetId": dataset_id,
+        "varcharOnly": "false",
+    }
+    if (project_id or connection.project_id or "").strip():
+        parameters["projectId"] = connection.resolve_project(project_id)
     # OperatorInvocationController binds {operation, parameters}, parameters being a
     # string map. varcharOnly=false matches the run bootstrapping makes: the operator's
     # default profiles varchar columns only, which is not what the value metrics need.
@@ -266,11 +281,7 @@ def profile_dataset(
         "/api/operators/profiling/submit",
         {
             "operation": "profile",
-            "parameters": {
-                "snapshotId": snapshot_id,
-                "datasetId": dataset_id,
-                "varcharOnly": "false",
-            },
+            "parameters": parameters,
         },
     )
     job_id = (submission or {}).get("jobId") if isinstance(submission, dict) else None
@@ -301,7 +312,9 @@ def wait_for_job(
         if status in _TERMINAL_JOB_STATES:
             if status != "SUCCEEDED":
                 detail = job.get("errorMessage") or status
-                raise AranError(f"job {job_id} did not succeed: {detail}")
+                code = job.get("errorCode")
+                raise AranJobError(job_id, f"job {job_id} did not succeed: {detail}",
+                                   code if isinstance(code, str) else None)
             return job
 
         if time.monotonic() >= deadline:
@@ -327,9 +340,11 @@ def propose_mapping(
     A newly registered dataset must have been **profiled** before this is worth much: the
     engine's value-overlap half needs column statistics, and without them only the weaker
     name-similarity half contributes.
+
+    ``project_id`` is the project's id or its handle.
     """
     body = {"leftDatasetId": left_dataset_id, "rightDatasetId": right_dataset_id}
-    raw = connection.post_json(f"/api/projects/{project_id}/model/suggest", body)
+    raw = connection.post_json(connection.project_path(project_id, "/model/suggest"), body)
     if not isinstance(raw, list):
         raise AranError(f"expected a list of candidates, got {type(raw).__name__}")
     return [MappingCandidate(item) for item in raw]
@@ -353,7 +368,8 @@ def confirm_mapping(
     made from a notebook is indistinguishable from one made by clicking.
 
     ``kind`` defaults to the kind the engine proposed (:attr:`MappingCandidate.kind`);
-    the server accepts ``class``, ``datatype``, ``object`` or ``join``.
+    the server accepts ``class``, ``datatype``, ``object`` or ``join``. ``project_id`` is
+    the project's id or its handle.
     """
     resolved_kind = kind or candidate.kind
     if not resolved_kind:
@@ -367,7 +383,7 @@ def confirm_mapping(
         "label": candidate.label,
         "comment": comment,
     }
-    return connection.post_json(f"/api/projects/{project_id}/model/mappings", body)
+    return connection.post_json(connection.project_path(project_id, "/model/mappings"), body)
 
 
 def _to_parquet(frame: Any) -> bytes:

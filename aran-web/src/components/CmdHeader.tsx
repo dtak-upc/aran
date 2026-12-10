@@ -15,9 +15,9 @@ interface CmdHeaderProps {
 }
 
 /**
- * The canonical `$ aran … ls` header used at the top of every table and
- * terminal-style panel. Previously inlined separately in DataTable and
- * TerminalCard — extracted here so spacing and typography stay locked.
+ * The title bar of a list or stage panel: its name, an optional concept tip and a right-hand
+ * slot, in one place so spacing and typography stay locked. (The terminal-style `$ command` bar
+ * is `PromptHeader`.)
  *
  *   <CmdHeader command="Projects" right={<span>6 workspaces</span>} />
  */
@@ -30,7 +30,7 @@ export const CmdHeader: React.FC<CmdHeaderProps> = ({
 }) => {
   return (
     <div
-      className={`h-9 flex items-center justify-between gap-3 px-4 border-b border-border ${
+      className={`min-h-9 py-1 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-4 border-b border-border ${
         variant === 'panel' ? 'bg-muted/30' : ''
       } ${className}`}
     >
@@ -39,13 +39,13 @@ export const CmdHeader: React.FC<CmdHeaderProps> = ({
         {command}
         {info && <InfoTip text={info} label={command} />}
       </span>
+      {/* The right slot wraps below the title rather than squeezing it (D1): at 390 px a project
+          picker and a count left the title "Data pro…". One line, as before, wherever there is room. */}
       {right && (
-        <div className="flex items-center gap-3 text-[10px] font-mono text-muted-foreground shrink-0">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] font-mono text-muted-foreground min-w-0">
           {right}
         </div>
       )}
     </div>
   );
 };
-
-export default CmdHeader;

@@ -6,11 +6,18 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.Statement;
 import java.sql.Timestamp;
 import java.sql.Types;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.TimeZone;
+
+import edu.upc.dtak.aran.core.util.DuckDbSession;
+import org.apache.calcite.avatica.Meta;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -134,6 +141,34 @@ class AranCursorTest {
                     .isEqualTo(expectedDateWire);
             assertThat(AranCursor.avaticaValue(t)).as("time wire value for zone " + zoneId)
                     .isEqualTo(expectedTimeWire);
+        }
+    }
+
+    @Test
+    @DisplayName("a fetch size above the ceiling is served in frames of at most 10,000 rows, and every row arrives")
+    void frameSizeIsClamped() throws Exception {
+        int total = AranCursor.MAX_FRAME_ROWS * 2 + 500;
+        Path parquet = Files.createTempFile("aran-cursor-clamp-", ".parquet");
+        Files.delete(parquet);
+        try (Connection c = DuckDbSession.open(); Statement st = c.createStatement()) {
+            st.execute("COPY (SELECT range AS n FROM range(" + total + ")) TO '" + parquet + "' (FORMAT PARQUET)");
+        }
+        try (AranCursor cursor = AranCursor.open(parquet, "SELECT n FROM T")) {
+            long seen = 0;
+            int frames = 0;
+            Meta.Frame frame;
+            do {
+                frame = cursor.nextFrame(Integer.MAX_VALUE);
+                int size = 0;
+                for (Object ignored : frame.rows) {
+                    size++;
+                }
+                assertThat(size).isLessThanOrEqualTo(AranCursor.MAX_FRAME_ROWS);
+                seen += size;
+                frames++;
+            } while (!frame.done);
+            assertThat(seen).isEqualTo(total);
+            assertThat(frames).isEqualTo(3);
         }
     }
 }

@@ -30,8 +30,8 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 __all__ = ["AlignmentWidget", "review_mappings"]
 
 _IMPORT_HINT = (
-    "the alignment widget needs anywidget. Install it with "
-    "`pip install aran-client[notebook]`."
+    "the alignment widget needs anywidget. Install it from the root of the Aran checkout "
+    'with `pip install -e "aran-client[notebook]"`.'
 )
 
 # The front end. Plain ES module, no imports: a notebook may be offline, Colab sandboxes

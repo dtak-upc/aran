@@ -1,5 +1,6 @@
 package edu.upc.dtak.aran.operators.queryengine.harness;
 
+import edu.upc.dtak.aran.core.domain.ColumnProfiles;
 import edu.upc.dtak.aran.operators.queryengine.MappingCatalog;
 import edu.upc.dtak.aran.operators.queryengine.plan.PlanShape;
 import org.junit.jupiter.api.DisplayName;
@@ -8,20 +9,20 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 import java.util.Map;
 
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.ARTWORKS;
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.HAS_ARTIST;
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.IARTIST;
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.NS;
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.P_AID;
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.P_ID;
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.P_NAME;
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.P_TITLE;
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.SRC;
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.joinCatalog;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.within;
 
 class PlanShapeHarnessTest {
-
-    private static final String NS  = "http://www.essi.upc.edu/DTIM/NextiaDI/";
-    private static final String SRC = NS + "source/";
-    private static final String ARTWORKS   = NS + "integration/Artworks";
-    private static final String IARTIST    = NS + "integration/IArtist";
-    private static final String P_TITLE    = NS + "integration/title";
-    private static final String P_NAME     = NS + "integration/name";
-    private static final String P_AID      = SRC + "art/artist_id";
-    private static final String P_ID       = SRC + "artist/id";
-    private static final String HAS_ARTIST = NS + "integration/hasArtist";
 
     private static final String OQL =
             "SELECT Artworks.title, IArtist.name AS artist FROM Artworks -[hasArtist]-> IArtist";
@@ -36,18 +37,6 @@ class PlanShapeHarnessTest {
     private static final String JBU_PLACED_BY  = NS + "integration/placedBy";
     private static final String JBU_OQL =
             "SELECT Orders.amount, Customer.custName FROM Orders -[placedBy]-> Customer";
-
-    private MappingCatalog catalog(long artworksRows, long iartistRows) {
-        var artworks = new MappingCatalog.IntegratedClass(ARTWORKS, List.of(
-                new MappingCatalog.SourceView("art", "SELECT 1",
-                        Map.of(P_TITLE, "title", P_AID, "artist_id"), artworksRows)));
-        var iartist = new MappingCatalog.IntegratedClass(IARTIST, List.of(
-                new MappingCatalog.SourceView("artist", "SELECT 1",
-                        Map.of(P_ID, "id", P_NAME, "name"), iartistRows)));
-        var join = new MappingCatalog.JoinProperty(HAS_ARTIST, ARTWORKS, IARTIST, P_AID, P_ID);
-        return new MappingCatalog(Map.of(ARTWORKS, artworks, IARTIST, iartist),
-                List.of(join), List.of(), "v1");
-    }
 
     /** 0 if {@code tableA} is in the first (build) input subtree of the first JOIN, else 1. */
     private static int buildSidePos(PlanShape shape, String tableA, String tableB) {
@@ -72,13 +61,13 @@ class PlanShapeHarnessTest {
     void smallerClassBecomesBuildSideAndFlipsWithStats() {
         try (QueryHarness h = new QueryHarness()) {
             // Artworks small, IArtist large -> Artworks (smaller) is the left/build input.
-            PlanShape shapeAwSmall = h.plan(catalog(100L, 10_000L), OQL).shape();
+            PlanShape shapeAwSmall = h.plan(joinCatalog(100L, 10_000L), OQL).shape();
             assertThat(buildSidePos(shapeAwSmall, "u_art_Artworks", "u_artist_IArtist"))
                     .as("Artworks (smaller) should be the left/build input")
                     .isEqualTo(0);
 
             // Flip the stats -> IArtist now smaller -> becomes the left/build input.
-            PlanShape shapeIaSmall = h.plan(catalog(10_000L, 100L), OQL).shape();
+            PlanShape shapeIaSmall = h.plan(joinCatalog(10_000L, 100L), OQL).shape();
             assertThat(buildSidePos(shapeIaSmall, "u_art_Artworks", "u_artist_IArtist"))
                     .as("IArtist (now smaller) should be the left/build input")
                     .isEqualTo(1);
@@ -88,7 +77,7 @@ class PlanShapeHarnessTest {
     /**
      * Same two classes, both fixed at equal row counts (10,000 each — a tie for the build-side
      * row-count cost term), but with each side's join key carrying an explicit NDV, below the
-     * unique-key threshold so {@code AranStatistic#isKey} never fires and the plan can only be
+     * unique-key threshold so {@code WrapperStatistic#isKey} never fires and the plan can only be
      * discriminating on NDV evidence.
      */
     private MappingCatalog catalogWithJoinKeyNdv(long artworksKeyNdv, long iartistKeyNdv) {
@@ -108,19 +97,15 @@ class PlanShapeHarnessTest {
 
     /** A {@code ColumnProfile} below the 0.9999 key-uniqueness threshold, carrying an explicit NDV. */
     private static edu.upc.dtak.aran.core.domain.ColumnProfile ndvProfile(String column, long ndv, long rows) {
-        return new edu.upc.dtak.aran.core.domain.ColumnProfile(
-                java.util.UUID.randomUUID(), java.util.UUID.randomUUID(), column, 0, "VARCHAR",
-                ndv, null, (double) ndv / rows, 0.0, 0.0, 0L, 0L, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-                0, 0, 0.0, 0L, 0, 0, 0.0, 0.0, null, null, false, false,
-                java.util.List.of(), java.util.List.of());
+        return ColumnProfiles.column(column).cardinality(ndv).uniqueness((double) ndv / rows).build();
     }
 
     @Test
     @DisplayName("join-key NDV evidence tightens the optimized plan's own join-cardinality estimate")
     void ndvEvidenceLowersTheOptimizedJoinCardinalityEstimate() {
         try (QueryHarness h = new QueryHarness()) {
-            // No profiles at all (catalog() attaches none) -> stock 0.15 selectivity default.
-            double withoutNdv = joinRowCount(h.plan(catalog(10_000L, 10_000L), OQL).optimizedPlan());
+            // No profiles at all (joinCatalog() attaches none) -> stock 0.15 selectivity default.
+            double withoutNdv = joinRowCount(h.plan(joinCatalog(10_000L, 10_000L), OQL).optimizedPlan());
             // Join-key NDVs 100 (Artworks.artist_id) and 1000 (IArtist.id).
             double withNdv = joinRowCount(h.plan(catalogWithJoinKeyNdv(100L, 1000L), OQL).optimizedPlan());
 
@@ -286,11 +271,7 @@ class PlanShapeHarnessTest {
 
         java.util.List<edu.upc.dtak.aran.core.domain.ColumnProfile> profiles =
                 iartistIdIsKey
-                    ? java.util.List.of(new edu.upc.dtak.aran.core.domain.ColumnProfile(
-                        java.util.UUID.randomUUID(), java.util.UUID.randomUUID(), "id", 0, "VARCHAR",
-                        100L, null, 1.0, 0.0, 0.0, 0L, 0L, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-                        0, 0, 0.0, 0L, 0, 0, 0.0, 0.0, null, null, false, false,
-                        java.util.List.of(), java.util.List.of()))
+                    ? java.util.List.of(ColumnProfiles.column("id").cardinality(100L).uniqueness(1.0).build())
                     : java.util.List.of();
 
         var iartist = new MappingCatalog.IntegratedClass(IARTIST, List.of(
@@ -503,7 +484,7 @@ class PlanShapeHarnessTest {
      * <p>Both sources record {@code year}'s range even though the first has no column for it — the
      * hand-built shape {@code buildDdl}'s own {@code CAST(NULL AS …)} branch needs, and the only
      * one an expanded member can pad at all. The realistic untyped case stays opaque by design
-     * ({@code OqlPlanner.REPRODUCIBLE_CAST_TYPES}, and the planner test that pins it).
+     * ({@code WrapperExpansion.REPRODUCIBLE_CAST_TYPES}, and the planner test that pins it).
      */
     private static MappingCatalog paddingCatalog(String firstSourceStatus) {
         var artworks = new MappingCatalog.IntegratedClass(ARTWORKS, List.of(

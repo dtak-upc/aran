@@ -1,22 +1,35 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useContext, useEffect, useMemo, useState } from 'react';
+import { QueryClientContext } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
 import { Loader2, RefreshCw, X } from 'lucide-react';
 import { Dialog } from '@/components/ui/Dialog';
 import { StatusDot } from '@/components/StatusDot';
 import { api } from '@/services/api';
-import type { Job } from '@/services/types';
+import type { Dataset, DatasetAccessMode, Job } from '@/services/types';
+import { queryKeys } from '@/services/queryKeys';
+import { NEW_COPY_NOTE } from '@/lib/datasetReach';
 import { useJobsStore } from '@/stores/jobsStore';
 import { useProjectsStore } from '@/stores/projectsStore';
-import { relativeTime } from '@/lib/adminFormat';
+import { useNow } from '@/hooks/useNow';
+import { formatDuration, formatInstantTitle, formatRelative } from '@/lib/format';
 import { errorMessage } from '@/lib/errors';
+import { projectShownNames } from '@/lib/projectAccess';
+import { without } from '@/lib/records';
 import {
-  formatDuration,
+  awaitsDecision,
+  heldVersionPending,
+  decisionReason,
+  isFailure,
+  jobDot,
   jobDurationMs,
   jobFailureReason,
+  jobDatasetId,
   jobHref,
   jobKind,
   jobObjectLabel,
   jobSections,
+  profilingSkipped,
+  readsNewCopyLater,
   retryFor,
   type RetryAction,
 } from '@/lib/jobs';
@@ -47,35 +60,30 @@ export const JobsDrawer: React.FC<JobsDrawerProps> = ({ open, onClose }) => {
   const loadProjects = useProjectsStore((s) => s.load);
   const setActiveProject = useProjectsStore((s) => s.setActiveProject);
   const navigate = useNavigate();
-  const [now, setNow] = useState<number | null>(null);
+  // How a dataset is read, from the list this tab already holds: never a read of its own, and no
+  // claim about a dataset the list does not hold. Read without a hook that throws outside a provider.
+  const queries = useContext(QueryClientContext);
+  const accessOf = (datasetId: string): DatasetAccessMode | undefined =>
+    queries?.getQueryData<Dataset[]>(queryKeys.datasets)?.find((d) => d.id === datasetId)?.accessMode;
+  const pendingOf = (datasetId: string, finishedAt: string | null): boolean | undefined =>
+    heldVersionPending(queries?.getQueryState<Dataset[]>(queryKeys.datasets), datasetId, finishedAt);
+  const now = useNow(open);
   const [retrying, setRetrying] = useState<string | null>(null);
   const [retryErrors, setRetryErrors] = useState<Record<string, string>>({});
 
   useEffect(() => {
-    if (!open) return;
     // A job's project names only it by id; the list of projects names it in words.
-    if (useProjectsStore.getState().projects.length === 0) void loadProjects();
-    const read = () => setNow(Date.now());
-    const first = setTimeout(read, 0);
-    const tick = setInterval(read, 1000);
-    return () => {
-      clearTimeout(first);
-      clearInterval(tick);
-    };
+    if (open && useProjectsStore.getState().projects.length === 0) void loadProjects();
   }, [open, loadProjects]);
 
   const projectNames = useMemo(
-    () => Object.fromEntries(projects.map((p) => [p.id, p.name])),
+    () => projectShownNames(projects),
     [projects],
   );
 
   const retry = async (job: Job, action: RetryAction) => {
     setRetrying(job.id);
-    setRetryErrors((prev) => {
-      const next = { ...prev };
-      delete next[job.id];
-      return next;
-    });
+    setRetryErrors((prev) => without(prev, job.id));
     try {
       const { jobId } = await action.run();
       started(jobId);
@@ -108,6 +116,8 @@ export const JobsDrawer: React.FC<JobsDrawerProps> = ({ open, onClose }) => {
         onClose={onClose}
         onOpen={open_}
         onRetry={(job, action) => void retry(job, action)}
+        accessOf={accessOf}
+        pendingOf={pendingOf}
       />
     </Dialog>
   );
@@ -125,12 +135,16 @@ interface JobsDrawerViewProps {
   onClose: () => void;
   onOpen: (job: Job) => void;
   onRetry: (job: Job, action: RetryAction) => void;
+  /** How a dataset is read, when this tab knows. */
+  accessOf?: (datasetId: string) => DatasetAccessMode | undefined;
+  /** Whether a dataset still holds a version for review, when this tab knows. */
+  pendingOf?: (datasetId: string, finishedAt: string | null) => boolean | undefined;
 }
 
 /** The drawer's contents for one state of the jobs list — no store, no clock, no fetch. */
 export const JobsDrawerView: React.FC<JobsDrawerViewProps> = ({
   jobs, loadState, loadError, now, projectNames, retrying, retryErrors,
-  onRefresh, onClose, onOpen, onRetry,
+  onRefresh, onClose, onOpen, onRetry, accessOf, pendingOf,
 }) => {
   const sections = jobSections(jobs);
   const neverLoaded = jobs.length === 0 && (loadState === 'idle' || loadState === 'loading');
@@ -191,7 +205,8 @@ export const JobsDrawerView: React.FC<JobsDrawerViewProps> = ({
         <JobSection title="Failed" testId="jobs-failed" jobs={sections.failed} now={now}
           projectNames={projectNames} retrying={retrying} retryErrors={retryErrors} onOpen={onOpen} onRetry={onRetry} />
         <JobSection title="Recent" testId="jobs-recent" jobs={sections.recent} now={now}
-          projectNames={projectNames} retrying={retrying} retryErrors={retryErrors} onOpen={onOpen} onRetry={onRetry} />
+          projectNames={projectNames} retrying={retrying} retryErrors={retryErrors} onOpen={onOpen} onRetry={onRetry}
+          accessOf={accessOf} pendingOf={pendingOf} />
       </div>
 
       <p className="shrink-0 border-t border-border px-4 py-3 text-[11px] text-muted-foreground">
@@ -212,14 +227,12 @@ interface JobSectionProps {
   retryErrors: Record<string, string>;
   onOpen: (job: Job) => void;
   onRetry: (job: Job, action: RetryAction) => void;
+  accessOf?: (datasetId: string) => DatasetAccessMode | undefined;
+  pendingOf?: (datasetId: string, finishedAt: string | null) => boolean | undefined;
 }
 
-const STATUS_VARIANT: Record<Job['status'], 'ok' | 'warn' | 'err' | 'idle' | 'accent'> = {
-  PENDING: 'idle', RUNNING: 'accent', SUCCEEDED: 'ok', FAILED: 'err', CANCELLED: 'warn',
-};
-
 const JobSection: React.FC<JobSectionProps> = ({
-  title, testId, jobs, now, projectNames, retrying, retryErrors, onOpen, onRetry,
+  title, testId, jobs, now, projectNames, retrying, retryErrors, onOpen, onRetry, accessOf, pendingOf,
 }) => {
   if (jobs.length === 0) return null;
   return (
@@ -235,7 +248,13 @@ const JobSection: React.FC<JobSectionProps> = ({
           const startedIso = job.startedAt ?? job.createdAt;
           const duration = job.finishedAt || now != null ? jobDurationMs(job, now ?? 0) : null;
           const action = retryFor(job, api);
-          const failed = job.status === 'FAILED' || job.status === 'CANCELLED';
+          const failed = isFailure(job);
+          // Held for review: listed with what finished, said in the warning tone, never counted failed.
+          const held = awaitsDecision(job);
+          // A held new version's job is frozen when it ends; whether its decision still waits is
+          // the dataset's, and without this the drawer kept asking for a review already made.
+          const heldId = held && job.result?.held === 'true' ? jobDatasetId(job) : null;
+          const stillHeld = heldId && pendingOf ? pendingOf(heldId, job.finishedAt) : undefined;
           return (
             <li key={job.id} data-testid={`jobs-item-${job.id}`} data-job-status={job.status}
               className="rounded border border-border bg-muted/10 p-3 text-xs space-y-1.5">
@@ -252,12 +271,11 @@ const JobSection: React.FC<JobSectionProps> = ({
                     <span className="font-mono text-foreground">{object}</span>
                   )}
                 </span>
-                <StatusDot variant={STATUS_VARIANT[job.status]} label={job.status.toLowerCase()}
-                  blink={job.status === 'RUNNING'} />
+                <StatusDot {...jobDot(job)} blink={job.status === 'RUNNING'} />
               </div>
               <div className="flex items-center gap-3 font-mono text-[10.5px] text-muted-foreground">
-                <span title={new Date(startedIso).toLocaleString()}>
-                  {job.startedAt ? 'started' : 'queued'} {now != null ? relativeTime(startedIso, now) : ''}
+                <span title={formatInstantTitle(startedIso)}>
+                  {job.startedAt ? 'started' : 'queued'} {now != null ? formatRelative(startedIso, now) : ''}
                 </span>
                 {duration != null && <span>ran {formatDuration(duration)}</span>}
                 {job.projectId && projectNames[job.projectId] && job.subject?.kind !== 'project' && (
@@ -266,6 +284,40 @@ const JobSection: React.FC<JobSectionProps> = ({
               </div>
               {!failed && job.progressStage && job.status !== 'SUCCEEDED' && (
                 <div className="text-[11px] text-foreground">{job.progressStage}</div>
+              )}
+              {held && (
+                <div className="text-[11px] text-foreground" data-testid={`jobs-held-${job.id}`}>
+                  <span className="font-mono font-semibold">held for review: </span>
+                  <span className="select-text break-words">{decisionReason(job).message}</span>
+                  {stillHeld === true && href && (
+                    <>
+                      {' '}
+                      <button type="button" data-testid={`jobs-held-review-${job.id}`} onClick={() => onOpen(job)}
+                        className="text-primary underline underline-offset-2 hover:no-underline">
+                        Open the dataset to review it
+                      </button>
+                    </>
+                  )}
+                  {stillHeld === false && (
+                    <div className="mt-1 text-muted-foreground" data-testid={`jobs-held-resolved-${job.id}`}>
+                      Resolved: the held version was applied or discarded.
+                    </div>
+                  )}
+                </div>
+              )}
+              {readsNewCopyLater(job, datasetAccess(job, accessOf)) && (
+                <div className="text-[11px] text-foreground" data-testid={`jobs-new-copy-${job.id}`}>
+                  {NEW_COPY_NOTE}{' '}
+                  <button type="button" onClick={() => onOpen(job)}
+                    className="text-primary underline underline-offset-2 hover:no-underline">
+                    Open the dataset
+                  </button>
+                </div>
+              )}
+              {profilingSkipped(job) && (
+                <div className="text-[11px] text-warning select-text break-words" data-testid={`jobs-profiling-skipped-${job.id}`}>
+                  {profilingSkipped(job)}
+                </div>
               )}
               {failed && (
                 <div className="text-[11px] text-error space-y-1.5">
@@ -291,4 +343,7 @@ const JobSection: React.FC<JobSectionProps> = ({
   );
 };
 
-export default JobsDrawer;
+function datasetAccess(job: Job, accessOf?: (datasetId: string) => DatasetAccessMode | undefined): DatasetAccessMode | undefined {
+  const id = jobDatasetId(job);
+  return id && accessOf ? accessOf(id) : undefined;
+}

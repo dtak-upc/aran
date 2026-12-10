@@ -198,4 +198,23 @@ class SchemaDriftServiceTest {
         service.record(tenant, DATASET, fingerprint("title"), "snap-2", SNAPSHOT);
         verify(fingerprints, times(1)).save(eq(tenant), any());
     }
+
+    @Test
+    @DisplayName("snapshotTakenAt is the earliest capture naming that snapshot — the age of the copy a preview shows (J2-F29)")
+    void snapshotTakenAtIsItsFirstCapture() {
+        Instant uploaded = Instant.parse("2026-07-01T09:00:00Z");
+        Instant reread = Instant.parse("2026-09-30T10:00:00Z");
+        Instant newer = Instant.parse("2026-10-01T08:00:00Z");
+        when(fingerprints.history(eq(tenant), eq(DATASET), org.mockito.ArgumentMatchers.anyInt())).thenReturn(List.of(
+                capture("snap-2", newer), capture("snap-1", reread), capture("snap-1", uploaded)));
+
+        assertThat(service.snapshotTakenAt(tenant, DATASET, "snap-1")).contains(uploaded);
+        assertThat(service.snapshotTakenAt(tenant, DATASET, "snap-2")).contains(newer);
+        assertThat(service.snapshotTakenAt(tenant, DATASET, "snap-unknown")).isEmpty();
+        assertThat(service.snapshotTakenAt(tenant, DATASET, null)).isEmpty();
+    }
+
+    private static StoredSchemaFingerprint capture(String snapshotId, Instant at) {
+        return new StoredSchemaFingerprint(UUID.randomUUID(), TENANT, DATASET, "h", "{}", snapshotId, SNAPSHOT, at);
+    }
 }

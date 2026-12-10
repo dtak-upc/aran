@@ -199,6 +199,20 @@ public class IdentityService {
     }
 
     /**
+     * Display names for user ids that a tenant's own rows carry (a product's creator, its readers
+     * — UI Tier C1, audit J6-F9: "creator by name"). An id with no user row is absent, never
+     * "unknown user": the page says what it does not know in its own words.
+     */
+    @Transactional(readOnly = true)
+    public java.util.Map<UUID, String> displayNames(java.util.Collection<UUID> userIds) {
+        java.util.Map<UUID, String> names = new java.util.HashMap<>();
+        for (UUID id : new java.util.LinkedHashSet<>(userIds)) {
+            users.findById(id).ifPresent(u -> names.put(id, u.displayName()));
+        }
+        return names;
+    }
+
+    /**
      * The memberships this user holds across all tenants — the set of tenants
      * they may act within, each enriched with the tenant's display name/slug
      * and the role they hold there.
@@ -240,7 +254,7 @@ public class IdentityService {
             log.error("user {} holds {} memberships; Aran allows one (see V23). Refusing to guess.",
                     userId, held.size());
             throw new AccessDeniedException(
-                    "this account belongs to more than one tenant, which is not supported");
+                    "this account belongs to more than one organization, which is not supported");
         }
         return java.util.Optional.of(held.getFirst());
     }

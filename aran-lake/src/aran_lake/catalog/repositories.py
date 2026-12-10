@@ -16,8 +16,8 @@ v0.2 changes vs v0.1
 * ``upsert_dataset`` no longer takes ``name`` or ``description``; it just
   records that the dataset_id exists for the tenant.
 * ``create_snapshot`` / ``create_snapshot_upload`` accept ``format_options``.
-* ``create_snapshot`` accepts ``derived_from_snapshot_id`` / ``derived_via_job_id``
-  for materialized-snapshot provenance.
+* ``create_snapshot`` accepts ``derived_via_job_id``: the import job that
+  produced the snapshot, if any.
 * Snapshot and Job creation accept an optional ``created_by_caller`` for audit.
 """
 from __future__ import annotations
@@ -26,7 +26,7 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aran_lake.catalog.models import Dataset, Job, Snapshot, SnapshotUpload
@@ -72,7 +72,7 @@ async def upsert_dataset(
 
 async def create_snapshot_upload(
     session: AsyncSession, *,
-    upload_id: UUID | None = None,
+    upload_id: UUID,
     tenant_id: UUID,
     dataset_id: UUID,
     object_key: str,
@@ -80,18 +80,16 @@ async def create_snapshot_upload(
     content_type: str,
     format_options: dict[str, Any] | None,
     expires_at: datetime,
-    multipart_upload_id: str | None = None,
     created_by: UUID | None = None,
 ) -> SnapshotUpload:
     upload = SnapshotUpload(
-        id=upload_id or uuid4(),
+        id=upload_id,
         tenant_id=tenant_id,
         dataset_id=dataset_id,
         object_key=object_key,
         declared_size_bytes=declared_size_bytes,
         content_type=content_type,
         format_options=format_options or {},
-        multipart_upload_id=multipart_upload_id,
         created_at=datetime.now(UTC),
         expires_at=expires_at,
         created_by=created_by,
@@ -134,7 +132,6 @@ async def create_snapshot(
     row_count: int | None,
     content_type: str = "application/vnd.apache.parquet",
     format_options: dict[str, Any] | None = None,
-    derived_from_snapshot_id: UUID | None = None,
     derived_via_job_id: UUID | None = None,
     created_by: UUID | None = None,
     created_by_caller: str | None = None,
@@ -149,7 +146,6 @@ async def create_snapshot(
         row_count=row_count,
         content_type=content_type,
         format_options=format_options or {},
-        derived_from_snapshot_id=derived_from_snapshot_id,
         derived_via_job_id=derived_via_job_id,
         created_at=datetime.now(UTC),
         created_by=created_by,
@@ -268,6 +264,22 @@ async def mark_job_failed(
     job.error_message = error_message[:2000]  # cap; full trace goes to logs
     job.finished_at = datetime.now(UTC)
     await session.flush()
+
+
+async def fail_running_jobs(session: AsyncSession, *, error_message: str) -> int:
+    """
+    Startup side: mark every RUNNING job FAILED and return how many there were.
+
+    Correct only while one lake process runs the jobs: at its start, no job can
+    still be running anywhere, so a RUNNING row is one a previous process left
+    when it stopped. No tenant filter, like the claim.
+    """
+    result = await session.execute(
+        update(Job)
+        .where(Job.status == "RUNNING")
+        .values(status="FAILED", error_message=error_message, finished_at=datetime.now(UTC))
+    )
+    return result.rowcount
 
 
 # =============================================================================

@@ -9,7 +9,12 @@ import edu.upc.dtak.aran.core.domain.ModelBundle;
 import edu.upc.dtak.aran.core.domain.ModelConstraint;
 import edu.upc.dtak.aran.core.domain.ModelMapping;
 import edu.upc.dtak.aran.core.domain.ModelSource;
+import edu.upc.dtak.aran.core.service.IntegrationModelService;
 import edu.upc.dtak.aran.core.service.IntegrationModelService.IntegrationState;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Size;
 import java.time.Instant;
 import java.util.HashMap;
 import java.util.List;
@@ -49,7 +54,7 @@ public final class ModelDtos {
             // The version the model's last promote made ACTIVE; an incremental add is refused
             // STALE_INCREMENTAL_BASE unless it still is activeVersion.
             @Nullable UUID baselineVersionId,
-            // The tenant's ACTIVE schema version — tenant-wide, not this project's.
+            // This project's ACTIVE schema version.
             @Nullable VersionRefDto activeVersion,
             // A compile or incremental add of this project still running, so a reload re-attaches
             // to it instead of offering a second one (review UA5, J4-F5).
@@ -254,36 +259,106 @@ public final class ModelDtos {
 
     // ── request bodies ──────────────────────────────────────────────────────
 
-    public record AddSourceRequest(UUID datasetId) {
+    public record AddSourceRequest(@NotNull UUID datasetId) {
     }
 
     /** Wrapper edit. {@code classIri} rides in the body (not the path) so IRIs with slashes survive. */
-    public record WrapperRequest(String classIri, @Nullable String sql) {
+    public record WrapperRequest(@NotBlank String classIri, @Nullable String sql) {
     }
 
-    public record AddMappingRequest(MappingKindDto kind, String sourceIri, String targetIri,
-                                    @Nullable String label, @Nullable String comment) {
+    /**
+     * A wrapper's dry run (UI Tier C1, J4-F13): whether Save would accept the text, each refusal in
+     * Save's own words, and the verdict Save would store (null when the text never reached it).
+     */
+    public record WrapperCheckDto(boolean saves, List<String> refusals,
+                                  @Nullable String expansionStatus, @Nullable String expansionReason) {
+        public static WrapperCheckDto from(IntegrationModelService.WrapperCheck check) {
+            return new WrapperCheckDto(check.refusals().isEmpty(), check.refusals(),
+                    check.expansionStatus(), check.expansionReason());
+        }
     }
 
-    public record SuggestRequest(UUID leftDatasetId, UUID rightDatasetId) {
+    public record AddMappingRequest(@NotNull MappingKindDto kind, @NotBlank String sourceIri,
+                                    @NotBlank String targetIri,
+                                    @Size(max = 200, message = "label must be at most 200 characters") @Nullable String label,
+                                    @Nullable String comment) {
     }
 
-    public record MappingStatusRequest(MappingStatusDto status) {
+    public record SuggestRequest(@NotNull UUID leftDatasetId, @NotNull UUID rightDatasetId) {
     }
 
-    public record AddConstraintRequest(String classIri, String expression) {
+    /**
+     * A review decision (UI audit J3-F15): the status, and optionally the label the mapping is
+     * accepted under and the reason for the decision — kept on the row as its {@code comment}.
+     */
+    public record MappingStatusRequest(@NotNull MappingStatusDto status,
+                                       @Size(max = 200, message = "label must be at most 200 characters") @Nullable String label,
+                                       @Nullable String comment) {
     }
 
-    public record ConstraintEnforcedRequest(boolean enforced) {
+    /**
+     * {@code POST .../model/validate} (UI audit J4-P5, J4-F8): what a rebuild would produce now —
+     * the integrated classes with the names OQL will use, and the accepted alignments it would
+     * defer with the integrator's reason — computed without writing a draft. {@code status} is
+     * {@code ok}, {@code empty} or {@code invalid} ({@code errorCode} and {@code message} say why,
+     * and {@code detail} names, by id, the dataset, class or alignment to fix — empty otherwise;
+     * the keys a failed compile job's {@code errorDetail} carries).
+     */
+    public record ModelValidationDto(String status, @Nullable String errorCode, @Nullable String message,
+                                     Map<String, String> detail,
+                                     List<IntegratedClassPreviewDto> integratedClasses,
+                                     List<UUID> appliedMappingIds,
+                                     List<DeferredAlignmentDto> deferred) {
+        public static ModelValidationDto from(edu.upc.dtak.aran.core.service.IntegrationModelService.ModelValidation v) {
+            return new ModelValidationDto(v.status(), v.errorCode(), v.message(), v.detail(),
+                    v.integratedClasses().stream()
+                            .map(c -> new IntegratedClassPreviewDto(c.iri(), c.name(), c.sourceClasses())).toList(),
+                    v.appliedMappingIds(),
+                    v.deferred().stream().map(d -> new DeferredAlignmentDto(d.mappingId(), d.iriA(), d.iriB(),
+                            d.label(), d.type(), d.reason(), d.classA(), d.classB())).toList());
+        }
+    }
+
+    public record IntegratedClassPreviewDto(String iri, String name, List<String> sourceClasses) {
+    }
+
+    /** {@code classA}/{@code classB}: the source classes a class alignment would join to unblock it. */
+    public record DeferredAlignmentDto(@Nullable UUID mappingId, String iriA, String iriB, String label,
+                                       String type, String reason, @Nullable String classA,
+                                       @Nullable String classB) {
+    }
+
+    /**
+     * {@code POST .../model/suggestions/joins} (UI audit J4-F26): a join-discovery run's candidates
+     * to keep as SUGGESTED join mappings, so the review stage holds them after the modal closes.
+     */
+    public record KeepJoinSuggestionsRequest(@Nullable List<@Valid @NotNull JoinSuggestionDto> candidates) {
+    }
+
+    /** One candidate: its two columns, the label discovery minted, and the evidence it carried. */
+    public record JoinSuggestionDto(@NotBlank String iriA, @NotBlank String iriB,
+                                    @NotBlank @Size(max = 200, message = "label must be at most 200 characters") String label,
+                                    @Nullable JsonNode evidence) {
+    }
+
+    public record AddConstraintRequest(@NotBlank String classIri, @NotBlank String expression) {
+    }
+
+    // A boxed Boolean so a body without the field is refused instead of read as false.
+    public record ConstraintEnforcedRequest(@NotNull Boolean enforced) {
     }
 
     /**
      * {@code POST .../constraints/discover} — {@code classIri} rides in the body like
      * {@link WrapperRequest}, for the same reason (an IRI with slashes must survive).
      */
-    public record DiscoverConstraintsRequest(UUID datasetId, String classIri) {
+    public record DiscoverConstraintsRequest(@NotNull UUID datasetId, @NotBlank String classIri) {
     }
 
-    public record PromoteRunResponse(String versionId, String versionNumber) {
+    /**
+     * {@code laterModelChanges}: the model was edited after the run read it, so those edits are
+     * not live and the model is marked for a full rebuild.
+     */
+    public record PromoteRunResponse(String versionId, String versionNumber, boolean laterModelChanges) {
     }
 }

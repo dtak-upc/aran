@@ -22,6 +22,11 @@ export type VersionActionCheck =
 
 export type VersionAction = 'promote' | 'rollback'
 
+/** A promote that answered: the version is what the project's queries read now. */
+export function promotedLive(versionNumber: number): VersionActionCheck {
+  return { kind: 'landed', message: `v${versionNumber} is live now. Every query in this project reads it.` }
+}
+
 export function describeVersionActionTimeout(
   action: VersionAction,
   target: Pick<SchemaVersion, 'id' | 'versionNumber'>,

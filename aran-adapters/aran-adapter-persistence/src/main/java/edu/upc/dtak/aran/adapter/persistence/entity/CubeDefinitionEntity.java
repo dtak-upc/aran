@@ -12,7 +12,6 @@ import lombok.AllArgsConstructor;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
-import org.hibernate.annotations.Filter;
 
 /**
  * JPA entity for a cube — counterpart of
@@ -24,10 +23,6 @@ import org.hibernate.annotations.Filter;
  * lists) because nothing queries inside them — a jsonb column would only buy operators no caller
  * uses, at the cost of Postgres re-parsing every write.
  *
- * <p>Tenant-filtered: the {@code tenantFilter} definition lives on {@code ProjectEntity}; this
- * entity carries the {@link Filter} referencing it as defence in depth behind the explicit
- * {@code tenant_id} predicates in {@code JpaRepositories.CubeDefinitionJpaRepository}.
- *
  * <p>Every column is {@code updatable = false}: v1 has no cube update path, and Hibernate must
  * never emit an UPDATE for a row this adapter only ever inserts.
  */
@@ -36,12 +31,11 @@ import org.hibernate.annotations.Filter;
         uniqueConstraints = @UniqueConstraint(
                 name = "uq_cube_definition_name",
                 columnNames = {"tenant_id", "project_id", "name"}))
-@Filter(name = "tenantFilter", condition = "tenant_id = :tenantId")
 @Getter
 @Setter
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
 @AllArgsConstructor
-public class CubeDefinitionEntity {
+public class CubeDefinitionEntity implements TenantOwned {
 
     @Id
     @Column(nullable = false, updatable = false)

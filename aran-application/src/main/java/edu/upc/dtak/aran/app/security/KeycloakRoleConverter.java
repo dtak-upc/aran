@@ -12,10 +12,11 @@ import org.springframework.security.oauth2.jwt.Jwt;
  * Converts Keycloak's nested role claims into Spring Security authorities.
  *
  * <p>Keycloak does not put roles in a flat {@code scope}/{@code authorities}
- * claim. Realm roles live under {@code realm_access.roles} and client roles
- * under {@code resource_access.<client>.roles}. Spring Security has no way to
- * know that structure, so this converter bridges it: each role string becomes
- * a {@code ROLE_<NAME>} authority.
+ * claim. Realm roles live under {@code realm_access.roles}. Spring Security has
+ * no way to know that structure, so this converter bridges it: each realm role
+ * string becomes a {@code ROLE_<NAME>} authority. Client roles, under
+ * {@code resource_access.<client>.roles}, are not read: no authorization rule
+ * in Aran names one.
  *
  * <p>This converter is the <em>only</em> place that knows Keycloak's token
  * shape. If the IdP is ever swapped, this class is what changes — the rest of

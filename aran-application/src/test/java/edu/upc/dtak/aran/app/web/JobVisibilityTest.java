@@ -4,7 +4,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -45,11 +44,11 @@ class JobVisibilityTest {
     private final JobVisibility visibility = new JobVisibility(jobService, projectAccess);
 
     {
-        when(projectAccess.getVisibleProject(caller, MINE)).thenReturn(new Project(MINE, TENANT,
+        when(projectAccess.requireReadable(caller, MINE)).thenReturn(new Project(MINE, TENANT,
                 "mine", "", caller.userId(), Instant.now(), "#000000", "PRIVATE", "ACTIVE", 0));
-        when(projectAccess.getVisibleProject(caller, THEIRS))
+        when(projectAccess.requireReadable(caller, THEIRS))
                 .thenThrow(new ResourceNotFoundException("project not found: " + THEIRS));
-        when(projectAccess.visibleProjectIds(caller)).thenReturn(Set.of(MINE));
+        when(projectAccess.readableProjectIds(caller)).thenReturn(Set.of(MINE));
     }
 
     private static Job job(@Nullable UUID projectId) {
@@ -74,26 +73,35 @@ class JobVisibilityTest {
     }
 
     @Test
-    @DisplayName("the caller's own project's job and an unscoped job are readable")
-    void visibleAndUnscopedJobsAreReadable() {
+    @DisplayName("the caller's own project's job is readable; a job filed under no project is nobody's")
+    void visibleJobIsReadableAndUnscopedIsNot() {
         Job mine = job(MINE);
         Job unscoped = job(null);
         stored(mine);
         stored(unscoped);
 
         assertThat(visibility.requireVisible(caller, mine.id())).isEqualTo(mine);
-        assertThat(visibility.requireVisible(caller, unscoped.id())).isEqualTo(unscoped);
+        assertThatThrownBy(() -> visibility.requireVisible(caller, unscoped.id()))
+                .isInstanceOf(ResourceNotFoundException.class)
+                .hasMessage("job " + unscoped.id() + " not found");
     }
 
     @Test
-    @DisplayName("the tenant-wide listing drops the jobs of projects the caller cannot see")
-    void listingDropsOtherProjectsJobs() {
-        Job mine = job(MINE);
-        Job theirs = job(THEIRS);
-        Job unscoped = job(null);
-        when(jobService.listRecent(any(), isNull(), eq(20))).thenReturn(List.of(mine, theirs, unscoped));
+    @DisplayName("an open event stream asks the project again: a job of a project the caller has left is no longer theirs")
+    void aStreamAsksTheProjectAgain() {
+        assertThat(visibility.mayStillRead(caller, job(MINE))).isTrue();
+        assertThat(visibility.mayStillRead(caller, job(THEIRS))).isFalse();
+        assertThat(visibility.mayStillRead(caller, job(null))).isFalse();
+    }
 
-        assertThat(visibility.listRecent(caller, null, 20)).containsExactly(mine, unscoped);
+    @Test
+    @DisplayName("the listing asks only for the projects the caller reads, in the query")
+    void listingAsksOnlyForReadableProjects() {
+        Job mine = job(MINE);
+        when(jobService.listRecent(any(), eq(Set.of(MINE)), eq(20))).thenReturn(List.of(mine));
+
+        assertThat(visibility.listRecent(caller, null, 20)).containsExactly(mine);
+        verify(jobService).listRecent(any(), eq(Set.of(MINE)), eq(20));
     }
 
     @Test
@@ -104,6 +112,6 @@ class JobVisibilityTest {
         verifyNoInteractions(jobService);
 
         visibility.listRecent(caller, MINE, 20);
-        verify(jobService).listRecent(any(), eq(MINE), eq(20));
+        verify(jobService).listRecent(any(), eq(Set.of(MINE)), eq(20));
     }
 }

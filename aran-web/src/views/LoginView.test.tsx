@@ -57,13 +57,15 @@ describe('LoginView says only what this build does (J1-F13)', () => {
   })
 })
 
-describe('LoginView first install (J1-F20)', () => {
-  it('tells a first-time operator where the owner account and its password are', () => {
+describe('LoginView first install (J1-F20 = J7-F13)', () => {
+  // The first-run card is the server's say-so (`firstRunPending`), fetched after the page mounts:
+  // a first paint can claim nothing about it. The card itself, with the policy answered, is
+  // LoginView.dom.test.tsx's.
+  it('says nothing about a first run before the server has answered', () => {
     vi.stubEnv('DEV', false)
     const html = render()
-    expect(html).toContain('data-testid="login-first-install"')
-    expect(html).toContain('logs aran-app')
-    expect(html).toContain('./aran admin reset-password &lt;username&gt;')
+    expect(html).not.toContain('login-first-run')
+    expect(html).not.toContain('First time on this server')
   })
 
   // A login page does not name accounts to anonymous visitors, and the name would not even be
@@ -74,23 +76,41 @@ describe('LoginView first install (J1-F20)', () => {
     expect(render()).not.toContain('alice')
   })
 
-  // A dev backend creates no owner and prints no password (AdminBootstrap returns early), and a
-  // demo build signs in as demo/demo: on both the card would send the reader to a log line that
-  // does not exist. Each has its own hint instead.
-  it('is not shown on a dev or a demo build', () => {
-    vi.stubEnv('DEV', true)
-    expect(render()).not.toContain('login-first-install')
+  it('always offers the way back in for someone locked out, without promising a deployment', () => {
     vi.stubEnv('DEV', false)
-    vi.stubEnv('VITE_DEMO', 'true')
-    expect(render()).not.toContain('login-first-install')
+    const html = render()
+    expect(html).toContain('data-testid="login-help"')
+    expect(html).toContain('./aran admin reset-password &lt;username&gt;')
+    expect(html).toContain('Check which services are reachable')
   })
 })
 
-describe('LoginView demo hint (J1-F5, UI-OD6)', () => {
+describe('LoginView demo notice (J1-F5, J1-P7, UI-OD6)', () => {
   it('calls the demo a simulation, not a scenario "queryable end to end"', () => {
     vi.stubEnv('VITE_DEMO', 'true')
     const html = render()
     expect(html).not.toContain('queryable end to end')
+    expect(html).toContain('simulation')
     expect(html).toContain('simulated')
+  })
+
+  it('says before the click what is simulated, what is read-only and what the tour is no evidence of', () => {
+    vi.stubEnv('VITE_DEMO', 'true')
+    const html = render()
+    expect(html).toContain('data-testid="login-demo"')
+    expect(html).toContain('What is simulated')
+    expect(html).toContain('What is read-only')
+    expect(html).toContain('What it is not')
+  })
+
+  it('shows the published demo account on a demo build only, and the lock-out help only off it', () => {
+    vi.stubEnv('VITE_DEMO', 'true')
+    const demo = render()
+    expect(demo).toContain('>demo<')
+    expect(demo).not.toContain('login-help')
+    vi.stubEnv('VITE_DEMO', 'false')
+    const real = render()
+    expect(real).not.toContain('login-demo')
+    expect(real).toContain('login-help')
   })
 })

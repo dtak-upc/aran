@@ -5,10 +5,21 @@
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Aran</title>
-    <!-- Apply saved theme before first paint to prevent flash -->
+    <!-- The theme before first paint, so nothing flashes: the user's saved choice, else the
+         operating system's preference — the same rule as src/lib/theme.ts (UI audit J8-F20). -->
     <script>
       (function () {
-        var mode = localStorage.getItem('aran.ui.mode') || 'light';
+        var mode = null;
+        try {
+          mode = localStorage.getItem('aran.ui.theme');
+          // Before C4 the mode was saved on every start; only its 'dark' was ever someone's choice.
+          if (mode === null && localStorage.getItem('aran.ui.mode') === 'dark') mode = 'dark';
+        } catch (e) { mode = null; }
+        if (mode !== 'dark' && mode !== 'light') {
+          var dark = false;
+          try { dark = window.matchMedia('(prefers-color-scheme: dark)').matches; } catch (e) { dark = false; }
+          mode = dark ? 'dark' : 'light';
+        }
         document.documentElement.classList.add(mode);
       })();
     </script>

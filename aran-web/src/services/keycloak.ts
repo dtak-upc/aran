@@ -1,5 +1,6 @@
 import Keycloak from 'keycloak-js'
 import { sameOriginPath } from '@/lib/samePath'
+import { IDENTITY_CLIENT_ID, IDENTITY_REALM, IDENTITY_URL } from './identityConfig'
 
 /**
  * Keycloak / OIDC integration.
@@ -17,15 +18,9 @@ import { sameOriginPath } from '@/lib/samePath'
  */
 
 const keycloak = new Keycloak({
-  // Production default is the SAME ORIGIN under /auth: the only production build that ships
-  // without an explicit VITE_KEYCLOAK_URL is the standalone image, where Aran reverse-proxies
-  // Keycloak at its own address (KeycloakProxyController) and the browser must never see
-  // another origin. Dev keeps the direct dev-compose Keycloak; e2e sets the var explicitly.
-  url:
-    import.meta.env.VITE_KEYCLOAK_URL ??
-    (import.meta.env.PROD ? `${window.location.origin}/auth` : 'http://localhost:8080'),
-  realm: import.meta.env.VITE_KEYCLOAK_REALM ?? 'aran',
-  clientId: import.meta.env.VITE_KEYCLOAK_CLIENT_ID ?? 'aran-web',
+  url: IDENTITY_URL,
+  realm: IDENTITY_REALM,
+  clientId: IDENTITY_CLIENT_ID,
 })
 
 export let keycloakInitFailed = false
@@ -67,6 +62,15 @@ export function passwordChangeMessage(outcome: ActionOutcome): string {
 let initialized = false
 
 /**
+ * How long the start-up session check may take. keycloak-js runs it in a hidden frame that ends
+ * on `/silent-check-sso.html` and waits for that frame's message with no limit of its own. A
+ * frame the browser refuses (a proxy in front of Aran that sends `X-Frame-Options: DENY` for
+ * every page) left a signed-in user who reloaded with a blank page for ever. Past this limit the
+ * app starts signed out, and the sign-in page's button does a full redirect, which needs no frame.
+ */
+export const SESSION_CHECK_TIMEOUT_MS = 15_000
+
+/**
  * Initialise Keycloak once, on app startup. `check-sso` means: if there is an
  * existing session, adopt it silently; otherwise return unauthenticated rather
  * than immediately redirecting — the router guard decides when to force login.
@@ -76,11 +80,24 @@ export async function initKeycloak(): Promise<boolean> {
     return keycloak.authenticated ?? false
   }
   try {
-    const authenticated = await keycloak.init({
-      onLoad: 'check-sso',
-      pkceMethod: 'S256',
-      silentCheckSsoRedirectUri: `${window.location.origin}/silent-check-sso.html`,
-    })
+    const authenticated = await Promise.race([
+      keycloak.init({
+        onLoad: 'check-sso',
+        pkceMethod: 'S256',
+        silentCheckSsoRedirectUri: `${window.location.origin}/silent-check-sso.html`,
+      }),
+      new Promise<boolean>((resolve) => {
+        setTimeout(() => {
+          if (!initialized) {
+            console.warn(
+              `The sign-in check did not answer in ${SESSION_CHECK_TIMEOUT_MS / 1000} s; starting signed out. ` +
+                'If this repeats, the page /silent-check-sso.html is probably served with a header that forbids frames.',
+            )
+          }
+          resolve(false)
+        }, SESSION_CHECK_TIMEOUT_MS)
+      }),
+    ])
     initialized = true
     return authenticated
   } catch (err) {
@@ -142,11 +159,18 @@ function forgetReturnTo(): void {
   }
 }
 
-/** Redirect to the Keycloak login page, coming back to `returnTo` (a path) afterwards. */
-export function login(returnTo?: string): void {
+/**
+ * Redirect to the Keycloak login page, coming back to `returnTo` (a path) afterwards.
+ *
+ * Resolves when the redirect has been started and rejects when it could not be — keycloak-js
+ * builds a PKCE challenge first, and that needs the secure-context crypto a plain `http://` page
+ * on a LAN address does not have. The sign-in page used to ignore the promise, so its button
+ * said "redirecting to sign-in…" for ever (UI audit J1-P2: a failure page gives an action).
+ */
+export async function login(returnTo?: string): Promise<void> {
   // Whichever sign-in happens next is the one a waiting page was kept for.
   forgetReturnTo()
-  void keycloak.login({ redirectUri: returnUrl(returnTo) })
+  await keycloak.login({ redirectUri: returnUrl(returnTo) })
 }
 
 /**

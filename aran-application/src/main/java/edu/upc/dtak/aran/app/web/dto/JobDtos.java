@@ -12,9 +12,9 @@ import tools.jackson.databind.ObjectMapper;
 /**
  * Data-transfer objects for the jobs API.
  *
- * <p>The wire shape mirrors the {@code job} table one-to-one. A client that
- * missed every SSE event can reconstruct the whole truth from a single
- * {@code GET /api/jobs/{id}} — which is the point of persisting jobs at all.
+ * <p>A {@link JobDto} is a {@code job} row plus its {@code subject}, the object the job is about,
+ * named when the job is read. A client that missed every SSE event can reconstruct the whole
+ * truth from a single {@code GET /api/jobs/{id}} — which is the point of persisting jobs at all.
  */
 public final class JobDtos {
 
@@ -44,6 +44,8 @@ public final class JobDtos {
      *
      * @param result  the task's payload once SUCCEEDED; {@code null} before that
      *                and on failure
+     * @param errorDetail on failure, the ids of what it is about (a dataset, a class, an
+     *                alignment), when the failure named any; {@code null} otherwise
      * @param subject what the job is about; resolved by the list and snapshot routes, null on the
      *                event stream (whose client already has it) and for a job about nothing named
      */
@@ -58,6 +60,7 @@ public final class JobDtos {
             @Nullable Map<String, String> result,
             @Nullable String errorCode,
             @Nullable String errorMessage,
+            @Nullable Map<String, String> errorDetail,
             @Nullable UUID createdBy,
             Instant createdAt,
             @Nullable Instant startedAt,
@@ -70,14 +73,17 @@ public final class JobDtos {
 
         @SuppressWarnings("unchecked")
         public static JobDto from(Job job, ObjectMapper objectMapper, @Nullable JobSubjectDto subject) {
-            Map<String, String> result = null;
+            Map<String, String> stored = null;
             if (job.resultJson() != null) {
                 try {
-                    result = objectMapper.readValue(job.resultJson(), Map.class);
+                    stored = objectMapper.readValue(job.resultJson(), Map.class);
                 } catch (JacksonException ex) {
                     throw new IllegalStateException("corrupt job result JSON for job " + job.id(), ex);
                 }
             }
+            boolean failed = job.status() == JobStatus.FAILED;
+            Map<String, String> result = failed ? null : stored;
+            Map<String, String> errorDetail = failed ? stored : null;
             return new JobDto(
                     job.id(),
                     job.projectId(),
@@ -89,6 +95,7 @@ public final class JobDtos {
                     result,
                     job.errorCode(),
                     job.errorMessage(),
+                    errorDetail,
                     job.createdBy(),
                     job.createdAt(),
                     job.startedAt(),

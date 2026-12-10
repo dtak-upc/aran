@@ -90,18 +90,39 @@
 
 /* ── Hero visual: sources → one graph → query / apps / agents ─────────── */
 
+/* The nodes sit at fixed pixel offsets that match the SVG's viewBox, so the box
+   must stay 560 × 400 and shrink only as a whole. If it narrowed instead, the
+   connectors would scale with the SVG while the nodes stayed put. The negative
+   margins give back the space the scale removes, so a narrow page neither
+   scrolls sideways nor keeps a gap under the diagram. */
 .diagramWrap {
+  --diagram-scale: 1;
   position: relative;
+  flex-shrink: 0;
   width: 560px;
-  max-width: 100%;
   height: 400px;
+  transform: scale(var(--diagram-scale));
+  transform-origin: top center;
+  margin: 0 calc(280px * (var(--diagram-scale) - 1)) calc(400px * (var(--diagram-scale) - 1));
 }
 
+/* Each step fits the content width at the narrowest viewport it covers
+   (viewport minus the hero's 1rem side padding). */
 @media (max-width: 640px) {
   .diagramWrap {
-    transform: scale(0.62);
-    transform-origin: top center;
-    margin-bottom: -152px;
+    --diagram-scale: 0.62;
+  }
+}
+
+@media (max-width: 420px) {
+  .diagramWrap {
+    --diagram-scale: 0.55;
+  }
+}
+
+@media (max-width: 340px) {
+  .diagramWrap {
+    --diagram-scale: 0.5;
   }
 }
 
@@ -423,8 +444,10 @@
   font-weight: 550;
 }
 
+/* The dash is the cell's content ("nothing here"), so it is text and needs the
+   muted text colour at full strength to stay readable. */
 .matrixDash {
-  color: color-mix(in srgb, var(--aran-muted-foreground) 55%, transparent);
+  color: var(--aran-muted-foreground);
 }
 
 .matrixLegend {

@@ -1,0 +1,4 @@
+PROJECT[Artworks_title, Artworks_artist_id, IArtist_name, IArtist_id]
+  JOIN[inner, artist_id = id]
+    SCAN[u_art_Artworks]
+    SCAN[u_artist_IArtist]

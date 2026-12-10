@@ -7,8 +7,9 @@ import org.springframework.context.annotation.Bean;
 
 /**
  * Registers the Iceberg REST catalog client for the core's {@link IcebergCatalogClient} port —
- * self-registering auto-configuration for the same reason the persistence adapter's is: the
- * application wires this module without referencing any of its types.
+ * self-registering auto-configuration, as the persistence adapter's is, so the application
+ * receives the client without naming it. The application does reference this module by type,
+ * but only for the produce side ({@code IcebergProductTable}).
  */
 @AutoConfiguration
 public class IcebergAdapterAutoConfiguration {

@@ -1,14 +1,17 @@
 package edu.upc.dtak.aran.app.iceberg;
 
+import static edu.upc.dtak.aran.app.testsupport.SourceGraphs.align;
+import static edu.upc.dtak.aran.app.testsupport.SourceGraphs.classIriOf;
+import static edu.upc.dtak.aran.app.testsupport.SourceGraphs.propertyIriOf;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import edu.upc.dtak.aran.app.BaseIntegrationTest;
+import edu.upc.dtak.aran.app.testsupport.FakeLake;
+import edu.upc.dtak.aran.app.testsupport.SourceGraphs;
 import edu.upc.dtak.aran.core.domain.ApiTokenScope;
 import edu.upc.dtak.aran.core.domain.AuditedActor;
 import edu.upc.dtak.aran.core.domain.DataProduct;
@@ -47,7 +50,6 @@ import edu.upc.dtak.aran.core.tenant.TenantContext;
 import edu.upc.dtak.aran.operators.bootstrapping.BootstrappingOperator;
 import edu.upc.dtak.aran.operators.queryengine.QueryEngineOperator;
 import edu.upc.dtak.aran.operators.schemaintegration.SchemaIntegrationOperator;
-import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -66,7 +68,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.FileScanTask;
@@ -82,9 +83,6 @@ import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.rest.RESTCatalog;
 import org.apache.iceberg.types.Types;
 import org.apache.jena.rdf.model.Model;
-import org.apache.jena.rdf.model.Resource;
-import org.apache.jena.vocabulary.RDF;
-import org.apache.jena.vocabulary.RDFS;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -162,10 +160,6 @@ class IcebergProduceSurfaceIT extends BaseIntegrationTest {
     @Autowired private IcebergTableExtractor icebergExtractor;
 
     private final ObjectMapper om = new ObjectMapper();
-    private final Map<String, byte[]> lakeStore = new ConcurrentHashMap<>();
-    private final Map<String, String> lakeContentTypes = new ConcurrentHashMap<>();
-    private volatile byte[] pendingUpload;
-    private volatile String pendingContentType;
 
     private final UUID tenantId = UUID.randomUUID();
     private final UUID userId = UUID.randomUUID();
@@ -175,7 +169,12 @@ class IcebergProduceSurfaceIT extends BaseIntegrationTest {
     @Test
     @DisplayName("iceberg-core and DuckDB read a served product with a PAT; Aran consumes its own catalog back")
     void productIsReadableOverHttpAndConsumableBack() throws Exception {
-        Project project = seedTenantWithTwoIntegratedSources();
+        seedTenant();
+        Project project = publishPeople("Iceberg IT",
+                "(1, 'Alice', DATE '2024-03-15', 12.50, TIMESTAMP '2024-03-15 10:30:00'),"
+                        + " (2, 'Bob', DATE '2024-06-01', 0.00, TIMESTAMP '2024-06-01 23:59:59')",
+                "(3, 'Carol', DATE '2023-12-25', 7.25, TIMESTAMP '2023-12-25 00:00:00'),"
+                        + " (4, 'Dave', DATE '2024-01-01', 100.00, TIMESTAMP '2024-01-01 12:00:01')");
         DataProduct export = materialize(project, "PeopleExport",
                 "SELECT " + String.join(", ", COLUMNS.stream().map(c -> "People." + c).toList())
                         + " FROM People");
@@ -193,6 +192,7 @@ class IcebergProduceSurfaceIT extends BaseIntegrationTest {
         try (RESTCatalog reader = new RESTCatalog()) {
             reader.initialize("aran", Map.of(
                     "uri", base + "/api/iceberg",
+                    "warehouse", "iceberg_it",
                     "token", pat,
                     "io-impl", IcebergTestFileIOs.BearerHttpFileIO.class.getName()));
 
@@ -230,7 +230,49 @@ class IcebergProduceSurfaceIT extends BaseIntegrationTest {
             try (CloseableIterable<FileScanTask> tasks = table.newScan().planFiles()) {
                 assertThat(tasks).as("scan planning over the served manifests").hasSize(1);
             }
+
+            // A refusal reaches the client as the exception the specification names, with
+            // Aran's sentence: the client reads both from the Iceberg error body.
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                            reader.loadTable(TableIdentifier.of("products", "no_such_table")))
+                    .isInstanceOf(org.apache.iceberg.exceptions.NoSuchTableException.class)
+                    .hasMessageContaining("Table does not exist: products.no_such_table");
         }
+
+        // Every error on the Iceberg routes has the specification's body, never problem JSON;
+        // other routes keep problem JSON unchanged.
+        HttpClient http = HttpClient.newHttpClient();
+        HttpResponse<String> staleFile = http.send(HttpRequest.newBuilder(
+                        URI.create(base + "/api/iceberg/files/" + export.id() + "/snap-gone/data/data.parquet"))
+                .header("Authorization", "Bearer " + pat).GET().build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(staleFile.statusCode()).isEqualTo(404);
+        assertThat(staleFile.headers().firstValue("Content-Type")).hasValueSatisfying(
+                type -> assertThat(type).startsWith("application/json"));
+        JsonNode staleError = om.readTree(staleFile.body());
+        assertThat(staleError.size()).as("one member, error: %s", staleFile.body()).isEqualTo(1);
+        assertThat(staleError.path("error").path("message").asText())
+                .isEqualTo("No such file for a current snapshot of a product you can read."
+                        + " Load the table again through the catalog.");
+        assertThat(staleError.path("error").path("type").asText()).isEqualTo("NotFoundException");
+        assertThat(staleError.path("error").path("code").asInt()).isEqualTo(404);
+        assertThat(staleError.path("error").has("stack")).isFalse();
+        HttpResponse<String> badId = http.send(HttpRequest.newBuilder(
+                        URI.create(base + "/api/iceberg/files/not-a-uuid/snap/metadata/v1.metadata.json"))
+                .header("Authorization", "Bearer " + pat).GET().build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(badId.statusCode()).isEqualTo(404);
+        assertThat(om.readTree(badId.body()).path("error").path("type").asText())
+                .as(badId.body()).isEqualTo("NotFoundException");
+        HttpResponse<String> elsewhere = http.send(HttpRequest.newBuilder(
+                        URI.create(base + "/api/projects/not-a-uuid"))
+                .header("Authorization", "Bearer " + pat).GET().build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(elsewhere.statusCode()).isEqualTo(404);
+        assertThat(elsewhere.headers().firstValue("Content-Type")).contains("application/problem+json");
+        assertThat(elsewhere.body()).isEqualTo("{\"detail\":\"Nothing exists at this address: "
+                + "'projectId' is not an id (a UUID).\",\"instance\":\"/api/projects/not-a-uuid\","
+                + "\"status\":404,\"title\":\"Resource not found\"}");
 
         // Every byte is behind the token: the same data file without it is refused.
         HttpResponse<Void> anonymous = HttpClient.newHttpClient().send(HttpRequest.newBuilder(
@@ -248,7 +290,7 @@ class IcebergProduceSurfaceIT extends BaseIntegrationTest {
                 st.execute("INSTALL " + ext);
                 st.execute("LOAD " + ext);
             }
-            st.execute("CREATE SECRET aran (TYPE HTTP, BEARER_TOKEN '" + pat + "')");
+            st.execute("CREATE SECRET aran (TYPE HTTP, BEARER_TOKEN '" + pat + "', SCOPE '" + base + "/')");
             try (ResultSet rs = st.executeQuery("SELECT id, name, joined_on, fee, created_at"
                     + " FROM iceberg_scan('" + metadataLocation + "') ORDER BY id")) {
                 List<String> rows = new ArrayList<>();
@@ -271,7 +313,7 @@ class IcebergProduceSurfaceIT extends BaseIntegrationTest {
         // ENDPOINT stops before /v1 (DuckDB appends it: "/api/iceberg/v1" asks for
         // /v1/v1/config and 404s), and TOKEN authenticates only the catalog calls — the manifest
         // and parquet reads are plain httpfs GETs that need the HTTP secret as well.
-        String attach = "ATTACH 'aran' AS aran (TYPE ICEBERG, ENDPOINT '" + base
+        String attach = "ATTACH 'iceberg_it' AS aran (TYPE ICEBERG, ENDPOINT '" + base
                 + "/api/iceberg', TOKEN '" + pat + "')";
         try (Connection duck = DriverManager.getConnection("jdbc:duckdb:");
              Statement st = duck.createStatement()) {
@@ -287,7 +329,7 @@ class IcebergProduceSurfaceIT extends BaseIntegrationTest {
              Statement st = duck.createStatement()) {
             st.execute("LOAD httpfs");
             st.execute("LOAD iceberg");
-            st.execute("CREATE SECRET aran_files (TYPE HTTP, BEARER_TOKEN '" + pat + "')");
+            st.execute("CREATE SECRET aran_files (TYPE HTTP, BEARER_TOKEN '" + pat + "', SCOPE '" + base + "/')");
             st.execute(attach);
             try (ResultSet rs = st.executeQuery("SELECT name FROM aran.products." + exportTable
                     + " ORDER BY id")) {
@@ -299,13 +341,98 @@ class IcebergProduceSurfaceIT extends BaseIntegrationTest {
             }
         }
 
+        // ── a second project: one warehouse each, a table of the same name in both ──────────
+        Project clinic = publishPeople("Clinic",
+                "(5, 'Ana', DATE '2024-03-15', 1.00, TIMESTAMP '2024-03-15 10:30:00'),"
+                        + " (6, 'Bea', DATE '2024-06-01', 2.00, TIMESTAMP '2024-06-01 23:59:59')",
+                "(7, 'Cal', DATE '2023-12-25', 3.00, TIMESTAMP '2023-12-25 00:00:00'),"
+                        + " (8, 'Dan', DATE '2024-01-01', 4.00, TIMESTAMP '2024-01-01 12:00:01')");
+        DataProduct clinicExport = materialize(clinic, "PeopleExport", "SELECT People.id, People.name FROM People");
+        String clinicSnapshot = productService.get(tenant, clinicExport.id()).snapshotId();
+        String exportSnapshot = productService.get(tenant, export.id()).snapshotId();
+
+        for (String warehouse : List.of("iceberg_it", "clinic")) {
+            try (RESTCatalog reader = new RESTCatalog()) {
+                reader.initialize("aran", Map.of("uri", base + "/api/iceberg", "warehouse", warehouse,
+                        "token", pat, "io-impl", IcebergTestFileIOs.BearerHttpFileIO.class.getName()));
+                Table table = reader.loadTable(TableIdentifier.of("products", exportTable));
+                String location = ((HasTableOperations) table).operations().current().metadataFileLocation();
+                assertThat(location).as("warehouse %s serves its own project's product", warehouse)
+                        .contains("/" + (warehouse.equals("clinic") ? clinicExport : export).id() + "/");
+                try (CloseableIterable<FileScanTask> tasks = table.newScan().planFiles()) {
+                    assertThat(tasks).hasSize(1);
+                }
+            }
+        }
+        // With two projects to read, a client that names no warehouse is told which there are.
+        try (RESTCatalog reader = new RESTCatalog()) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> reader.initialize("aran",
+                            Map.of("uri", base + "/api/iceberg", "token", pat)))
+                    .hasMessageContaining("Name a warehouse: you can read several projects."
+                            + " Warehouses you can read: clinic, iceberg_it.");
+        }
+        try (Connection duck = DriverManager.getConnection("jdbc:duckdb:");
+             Statement st = duck.createStatement()) {
+            st.execute("LOAD httpfs");
+            st.execute("LOAD iceberg");
+            st.execute("CREATE SECRET aran_files (TYPE HTTP, BEARER_TOKEN '" + pat + "', SCOPE '" + base + "/')");
+            st.execute(attach);
+            st.execute("ATTACH 'clinic' AS clinic (TYPE ICEBERG, ENDPOINT '" + base
+                    + "/api/iceberg', TOKEN '" + pat + "')");
+            assertThat(names(st, "SELECT name FROM aran.products." + exportTable + " ORDER BY id"))
+                    .containsExactly("Alice", "Bob", "Carol", "Dave");
+            assertThat(names(st, "SELECT name FROM clinic.products." + exportTable + " ORDER BY id"))
+                    .containsExactly("Ana", "Bea", "Cal", "Dan");
+        }
+
+        // A member of Clinic only: the other project is no warehouse, and no id reaches its files.
+        UUID memberId = UUID.randomUUID();
+        userRepository.save(new User(memberId, "iceberg-member-" + memberId, "member@example.test",
+                "Member", Instant.now()));
+        tenantRepository.saveMembership(new Membership(
+                UUID.randomUUID(), memberId, tenantId, TenantRole.MEMBER, Instant.now()));
+        projectService.addMember(caller, clinic.id(), memberId, edu.upc.dtak.aran.core.domain.ProjectRole.VIEWER);
+        String memberPat = apiTokenService.create(tenant, memberId, "member", ApiTokenScope.READ, null).secret();
+        try (RESTCatalog reader = new RESTCatalog()) {
+            reader.initialize("aran", Map.of("uri", base + "/api/iceberg", "token", memberPat,
+                    "io-impl", IcebergTestFileIOs.BearerHttpFileIO.class.getName()));
+            assertThat(reader.listTables(Namespace.of("products")))
+                    .as("with one readable project, no warehouse means that one")
+                    .extracting(TableIdentifier::name).containsExactly(exportTable);
+            assertThat(((HasTableOperations) reader.loadTable(TableIdentifier.of("products", exportTable)))
+                    .operations().current().metadataFileLocation()).contains("/" + clinicExport.id() + "/");
+        }
+        try (RESTCatalog reader = new RESTCatalog()) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> reader.initialize("aran",
+                            Map.of("uri", base + "/api/iceberg", "warehouse", "iceberg_it", "token", memberPat)))
+                    .hasMessageContaining("Warehouse 'iceberg_it' does not exist. Warehouses you can read: clinic.");
+        }
+        for (String path : List.of(
+                "/api/iceberg/v1/config?warehouse=iceberg_it",
+                "/api/iceberg/v1/iceberg_it/namespaces",
+                "/api/iceberg/v1/iceberg_it/namespaces/products/tables",
+                "/api/iceberg/v1/iceberg_it/namespaces/products/tables/" + exportTable,
+                "/api/iceberg/files/" + export.id() + "/" + exportSnapshot + "/data/data.parquet",
+                "/api/iceberg/files/" + export.id() + "/" + exportSnapshot + "/metadata/v1.metadata.json")) {
+            HttpResponse<String> refused = http.send(HttpRequest.newBuilder(URI.create(base + path))
+                            .header("Authorization", "Bearer " + memberPat).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(refused.statusCode()).as("%s: %s", path, refused.body()).isEqualTo(404);
+            assertThat(refused.body()).doesNotContain("Alice", exportSnapshot);
+        }
+        HttpResponse<Void> ownFile = http.send(HttpRequest.newBuilder(URI.create(base + "/api/iceberg/files/"
+                        + clinicExport.id() + "/" + clinicSnapshot + "/data/data.parquet"))
+                .header("Authorization", "Bearer " + memberPat).GET().build(), HttpResponse.BodyHandlers.discarding());
+        assertThat(ownFile.statusCode()).as("the member's own project's file").isEqualTo(200);
+
         // ── (d) the dogfood loop: Aran enrols its own produce catalog as an ICEBERG_REST source ──
         // Through the service, as the repository form is: its stored-target screen sees the
-        // loopback catalog URI a same-host dogfood enrolment really stores.
+        // loopback catalog URI a same-host dogfood enrolment really stores. With two projects to
+        // read, it names its warehouse, as any client must.
         IcebergRestRepository self = (IcebergRestRepository) dataRepositoryService.createRepository(
                 caller, project.id(),
                 new IcebergRestRepository(UUID.randomUUID(), project.id(), tenantId, "self", "",
-                        base + "/api/iceberg", "", pat, "S3", "", "", "", ""));
+                        base + "/api/iceberg", "iceberg_it", pat, "S3", "", "", "", ""));
         String namesTable = served.stream().map(TableIdentifier::name)
                 .filter(n -> !n.equals(exportTable)).findFirst().orElseThrow();
         Dataset exportDs = enrolAndBootstrap(project, self, "products." + exportTable);
@@ -313,7 +440,7 @@ class IcebergProduceSurfaceIT extends BaseIntegrationTest {
 
         Model exportGraph = sourceGraphOf(exportDs);
         Model namesGraph = sourceGraphOf(namesDs);
-        OperatorResult compiled = integration.execute(new OperatorRequest(
+        OperatorResult compiled = integration.execute(projectRequest(project.id(),
                 tenant.value(), userId, "compile", Map.of(
                         "sourceDatasetIds",
                         om.writeValueAsString(List.of(exportDs.id().toString(), namesDs.id().toString())),
@@ -326,10 +453,10 @@ class IcebergProduceSurfaceIT extends BaseIntegrationTest {
                         "modelId", UUID.randomUUID().toString())));
         assertThat(compiled.success())
                 .as("compile: %s / %s", compiled.errorCode(), compiled.errorMessage()).isTrue();
-        graphStore.promote(tenant, UUID.fromString(compiled.data().get("draftVersionId")),
+        graphStore.promote(tenant, project.id(), UUID.fromString(compiled.data().get("draftVersionId")),
                 new AuditedActor(userId));
 
-        OperatorResult result = queryEngine.execute(new OperatorRequest(tenant.value(), userId,
+        OperatorResult result = queryEngine.execute(projectRequest(project.id(), tenant.value(), userId,
                 "run-oql", Map.of("oql", "SELECT Member.memberId, Member.memberName FROM Member")));
         assertThat(result.success())
                 .as("run-oql: %s / %s", result.errorCode(), result.errorMessage()).isTrue();
@@ -349,10 +476,20 @@ class IcebergProduceSurfaceIT extends BaseIntegrationTest {
                 .isEqualTo(4L);
     }
 
-    // ── fixture: a tenant, two integrated parquet sources, materialized products ────────────
+    private static List<String> names(Statement st, String sql) throws java.sql.SQLException {
+        List<String> found = new ArrayList<>();
+        try (ResultSet rs = st.executeQuery(sql)) {
+            while (rs.next()) {
+                found.add(rs.getString(1));
+            }
+        }
+        return found;
+    }
 
-    private Project seedTenantWithTwoIntegratedSources() throws Exception {
-        wireLakeFake();
+    // ── fixture: a tenant, projects of two integrated parquet sources, materialized products ──
+
+    private void seedTenant() {
+        FakeLake.wire(lakeClient);
         when(licenseProvider.findFor(any(UUID.class))).thenAnswer(inv -> java.util.Optional.of(
                 new edu.upc.dtak.aran.core.domain.LicenseEntitlements(
                         inv.getArgument(0), edu.upc.dtak.aran.core.domain.LicensePlan.ENTERPRISE,
@@ -365,19 +502,18 @@ class IcebergProduceSurfaceIT extends BaseIntegrationTest {
         // The API token filter re-resolves the caller from a live membership.
         tenantRepository.saveMembership(new Membership(
                 UUID.randomUUID(), userId, tenantId, TenantRole.OWNER, Instant.now()));
+    }
 
-        Project project = projectService.createProject(caller, "Iceberg IT", "desc", "PUBLIC", "#fff");
+    /** A project whose live schema holds People, merged from two two-row sources. */
+    private Project publishPeople(String projectName, String rows1, String rows2) throws Exception {
+        Project project = projectService.createProject(caller, projectName, "desc", "PUBLIC", "#fff");
         DataRepository repo = dataRepositoryService.createRepository(caller, project.id(),
                 new FileSystemRepository(UUID.randomUUID(), project.id(), tenantId, "Repo", "desc"));
         DatasetRegistration reg1 = datasetService.registerDatasetWithFile(caller, project.id(), repo.id(),
-                new Dataset(UUID.randomUUID(), repo.id(), "people1", "desc"), peopleParquet(
-                        "(1, 'Alice', DATE '2024-03-15', 12.50, TIMESTAMP '2024-03-15 10:30:00'),"
-                        + " (2, 'Bob', DATE '2024-06-01', 0.00, TIMESTAMP '2024-06-01 23:59:59')"),
+                new Dataset(UUID.randomUUID(), repo.id(), "people1", "desc"), peopleParquet(rows1),
                 "application/octet-stream", "people1.parquet");
         DatasetRegistration reg2 = datasetService.registerDatasetWithFile(caller, project.id(), repo.id(),
-                new Dataset(UUID.randomUUID(), repo.id(), "people2", "desc"), peopleParquet(
-                        "(3, 'Carol', DATE '2023-12-25', 7.25, TIMESTAMP '2023-12-25 00:00:00'),"
-                        + " (4, 'Dave', DATE '2024-01-01', 100.00, TIMESTAMP '2024-01-01 12:00:01')"),
+                new Dataset(UUID.randomUUID(), repo.id(), "people2", "desc"), peopleParquet(rows2),
                 "application/octet-stream", "people2.parquet");
 
         List<ModelSource> s1 = modelService.addSource(tenant, project.id(), reg1.dataset().id());
@@ -433,63 +569,17 @@ class IcebergProduceSurfaceIT extends BaseIntegrationTest {
         }
     }
 
-    private void wireLakeFake() {
-        when(lakeClient.initUpload(any(UUID.class), any(UUID.class), anyLong(), any()))
-                .thenAnswer(inv -> {
-                    pendingContentType = inv.getArgument(3);
-                    return new LakeClient.InitUploadResponse(
-                            "upload-" + UUID.randomUUID(), "http://mock/upload", inv.getArgument(3));
-                });
-        doAnswer(inv -> {
-            pendingUpload = inv.getArgument(1);
-            return null;
-        }).when(lakeClient).uploadToS3(any(String.class), any(byte[].class), any(String.class));
-        when(lakeClient.computeSha256(any())).thenReturn("hash");
-        when(lakeClient.completeUpload(any(UUID.class), any(String.class), any(String.class), anyLong()))
-                .thenAnswer(inv -> {
-                    String snapshotId = "snap-" + UUID.randomUUID();
-                    lakeStore.put(snapshotId, pendingUpload);
-                    lakeContentTypes.put(snapshotId,
-                            pendingContentType != null ? pendingContentType : "text/csv");
-                    return snapshotId;
-                });
-        when(lakeClient.downloadSnapshot(any(UUID.class), any(String.class)))
-                .thenAnswer(inv -> new LakeClient.SnapshotBytes(
-                        lakeStore.get(inv.getArgument(1, String.class)),
-                        lakeContentTypes.getOrDefault(inv.getArgument(1, String.class), "text/csv")));
-        doAnswer(inv -> {
-            String snapshotId = inv.getArgument(1);
-            Path target = inv.getArgument(2);
-            byte[] bytes = lakeStore.get(snapshotId);
-            if (bytes == null) {
-                throw new IOException("no such snapshot in the fake lake store: " + snapshotId);
-            }
-            Files.write(target, bytes);
-            return lakeContentTypes.getOrDefault(snapshotId, "text/csv");
-        }).when(lakeClient).downloadSnapshotTo(any(UUID.class), any(String.class), any(Path.class));
-    }
-
     // ── graph helpers ───────────────────────────────────────────────────────────────────────
 
     private Model sourceGraphOf(Dataset dataset) {
-        return graphStore.query(tenant, "CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <urn:aran:source:"
-                + dataset.id() + "> { ?s ?p ?o } }");
+        return SourceGraphs.sourceGraphOf(graphStore, tenant, dataset.id());
     }
 
-    private static String classIriOf(Model source) {
-        return source.listResourcesWithProperty(RDF.type, RDFS.Class).toList().getFirst().getURI();
-    }
-
-    private static String propertyIriOf(Model source, String column) {
-        return source.listResourcesWithProperty(RDFS.label, column)
-                .filterKeep(r -> source.contains(r, RDF.type, RDF.Property))
-                .toList().stream()
-                .map(Resource::getURI)
-                .findFirst()
-                .orElseThrow(() -> new AssertionError("no source property for column " + column));
-    }
-
-    private static Map<String, String> align(String iriA, String iriB, String label, String type) {
-        return Map.of("iriA", iriA, "iriB", iriB, "label", label, "type", type);
+    /** A request in {@code projectId}: every engine and compile call names the project it reads. */
+    private static OperatorRequest projectRequest(UUID projectId, String tenantId, UUID userId, String operation,
+                                                  Map<String, String> parameters) {
+        Map<String, String> withProject = new java.util.HashMap<>(parameters);
+        withProject.put("projectId", projectId.toString());
+        return new OperatorRequest(tenantId, userId, operation, withProject);
     }
 }

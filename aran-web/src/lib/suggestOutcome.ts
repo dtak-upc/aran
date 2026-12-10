@@ -1,4 +1,5 @@
 import type { ModelMapping } from '@/services/types'
+import { plural } from './format'
 
 export interface SuggestOutcome {
   /** Null when the model could not be read to compare against: nothing is known to be new. */
@@ -25,7 +26,7 @@ export function suggestOutcome(returned: ModelMapping[], before: ModelMapping[] 
     const n = returned.length
     return {
       created: null, alreadyReviewed: null, alreadyQueued: null,
-      sentence: `${n} candidate${n === 1 ? '' : 's'} returned for this pair. The model could not be `
+      sentence: `${plural(n, 'candidate')} returned for this pair. The model could not be `
         + 'read beforehand, so this cannot say which are new — the review queue below shows them all.',
     }
   }
@@ -46,7 +47,6 @@ export function suggestOutcome(returned: ModelMapping[], before: ModelMapping[] 
     alreadyReviewed > 0 ? `${alreadyReviewed} already reviewed` : null,
     alreadyQueued > 0 ? `${alreadyQueued} already in the queue` : null,
   ].filter(Boolean).join(', ')
-  const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
   return {
     created, alreadyReviewed, alreadyQueued,
     sentence: created > 0

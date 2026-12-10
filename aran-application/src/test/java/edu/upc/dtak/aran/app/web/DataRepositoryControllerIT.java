@@ -97,7 +97,7 @@ class DataRepositoryControllerIT extends BaseIntegrationTest {
                     PROJECT_ID,
                     alice.id(),
                     Instant.now()
-            ));
+            , ProjectRole.ADMIN));
         }
     }
 
@@ -317,6 +317,36 @@ class DataRepositoryControllerIT extends BaseIntegrationTest {
             assertEquals(before,
                     jdbcTemplate.queryForObject("SELECT count(*) FROM data_repository", Long.class));
         }
+
+        @Test
+        @DisplayName("a target the outbound guard refuses is a 400 that names the reason, and nothing is stored")
+        void refused_target_is_a_bad_request() throws Exception {
+            Long before = jdbcTemplate.queryForObject("SELECT count(*) FROM data_repository", Long.class);
+
+            mockMvc.perform(post("/api/projects/{projectId}/repositories", PROJECT_ID)
+                            .with(JwtTestHelper.alice(TENANT_ID))
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {
+                                      "type": "RELATIONAL_DB",
+                                      "name": "Cloud metadata",
+                                      "engine": "POSTGRESQL",
+                                      "host": "169.254.169.254",
+                                      "port": 5432,
+                                      "database": "any",
+                                      "username": "sa",
+                                      "password": "secret",
+                                      "schema": "public"
+                                    }
+                                    """))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.errorCode").value("OUTBOUND_TARGET_REFUSED"))
+                    .andExpect(jsonPath("$.detail").isNotEmpty());
+
+            entityManager.flush();
+            assertEquals(before,
+                    jdbcTemplate.queryForObject("SELECT count(*) FROM data_repository", Long.class));
+        }
     }
 
     @Nested
@@ -398,6 +428,42 @@ class DataRepositoryControllerIT extends BaseIntegrationTest {
 
             // Cleanup
             dataRepositoryStore.delete(tenantCtx, repoId);
+        }
+
+        @Test
+        @DisplayName("moving a repository to a target the outbound guard refuses is a 400, and the stored host stays")
+        void update_to_a_refused_target_is_a_bad_request() throws Exception {
+            TenantContext tenantCtx = new TenantContext(TENANT_ID.toString());
+            UUID repoId = UUID.randomUUID();
+            dataRepositoryStore.save(tenantCtx, new RelationalDatabaseRepository(
+                    repoId, PROJECT_ID, TENANT_ID, "Orig DB", "Desc",
+                    "POSTGRESQL", "localhost", 5432, "test", "user", "secret-password", "public", false));
+            entityManager.flush();
+
+            mockMvc.perform(put("/api/projects/{projectId}/repositories/{repositoryId}", PROJECT_ID, repoId)
+                            .with(JwtTestHelper.alice(TENANT_ID))
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {
+                                      "type": "RELATIONAL_DB",
+                                      "name": "Orig DB",
+                                      "engine": "POSTGRESQL",
+                                      "host": "169.254.169.254",
+                                      "port": 5432,
+                                      "database": "test",
+                                      "username": "user",
+                                      "password": "a-new-password",
+                                      "schema": "public"
+                                    }
+                                    """))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.errorCode").value("OUTBOUND_TARGET_REFUSED"));
+
+            entityManager.flush();
+            entityManager.clear();
+            RelationalDatabaseRepository stored =
+                    (RelationalDatabaseRepository) dataRepositoryStore.findById(tenantCtx, repoId).orElseThrow();
+            assertEquals("localhost", stored.host());
         }
     }
 

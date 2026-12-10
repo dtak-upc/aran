@@ -29,7 +29,7 @@ import lombok.Setter;
 @Setter
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
 @AllArgsConstructor
-public class DatasetRefreshEntity {
+public class DatasetRefreshEntity implements TenantOwned {
 
     @Id
     @Column(name = "dataset_id", nullable = false, updatable = false)

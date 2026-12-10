@@ -27,6 +27,15 @@ export interface SchemaGraphOptions {
   ariaLabel?: string
 }
 
+/** How one kind of node is drawn (J4-F20): its corner radius, dash, class bar and legend name. */
+export interface SchemaNodeShape {
+  rx: number
+  dash: string | null
+  bar: boolean
+  label: string
+  double?: boolean
+}
+
 /** A mounted graph. Held in a ref and torn down on unmount. */
 export interface SchemaGraphInstance {
   /** Select a node by id, or pass null to clear the selection. */
@@ -36,6 +45,8 @@ export interface SchemaGraphInstance {
   getNodes(): GraphNode[]
   fit(): void
   zoomBy(factor: number): void
+  /** Bring a node to the middle of the pane; false when it is not laid out (or not drawn). */
+  centerOn(id: string): boolean
   resize(): void
   releaseAllPinned(): void
   destroy(): void
@@ -60,6 +71,12 @@ export interface SchemaGraphModule {
   nodeAccessibleName(node: Pick<GraphNode, 'id' | 'type'> & { label?: string; sublabel?: string }): string
   /** Whether a key activates a focused node (Enter or Space). */
   activatesNode(key: string): boolean
+  /** A node's box width in px — its longest line, measured, within bounds (J4-F20). */
+  nodeWidth(node: { id: string; label?: string; sublabel?: string }): number
+  /** A node kind's outline; an unknown kind draws as a class. */
+  nodeShape(type: string): SchemaNodeShape
+  /** Every kind's outline, for the legend. */
+  NODE_SHAPES: Record<'class' | 'integrated' | 'datatype' | 'object' | 'xsd', SchemaNodeShape>
   DARK_THEME: SchemaGraphTheme
   LIGHT_THEME: SchemaGraphTheme
 }

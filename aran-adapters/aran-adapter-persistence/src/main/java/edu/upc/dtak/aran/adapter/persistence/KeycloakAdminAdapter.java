@@ -3,6 +3,8 @@ package edu.upc.dtak.aran.adapter.persistence;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import edu.upc.dtak.aran.core.domain.IdentityProviderPort;
+import edu.upc.dtak.aran.core.service.DependencyUnavailableException;
+import edu.upc.dtak.aran.core.service.DependencyUnavailableException.Component;
 import org.jspecify.annotations.NullMarked;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -39,7 +41,7 @@ import java.util.Map;
  *
  * <p>No user attributes, no realm-role mapping, no group membership. A user's tenant and role live
  * in Aran's {@code membership} table; Keycloak is asked only who somebody is. That is why this
- * class is four operations rather than an integration.
+ * class is a handful of user-lifecycle calls rather than an integration.
  */
 @Service
 @ConditionalOnProperty(name = "aran.identity.provider", havingValue = "keycloak",
@@ -89,14 +91,24 @@ public class KeycloakAdminAdapter implements IdentityProviderPort {
 
     @Override
     public String createUser(String username, String email, String displayName) {
+        // Keycloak's user profile has a first and a last name, and an account missing one it
+        // requires is sent to an "update your profile" form at its first sign-in. The name is
+        // split at its last space; a one-word name has no last name, which the shipped realm
+        // does not require.
+        String trimmed = displayName == null ? "" : displayName.trim();
+        int split = trimmed.lastIndexOf(' ');
+        Map<String, Object> user = new java.util.LinkedHashMap<>();
+        user.put("username", username);
+        user.put("email", email);
+        user.put("firstName", split < 0 ? trimmed : trimmed.substring(0, split).trim());
+        if (split >= 0) {
+            user.put("lastName", trimmed.substring(split + 1));
+        }
+        user.put("enabled", true);
+        user.put("emailVerified", false);
         String body;
         try {
-            body = objectMapper.writeValueAsString(Map.of(
-                    "username", username,
-                    "email", email,
-                    "firstName", displayName,
-                    "enabled", true,
-                    "emailVerified", false));
+            body = objectMapper.writeValueAsString(user);
         } catch (Exception e) {
             throw new IdentityProviderException("could not serialise the user payload", e);
         }
@@ -254,10 +266,15 @@ public class KeycloakAdminAdapter implements IdentityProviderPort {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IdentityProviderException("interrupted while trying to " + what, e);
-        } catch (Exception e) {
+        } catch (java.io.IOException e) {
             // Unreachable Keycloak must abort the caller's transaction, not degrade quietly:
-            // user creation is all-or-nothing.
-            throw new IdentityProviderException("could not reach Keycloak to " + what, e);
+            // user creation is all-or-nothing. A 503 naming the sign-in service, not a 500.
+            throw new DependencyUnavailableException(Component.IDENTITY_PROVIDER,
+                    "could not reach Keycloak to " + what + ": " + e, e);
+        } catch (RuntimeException e) {
+            // Anything else the client throws (a malformed URI, say) keeps the port's own type,
+            // as every failure here did before an outage got its own.
+            throw new IdentityProviderException("could not send the request to " + what, e);
         }
     }
 
@@ -286,8 +303,11 @@ public class KeycloakAdminAdapter implements IdentityProviderPort {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IdentityProviderException("interrupted while authenticating to Keycloak", e);
-        } catch (Exception e) {
-            throw new IdentityProviderException("could not reach Keycloak to authenticate", e);
+        } catch (java.io.IOException e) {
+            throw new DependencyUnavailableException(Component.IDENTITY_PROVIDER,
+                    "could not reach Keycloak to authenticate: " + e, e);
+        } catch (RuntimeException e) {
+            throw new IdentityProviderException("could not send the token request to Keycloak", e);
         }
 
         if (response.statusCode() != 200) {

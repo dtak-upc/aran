@@ -1,6 +1,8 @@
 [project]
 name = "aran-mcp"
-version = "0.1.0"
+# One literal, in aran_mcp/_version.py: the server reports it to MCP clients, and the installed
+# package's metadata reads it from there, so the two cannot drift.
+dynamic = ["version"]
 description = "MCP server exposing Aran data products to an agent you already run"
 readme = "README.md"
 # The MCP SDK requires 3.10; aran-client's own floor is 3.9. This package sets
@@ -41,6 +43,13 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["aran_mcp*"]
+
+# The register of the server's error codes, read for the remedy of a failed call.
+[tool.setuptools.package-data]
+aran_mcp = ["error-codes.json"]
+
+[tool.setuptools.dynamic]
+version = { attr = "aran_mcp._version.__version__" }
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

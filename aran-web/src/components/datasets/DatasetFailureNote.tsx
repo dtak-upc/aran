@@ -8,22 +8,27 @@ interface DatasetFailureNoteProps {
   /** The retry the row offers, when one exists for the job that failed. */
   retryLabel?: string | null;
   onRetry?: () => void;
+  /** Disables the Retry with its reason when the dataset's project is read-only to the caller. */
+  retryProps?: { disabled?: boolean; title?: string; 'aria-describedby'?: string };
 }
 
 /**
  * What a failed dataset row says beside its "Failed" badge: the last job's reason and a Retry of
  * the same operation (UI audit J2-F5 — a failed upload used to be a red badge and nothing else).
  *
+ * On a phone the reason wraps over up to three lines in the box its row gives it, with the whole
+ * text on hover and on the dataset's page; from 768 px it is one line cut at 260 px (J8-F15, D1).
+ *
  * Coloured with the skin's `--error` token, not a raw palette shade: the light Field Notes skin
  * is the default, and the pale pinks this started with read at under 2:1 on a white row
  * (WCAG AA wants 4.5:1; `tokenContrast.test.ts` holds the tokens to it in both skins).
  */
-export const DatasetFailureNote: React.FC<DatasetFailureNoteProps> = ({ name, reason, retryLabel, onRetry }) => (
+export const DatasetFailureNote: React.FC<DatasetFailureNoteProps> = ({ name, reason, retryLabel, onRetry, retryProps }) => (
   <>
     {reason && (
       <span
         data-testid={`datasets-failure-${name}`}
-        className="font-mono text-[10px] text-error truncate max-w-[260px]"
+        className="font-mono text-[10px] text-error max-w-full whitespace-normal break-words line-clamp-3 md:line-clamp-none md:whitespace-nowrap md:truncate md:max-w-[260px]"
         title={reason}
       >
         {reason}
@@ -34,12 +39,11 @@ export const DatasetFailureNote: React.FC<DatasetFailureNoteProps> = ({ name, re
         type="button"
         data-testid={`datasets-retry-${name}`}
         onClick={(e) => { e.stopPropagation(); onRetry(); }}
-        className="font-mono text-[10px] uppercase tracking-wider font-semibold px-1.5 py-0.5 rounded-sm border border-error/50 text-error hover:bg-error/10"
+        {...retryProps}
+        className="font-mono text-[10px] uppercase tracking-wider font-semibold px-1.5 py-0.5 rounded-sm border border-error/50 text-error hover:bg-error/10 disabled:opacity-50 disabled:cursor-not-allowed"
       >
         {retryLabel}
       </button>
     )}
   </>
 );
-
-export default DatasetFailureNote;

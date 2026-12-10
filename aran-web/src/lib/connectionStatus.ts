@@ -10,7 +10,7 @@
  * timestamp, rerun on demand — rather than probing on every page view.
  */
 import { ApiError } from '@/services/api'
-import { relativeTime } from '@/lib/adminFormat'
+import { formatDateTime, formatRelative } from './format'
 import type { ConnectionTestResult, DataRepository, RepositoryType } from '@/services/types'
 
 /**
@@ -91,17 +91,20 @@ export function connectionStatusView(
       title: 'No connection test has run since this repository was saved. Test it to find out.',
     }
   }
-  const when = check.testedAt ? relativeTime(check.testedAt, now) : null
+  const when = check.testedAt ? formatRelative(check.testedAt, now) : null
   const detail = check.details ? ` — ${check.details}` : ''
-  const at = check.testedAt ? ` (tested ${new Date(check.testedAt).toLocaleString()})` : ''
+  const at = check.testedAt ? ` (tested ${formatDateTime(check.testedAt)})` : ''
   switch (check.state) {
     case 'ok':
       if (type === 'OBJECT_STORAGE') {
         // The probe is an HTTP GET to the endpoint: any answer, 403 included, passes. Saying
         // "connected" would claim the keys and bucket work (J2-F19: wrong keys read Reachable).
+        // The server's sentence says so itself now; a check stored before it did still needs it.
+        const unchecked = check.message.includes('did not check')
+          ? '' : '. The endpoint answered; credentials and bucket were not checked.'
         return {
           label: 'Endpoint reachable', variant: 'ok', when, testable: true,
-          title: `${check.message}${at}. The endpoint answered; credentials and bucket were not checked.`,
+          title: `${check.message}${at}${unchecked}`,
         }
       }
       return { label: 'Connected', variant: 'ok', when, testable: true, title: `${check.message}${at}` }

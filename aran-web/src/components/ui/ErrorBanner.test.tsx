@@ -23,6 +23,17 @@ describe('ErrorBanner (J6-F13)', () => {
     expect(html).toContain('lake unreachable')
   })
 
+  it('renders the one Retry button for onRetry, its test id only when given, and an action over it', () => {
+    const retry = '<button type="button" class="text-[11px] px-2 py-1 border border-error/40 rounded hover:bg-error/10">Retry</button>'
+    expect(renderToStaticMarkup(<ErrorBanner onRetry={() => {}}>x</ErrorBanner>)).toContain(`<div class="mt-2">${retry}</div>`)
+    expect(renderToStaticMarkup(<ErrorBanner onRetry={() => {}} retryTestId="products-retry">x</ErrorBanner>))
+      .toContain('<button type="button" data-testid="products-retry" class="')
+    const both = renderToStaticMarkup(<ErrorBanner onRetry={() => {}} action={<a href="/x">Open</a>}>x</ErrorBanner>)
+    expect(both).toContain('<div class="mt-2"><a href="/x">Open</a></div>')
+    expect(both).not.toContain('Retry')
+    expect(renderToStaticMarkup(<ErrorBanner>x</ErrorBanner>)).not.toContain('mt-2')
+  })
+
   it('carries the save dialog\'s error', () => {
     const html = renderToStaticMarkup(
       <MemoryRouter>
@@ -50,7 +61,7 @@ describe('ErrorBanner (J6-F13)', () => {
     expect(html).toContain('a product named x already exists')
   })
 
-  it.each(['views/ProductsView.tsx', 'components/SaveAsProductDialog.tsx', 'components/JobCard.tsx'])(
+  it.each(['views/ProductsView.tsx', 'components/products/CubesSection.tsx', 'components/SaveAsProductDialog.tsx', 'components/JobCard.tsx'])(
     '%s has no hand-rolled rose-on-pink error block',
     (file) => {
       const text = readFileSync(join(process.cwd(), 'src', file), 'utf8')

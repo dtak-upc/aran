@@ -1,6 +1,7 @@
 package edu.upc.dtak.aran.operators.queryengine.harness;
 
 import edu.upc.dtak.aran.core.domain.ColumnProfile;
+import edu.upc.dtak.aran.core.domain.ColumnProfiles;
 import edu.upc.dtak.aran.core.util.Names;
 import edu.upc.dtak.aran.operators.queryengine.DuckDbExecutor;
 import edu.upc.dtak.aran.operators.queryengine.MappingCatalog;
@@ -10,9 +11,11 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * Catalogs of a stated size, over data that really is that size.
@@ -333,7 +336,7 @@ final class PerfCatalogs {
 
             if (k.constraintsPerClass() > 0) {
                 // Constraints are authored in LOCAL names, as the workbench writes them and as
-                // both OqlPlanner.parseEnforced and DuckDbExecutor.rewriteConstraint expect.
+                // both EnforcedConstraints.parse and DuckDbExecutor.rewriteConstraint expect.
                 // Every one of them is implied by the generated data, so enforcing them removes
                 // no rows — the row-count assertions stay exact while the constraint channel is
                 // genuinely exercised.
@@ -376,12 +379,13 @@ final class PerfCatalogs {
      * The same catalog with every accepted join ALSO present as a {@code DECLARED} referential
      * edge — the {@code cbo-join-elimination} dimension's B side. Mirrors what the Phase 4B
      * harvest persists for a source-declared foreign key ({@code DeclaredEdgeResolver}); the
-     * profiles are untouched, so the key evidence is whatever {@link PerfData} computed
-     * (a {@code UNIQUE_KEY} column really is exactly unique, which is what
-     * {@code AranStatistic.isSingleColumnKey} demands before {@code AranJoinRemoveRule} may
-     * fire). Note elimination additionally needs single-source classes
-     * ({@code keyColumnOrder} declares no key over a union) — callers pass
-     * {@code knobs.withSources(1)}.
+     * key evidence is whatever {@link PerfData} computed (a {@code UNIQUE_KEY} column really is
+     * exactly unique, which is what {@code WrapperStatistic.isSingleColumnKey} demands before
+     * {@code AranJoinRemoveRule} may fire). The join columns are retyped as integers stored as
+     * BIGINT, the only keys the rule removes a join over; the dimension is plan-only, so the
+     * generated text keys are never read under that type. Note elimination additionally needs
+     * single-source classes (a multi-source class exposes no {@code DECLARED} edge and unfolds
+     * to a union) — callers pass {@code knobs.withSources(1)}.
      */
     static Built withDeclaredJoinEdges(Built b) {
         List<MappingCatalog.ReferentialEdge> declared = b.catalog().joinProperties().stream()
@@ -390,16 +394,41 @@ final class PerfCatalogs {
                         jp.rightClass(), List.of(jp.rightCol()),
                         MappingCatalog.Tier.DECLARED))
                 .toList();
-        MappingCatalog cat = new MappingCatalog(b.catalog().classes(),
+        Set<String> joinColumns = b.catalog().joinProperties().stream()
+                .flatMap(jp -> Stream.of(jp.leftCol(), jp.rightCol()))
+                .collect(Collectors.toSet());
+        Map<String, MappingCatalog.IntegratedClass> classes = new LinkedHashMap<>();
+        b.catalog().classes().forEach((iri, cls) -> classes.put(iri,
+                new MappingCatalog.IntegratedClass(iri, cls.sources().stream()
+                        .map(sv -> withIntegerKeys(sv, joinColumns)).toList())));
+        MappingCatalog cat = new MappingCatalog(classes,
                 b.catalog().joinProperties(), b.catalog().objectProperties(), declared,
                 b.catalog().schemaVersionId());
         return new Built(cat, b.enforced(), b.resolver(), b.askedDatasets(), b.specsByDataset(),
                 b.knobs(), b.expectedUnionRows(), b.expectedGroups(), b.expectedCastableRows());
     }
 
+    private static MappingCatalog.SourceView withIntegerKeys(MappingCatalog.SourceView sv,
+                                                             Set<String> joinColumns) {
+        Map<String, String> types = new LinkedHashMap<>(sv.columnTypes());
+        Set<String> published = joinColumns.stream().filter(sv.columnMap()::containsKey)
+                .peek(global -> types.put(global, XSD_INTEGER))
+                .map(sv.columnMap()::get).collect(Collectors.toSet());
+        List<ColumnProfile> profiles = sv.profiles().stream()
+                .map(p -> !published.contains(p.columnName()) ? p
+                        : ColumnProfiles.column(p.columnName()).sourceType("BIGINT")
+                                .id(p.id()).datasetId(p.datasetId()).columnIndex(p.columnIndex())
+                                .cardinality(p.cardinality()).uniqueness(p.uniqueness())
+                                .incompleteness(p.incompleteness()).build())
+                .toList();
+        return new MappingCatalog.SourceView(sv.datasetId(), sv.wrapperSql(), sv.columnMap(),
+                sv.rowCount(), profiles, sv.srcClass(), types, sv.sourceRefs(),
+                sv.expansionStatus());
+    }
+
     /**
      * The {@link WrapperOutputCache} participation map for a built catalog — the harness twin of
-     * {@code QueryEngineOperator.wrapperCacheSpecs}, with the same skip rules (identity wrapper
+     * {@code SourceResolver.wrapperCacheSpecs}, with the same skip rules (identity wrapper
      * with no join keys, EXPANDED classes — none exist here — and the sort-column derivation
      * through each class's own {@code columnMap}, capped at three).
      *
@@ -484,22 +513,18 @@ final class PerfCatalogs {
     /**
      * A profile whose numbers are the data's, not a guess.
      *
-     * <p>Only four of the record's thirty-two components are ever read by the query engine
-     * ({@code columnName}, {@code cardinality}, {@code uniqueness}, {@code incompleteness}); the
-     * rest are padded, as every profile fixture in this module pads them. The ids are fixed
-     * rather than random so two runs of the same workload build byte-identical catalogs.
+     * <p>The query engine costs off {@code columnName}, {@code cardinality}, {@code uniqueness}
+     * and {@code incompleteness}, and picks which profile applies by {@code subject} and
+     * {@code classIri} (a snapshot's, the builder's default, here); the rest keep the builder's
+     * padding. The ids are fixed rather than random so two runs of the same workload build
+     * byte-identical catalogs.
      */
     private static ColumnProfile profileFor(PerfData.Column col, long rows, String name, int index) {
-        return new ColumnProfile(
-                new UUID(0L, index), new UUID(0L, 0L), name, index, "VARCHAR",
-                PerfData.ndv(col, rows), null,
-                PerfData.uniqueness(col, rows), PerfData.nullFraction(col, rows),
-                0.0, 0L, 0L, 0.0, 0.0,
-                0.0, 0.0, 0.0, 0.0,
-                0, 0, 0.0,
-                0L, 0, 0, 0.0, 0.0,
-                null, null,
-                false, false,
-                List.of(), List.of());
+        return ColumnProfiles.column(name)
+                .id(new UUID(0L, index)).datasetId(new UUID(0L, 0L)).columnIndex(index)
+                .cardinality(PerfData.ndv(col, rows))
+                .uniqueness(PerfData.uniqueness(col, rows))
+                .incompleteness(PerfData.nullFraction(col, rows))
+                .build();
     }
 }

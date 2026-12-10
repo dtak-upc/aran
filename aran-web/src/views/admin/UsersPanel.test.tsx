@@ -1,30 +1,21 @@
 import { describe, expect, it, vi } from 'vitest'
-import { isValidElement, type ReactElement, type ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { MemoryRouter } from 'react-router-dom'
 import type { TenantMember } from '@/services/types'
 import type { ResourceState } from './useAdminResource'
 
-// Every write the Users section can make. The role-select test asserts none of them is reached from
-// a change event alone (J7-F4); the rest never call them.
-const apiWrites = vi.hoisted(() => ({
-  changeTenantMemberRole: vi.fn(),
-  removeTenantMember: vi.fn(),
-  resetTenantMemberPassword: vi.fn(),
-  createTenantMember: vi.fn(),
-}))
 vi.mock('@/services/api', () => ({
-  api: { ...apiWrites, listTenantMembers: vi.fn(() => new Promise(() => {})) },
+  api: { listTenantMembers: vi.fn(() => new Promise(() => {})) },
 }))
 
-const { HandoverPanel, MemberRow, RemovalPanel, UsersPanel, UsersSection } = await import('./UsersPanel')
+const { HandoverPanel, RemovalPanel, UsersPanel, UsersSection } = await import('./UsersPanel')
 
 /**
  * The Users section's rows and handover panel (audit J7-F4, J7-F16, J7-F18, UI-OD9).
  *
- * No jsdom in this project: `renderToStaticMarkup` renders each piece with the props that decide
- * it — what an owner can and cannot do to their own row, the lock on the only owner, and what the
- * panel shows after a create versus a reinstatement.
+ * `renderToStaticMarkup` renders each piece with the props that decide it — what an owner can and
+ * cannot do to their own row, the lock on the only owner, and what the panel shows after a create
+ * versus a reinstatement. What a role select's change does is UsersPanel.members.dom.test.tsx's.
  */
 
 const user = (overrides: Partial<TenantMember> = {}): TenantMember => ({
@@ -32,25 +23,16 @@ const user = (overrides: Partial<TenantMember> = {}): TenantMember => ({
   joinedAt: '2026-09-01T10:00:00Z', lastSeenAt: null, ...overrides,
 })
 
-/** The first element in a rendered tree that `match` accepts — a stand-in for a DOM query. */
-function find(node: ReactNode, match: (el: ReactElement<Record<string, unknown>>) => boolean): ReactElement<Record<string, unknown>> | null {
-  if (Array.isArray(node)) {
-    for (const child of node) {
-      const found = find(child, match)
-      if (found) return found
-    }
-    return null
-  }
-  if (!isValidElement<Record<string, unknown>>(node)) return null
-  if (match(node)) return node
-  return find(node.props.children as ReactNode, match)
-}
-
+/**
+ * The member list holding `u`, seen by `u` when `isSelf`. Another owner, seen recently, sits beside
+ * `u` unless `onlyOwner`, so only the case that asks for it has an only owner to lock.
+ */
 function row(u: TenantMember, isSelf = false, onlyOwner = false) {
+  const other = user({ userId: 'u-other', email: 'other@upc.edu', displayName: 'Other', role: 'OWNER', lastSeenAt: '2026-10-01T09:00:00Z' })
+  const resource: ResourceState<TenantMember[]> = { data: onlyOwner ? [u] : [u, other], error: null, loading: false, refreshedAt: null }
   return renderToStaticMarkup(
-    <table><tbody>
-      <MemberRow user={u} isSelf={isSelf} onlyOwner={onlyOwner} onPropose={() => {}} />
-    </tbody></table>,
+    <UsersSection resource={resource} onRetry={() => {}} meId={isSelf ? u.userId : null} roleFilter=""
+      onRoleFilter={() => {}} onPropose={() => {}} />,
   )
 }
 
@@ -59,7 +41,7 @@ function buttonTag(html: string, label: string): string {
   return html.match(new RegExp(`<button[^>]*aria-label="${label}"[^>]*>`))?.[0] ?? ''
 }
 
-describe('MemberRow', () => {
+describe('a member row', () => {
   it('marks your own row and disables removing or resetting yourself', () => {
     const html = row(user({ displayName: 'Alice', role: 'OWNER' }), true)
     expect(html).toContain('(you)')
@@ -75,28 +57,13 @@ describe('MemberRow', () => {
 
   it('locks the only owner’s role select and says why', () => {
     const html = row(user({ role: 'OWNER' }), false, true)
-    const select = html.match(/<select[^>]*>/)?.[0] ?? ''
+    const select = html.match(/<select[^>]*aria-label="Role for Marta"[^>]*>/)?.[0] ?? ''
     expect(select).toContain('disabled=""')
     expect(select).toContain('The only owner cannot be demoted')
   })
 
   it('shows last activity, and "never" for someone never seen — not a blank', () => {
     expect(row(user({ lastSeenAt: null }))).toContain('>never<')
-  })
-
-  it('choosing a role only proposes it — nothing is committed until the confirmation (J7-F4)', () => {
-    // The original defect: onChange called the API, so ArrowDown on a focused select made someone
-    // an owner. A change event must reach onPropose and nothing else.
-    const onPropose = vi.fn()
-    const marta = user()
-    const tree = MemberRow({ user: marta, isSelf: false, onlyOwner: false, onPropose })
-    const select = find(tree, (el) => el.type === 'select')
-    expect(select).not.toBeNull()
-
-    ;(select!.props.onChange as (e: unknown) => void)({ target: { value: 'OWNER' } })
-
-    expect(onPropose).toHaveBeenCalledWith({ kind: 'role', user: marta, next: 'OWNER' })
-    for (const write of Object.values(apiWrites)) expect(write).not.toHaveBeenCalled()
   })
 })
 
@@ -143,7 +110,7 @@ describe('RemovalPanel', () => {
       />,
     )
     expect(html).toContain('Marta was removed — 1 API token revoked.')
-    expect(html).toContain('Only Marta could see Sales')
+    expect(html).toContain('Only Marta administered Sales')
     expect(html).toContain('role="status"')
   })
 })
@@ -174,7 +141,7 @@ describe('UsersSection', () => {
 describe('UsersPanel', () => {
   it('no longer tells an owner about the identity provider underneath (J7-F18)', () => {
     const html = renderToStaticMarkup(<MemoryRouter><UsersPanel /></MemoryRouter>)
-    expect(html).toContain('Users')
+    expect(html).toContain('Members')
     expect(html.toLowerCase()).not.toContain('keycloak')
   })
 

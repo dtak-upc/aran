@@ -1,6 +1,7 @@
 package edu.upc.dtak.aran.operators.queryengine.harness;
 
 import edu.upc.dtak.aran.core.domain.ColumnProfile;
+import edu.upc.dtak.aran.core.domain.ColumnProfiles;
 import edu.upc.dtak.aran.operators.queryengine.DuckDbExecutor;
 import edu.upc.dtak.aran.operators.queryengine.MappingCatalog;
 import edu.upc.dtak.aran.operators.queryengine.plan.PlanShape;
@@ -10,7 +11,6 @@ import org.junit.jupiter.api.Test;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -23,7 +23,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * <p>Above the union it never can. UNION ALL does not preserve uniqueness, so
  * {@code areColumnsUnique} is false for an integrated class no matter how clean each
  * underlying source is — which is the limitation
- * {@code AranRelMdRowCountTest.multiSourceClassStillFallsBack} pins.
+ * {@code AranRelMdRowCountTest.multiSourceClassCannotSupplyTheKey} pins.
  */
 class JoinUnionTransposeTest {
 
@@ -39,16 +39,7 @@ class JoinUnionTransposeTest {
     private static final String PLACED_BY = NS + "integration/placedBy";
 
     private static ColumnProfile profile(String column, double uniqueness) {
-        return new ColumnProfile(
-                UUID.randomUUID(), UUID.randomUUID(), column, 0, "VARCHAR",
-                100L, null, uniqueness, 0.0,
-                0.0, 0L, 0L, 0.0, 0.0,
-                0.0, 0.0, 0.0, 0.0,
-                0, 0, 0.0,
-                0L, 0, 0, 0.0, 0.0,
-                null, null,
-                false, false,
-                List.of(), List.of());
+        return ColumnProfiles.column(column).cardinality(100L).uniqueness(uniqueness).build();
     }
 
     /**

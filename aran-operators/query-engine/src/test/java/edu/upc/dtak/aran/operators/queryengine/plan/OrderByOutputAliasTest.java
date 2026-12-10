@@ -75,13 +75,11 @@ class OrderByOutputAliasTest {
     }
 
     @Test
-    @DisplayName("a bare group-key name resolves to the global IRI the aggregate actually emits")
+    @DisplayName("a bare group-key name sorts on the key's column")
     void bareGroupKeyName() {
         RelNode rel = plan("SELECT Paper.venue, COUNT(*) AS n FROM Paper "
                 + "GROUP BY Paper.venue ORDER BY venue");
-        // RelBuilder.groupKey keeps the input field's name, which in an int_ view is the full
-        // global property IRI — not "venue". Resolving to the local name would not be found.
-        assertThat(sortColumn(rel)).isEqualTo(VENUE);
+        assertThat(sortColumn(rel)).isEqualTo("venue");
     }
 
     @Test
@@ -89,7 +87,7 @@ class OrderByOutputAliasTest {
     void bareAliasOnRenamedGroupKey() {
         RelNode rel = plan("SELECT Paper.venue AS v, COUNT(*) AS n FROM Paper "
                 + "GROUP BY Paper.venue ORDER BY v");
-        assertThat(sortColumn(rel)).isEqualTo(VENUE);
+        assertThat(sortColumn(rel)).isEqualTo("v");
     }
 
     @Test
@@ -111,11 +109,11 @@ class OrderByOutputAliasTest {
     }
 
     @Test
-    @DisplayName("the qualified form still resolves a group key to its global IRI")
+    @DisplayName("the qualified form sorts on the group key's column")
     void qualifiedGroupKeyStillWorks() {
         RelNode rel = plan("SELECT Paper.venue, COUNT(*) AS n FROM Paper "
                 + "GROUP BY Paper.venue ORDER BY Paper.venue");
-        assertThat(sortColumn(rel)).isEqualTo(VENUE);
+        assertThat(sortColumn(rel)).isEqualTo("venue");
     }
 
     @Test

@@ -1,6 +1,7 @@
 package edu.upc.dtak.aran.operators.queryengine.harness;
 
 import edu.upc.dtak.aran.core.domain.ColumnProfile;
+import edu.upc.dtak.aran.core.domain.ColumnProfiles;
 import edu.upc.dtak.aran.operators.queryengine.DuckDbExecutor;
 import edu.upc.dtak.aran.operators.queryengine.MappingCatalog;
 import org.junit.jupiter.api.DisplayName;
@@ -14,6 +15,15 @@ import java.util.Map;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
 
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.ARTWORKS;
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.HAS_ARTIST;
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.IARTIST;
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.NS;
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.P_AID;
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.P_ID;
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.P_NAME;
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.P_TITLE;
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.SRC;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -40,29 +50,30 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 class PlanCorpusTest {
 
+    /**
+     * @param joinElimination whether the entry plans with the opt-in join-elimination rule. Off,
+     *        as shipped, for every entry but the two that pin what the rule does.
+     */
     record Entry(String name, String oql, Supplier<MappingCatalog> catalog,
-                 Map<String, List<String>> enforced) {
+                 Map<String, List<String>> enforced, boolean joinElimination) {
         Entry(String name, String oql, Supplier<MappingCatalog> catalog) {
-            this(name, oql, catalog, Map.of());
+            this(name, oql, catalog, Map.of(), false);
+        }
+
+        Entry(String name, String oql, Supplier<MappingCatalog> catalog,
+              Map<String, List<String>> enforced) {
+            this(name, oql, catalog, enforced, false);
+        }
+
+        Entry withJoinElimination() {
+            return new Entry(name, oql, catalog, enforced, true);
         }
     }
 
     private static final Path GOLDENS =
             Path.of("src/test/resources/plan-goldens");
 
-    // ── IRI constants (copied from CorrectnessHarnessTest — same NS values) ────────────
-
-    private static final String NS  = "http://www.essi.upc.edu/DTIM/NextiaDI/";
-    private static final String SRC = NS + "source/";
-
-    // Artworks / IArtist model
-    private static final String ARTWORKS   = NS + "integration/Artworks";
-    private static final String IARTIST    = NS + "integration/IArtist";
-    private static final String P_TITLE    = NS + "integration/title";   // localName "title"
-    private static final String P_NAME     = NS + "integration/name";    // localName "name"
-    private static final String P_AID      = SRC + "art/artist_id";      // localName "artist_id"
-    private static final String P_ID       = SRC + "artist/id";          // localName "id"
-    private static final String HAS_ARTIST = NS + "integration/hasArtist";
+    // ── IRI constants: Artworks/IArtist from RunningExample, the rest local ─────────────
 
     // Customer / Order model (fan-out: one customer, many orders)
     private static final String CUSTOMER   = NS + "integration/Customer";
@@ -92,8 +103,8 @@ class PlanCorpusTest {
     // aliases its raw columns to (WrapperSqlBuilder.buildFlat's shape). Deliberately distinct
     // strings from every global property IRI above — including the P_AID value that happens to
     // share this file's SRC namespace — so a typed column's TRY_CAST is never silently
-    // optimized away as a redundant identity cast (OqlPlanner.pushExpandedMember's "unaligned"
-    // case; see OqlPlannerExpansionTest.anUnalignedTypedColumnKeepsTheMemberOpaque). EXP_S_TITLE
+    // optimized away as a redundant identity cast (WrapperExpansion.pushExpandedMember's
+    // "unaligned" case; see OqlPlannerExpansionTest.anUnalignedTypedColumnKeepsTheMemberOpaque). EXP_S_TITLE
     // /EXP_S_AID/EXP_S_YEAR back expandedCatalog(); EXP_S_ID/EXP_S_NAME back
     // joinCatalogExpanded(), the EXPANDED half of the OPAQUE/EXPANDED differential.
     private static final String EXP_S_TITLE = SRC + "art/title_raw";
@@ -187,11 +198,11 @@ class PlanCorpusTest {
      * 1 class, 1 source, status {@code EXPANDED} — a generated wrapper
      * ({@code WrapperSqlBuilder.buildFlat}'s shape: each raw column aliased to its
      * source-property IRI) whose SQL is a pure projection over {@code ${SNAPSHOT}}. {@code year}
-     * is typed {@code xsd:integer} (BIGINT — {@code OqlPlanner.REPRODUCIBLE_CAST_TYPES}), so its
-     * renaming projection genuinely {@code TRY_CAST}s; {@code title} has no recorded range, so it
+     * is typed {@code xsd:integer} (BIGINT — {@code WrapperExpansion.REPRODUCIBLE_CAST_TYPES}), so
+     * its renaming projection genuinely {@code TRY_CAST}s; {@code title} has no recorded range, so it
      * is a bare reference. Every mapped column is present in the wrapper's output and there is no
      * enforced constraint on the class, so this member clears every gate
-     * {@code OqlPlanner.pushExpandedMember} checks — mirrors the already-proven
+     * {@code WrapperExpansion.pushExpandedMember} checks — mirrors the already-proven
      * {@code OqlPlannerExpansionTest.artSource}/{@code PlanShapeHarnessTest.expansionCatalog}
      * fixture shape exactly, not a new one.
      */
@@ -260,13 +271,16 @@ class PlanCorpusTest {
         return referentialCatalog(/*declared=*/false);
     }
 
+    /** The rule removes a join only over integer keys, so the two key columns are typed. */
     private static MappingCatalog referentialCatalog(boolean declared) {
         var artworks = new MappingCatalog.IntegratedClass(ARTWORKS, List.of(
                 new MappingCatalog.SourceView("art", "SELECT * FROM ${SNAPSHOT}",
-                        Map.of(P_TITLE, "title", P_AID, "artist_id"), 1000L)));
+                        Map.of(P_TITLE, "title", P_AID, "artist_id"), 1000L, List.of(), "",
+                        Map.of(P_AID, XSD_INTEGER))));
         var iartist = new MappingCatalog.IntegratedClass(IARTIST, List.of(
                 new MappingCatalog.SourceView("artist", "SELECT * FROM ${SNAPSHOT}",
-                        Map.of(P_ID, "id", P_NAME, "name"), 100L, List.of(keyProfile("id")))));
+                        Map.of(P_ID, "id", P_NAME, "name"), 100L, List.of(keyProfile("id")), "",
+                        Map.of(P_ID, XSD_INTEGER))));
         var join = new MappingCatalog.JoinProperty(HAS_ARTIST, ARTWORKS, IARTIST, P_AID, P_ID);
         List<MappingCatalog.ReferentialEdge> edges = declared
                 ? List.of(new MappingCatalog.ReferentialEdge(
@@ -278,16 +292,8 @@ class PlanCorpusTest {
 
     /** A profile marking {@code column} an exact unique key (SNAPSHOT, uniqueness 1.0). */
     private static ColumnProfile keyProfile(String column) {
-        return new ColumnProfile(
-                java.util.UUID.randomUUID(), java.util.UUID.randomUUID(), column, 0, "VARCHAR",
-                100L, null, 1.0, 0.0,
-                0.0, 0L, 0L, 0.0, 0.0,
-                0.0, 0.0, 0.0, 0.0,
-                0, 0, 0.0,
-                0L, 0, 0, 0.0, 0.0,
-                null, null,
-                false, false,
-                List.of(), List.of());
+        return ColumnProfiles.column(column).sourceType("BIGINT").cardinality(100L)
+                .uniqueness(1.0).build();
     }
 
     // ── The corpus ───────────────────────────────────────────────────────────────────
@@ -303,6 +309,12 @@ class PlanCorpusTest {
                 new Entry("two-class-join",
                         "SELECT Artworks.title, IArtist.name AS artist "
                                 + "FROM Artworks -[hasArtist]-> IArtist",
+                        PlanCorpusTest::joinCatalog),
+                // D8 (audit J5-F10): a star across a join names its columns <Class>_<property>,
+                // never by the lowering's t0_/t1_ aliases. Added with that change; re-deriving every
+                // other golden in both corpora under it produced no diff.
+                new Entry("two-class-star",
+                        "SELECT * FROM Artworks -[hasArtist]-> IArtist",
                         PlanCorpusTest::joinCatalog),
                 new Entry("join-with-filter",
                         "SELECT Artworks.title, IArtist.name AS artist "
@@ -359,19 +371,20 @@ class PlanCorpusTest {
                 //       SCAN[u_art_Artworks]
                 new Entry("declared-fk-join-eliminated",
                         "SELECT Artworks.title FROM Artworks -[hasArtist]-> IArtist",
-                        PlanCorpusTest::declaredFkCatalog),
+                        PlanCorpusTest::declaredFkCatalog).withJoinElimination(),
                 // Without the DECLARED edge the same query keeps its join — an accepted join is a
                 // HYPOTHESIS and may never drive elimination. This golden is the "byte-identical to
                 // today" half of the trust-tier proof.
                 new Entry("hypothesis-join-not-eliminated",
                         "SELECT Artworks.title FROM Artworks -[hasArtist]-> IArtist",
-                        PlanCorpusTest::hypothesisFkCatalog));
+                        PlanCorpusTest::hypothesisFkCatalog).withJoinElimination());
     }
 
     @TestFactory
     Stream<DynamicTest> corpusPlansMatchGoldensAndInvariantsHold() {
         return corpus().stream().map(e -> DynamicTest.dynamicTest(e.name(), () -> {
-            try (QueryHarness h = new QueryHarness()) {
+            try (QueryHarness h = e.joinElimination()
+                    ? QueryHarness.withJoinElimination() : new QueryHarness()) {
                 QueryHarness.Outcome out = h.plan(e.catalog().get(), e.enforced(), e.oql());
 
                 // Standing invariant (spec §6): an all-snapshot/absorbed query is ONE statement.
@@ -394,48 +407,9 @@ class PlanCorpusTest {
     }
 
     // ── Executed correctness: the two central shapes ──────────────────────────────────
-
-    @Test
-    @DisplayName("corpus: two-class-join returns the joined rows")
-    void twoClassJoinRowsCorrect() throws Exception {
-        try (QueryHarness h = new QueryHarness()) {
-            Path artFile = h.writeJson("art",
-                    "[{\"title\":\"Guernica\",\"artist_id\":\"a1\"}," +
-                    " {\"title\":\"Convergence\",\"artist_id\":\"a2\"}]");
-            Path artistFile = h.writeJson("artist",
-                    "[{\"id\":\"a1\",\"name\":\"Picasso\"}," +
-                    " {\"id\":\"a2\",\"name\":\"Pollock\"}]");
-
-            DuckDbExecutor.SnapshotResolver resolver = ds -> switch (ds) {
-                case "art"    -> "read_json_auto('" + artFile.toAbsolutePath() + "')";
-                case "artist" -> "read_json_auto('" + artistFile.toAbsolutePath() + "')";
-                default -> throw new IllegalArgumentException("Unknown dataset: " + ds);
-            };
-
-            var artworks = new MappingCatalog.IntegratedClass(ARTWORKS, List.of(
-                    new MappingCatalog.SourceView("art", "SELECT * FROM ${SNAPSHOT}",
-                            Map.of(P_TITLE, "title", P_AID, "artist_id"))));
-            var iartist = new MappingCatalog.IntegratedClass(IARTIST, List.of(
-                    new MappingCatalog.SourceView("artist", "SELECT * FROM ${SNAPSHOT}",
-                            Map.of(P_ID, "id", P_NAME, "name"))));
-            var join = new MappingCatalog.JoinProperty(HAS_ARTIST, ARTWORKS, IARTIST, P_AID, P_ID);
-            var catalog = new MappingCatalog(
-                    Map.of(ARTWORKS, artworks, IARTIST, iartist),
-                    List.of(join), List.of(), "v1");
-
-            String oql = "SELECT Artworks.title, IArtist.name AS artist "
-                    + "FROM Artworks -[hasArtist]-> IArtist";
-
-            QueryHarness.Outcome out = h.run(catalog, resolver, oql);
-
-            // Element type of rows() is List<Object>; use List.<Object>of so the
-            // expected rows are List<Object>, not the invariant List<String>.
-            assertThat(out.result().rows())
-                    .containsExactlyInAnyOrder(
-                            List.<Object>of("Guernica", "Picasso"),
-                            List.<Object>of("Convergence", "Pollock"));
-        }
-    }
+    // The two-class join's rows over the art/artist snapshots are asserted by
+    // CorrectnessHarnessTest.joinReturnsCorrectRows, and again by each half of the OPAQUE/EXPANDED
+    // differential below.
 
     // ── Phase 3A: the OPAQUE/EXPANDED differential, batched over the two-class-join fixture ───
 

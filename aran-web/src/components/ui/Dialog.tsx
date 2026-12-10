@@ -1,4 +1,6 @@
 import React, { useEffect, useRef } from 'react';
+import { tabStops, trapTab } from './focusTrap';
+import { LAYER } from './layers';
 
 /**
  * The one modal wrapper. The hand-rolled pattern it replaces — a backdrop div with
@@ -11,6 +13,9 @@ import React, { useEffect, useRef } from 'react';
  * Contract: role="dialog" + aria-modal, Escape closes, backdrop click closes (panel
  * clicks don't), focus moves into the panel on open and back to the opener on close,
  * and Tab cycles inside the panel instead of escaping into the page behind it.
+ *
+ * The backdrop is always `fixed inset-0 z-50` (`LAYER.overlay`): one stacking level for every
+ * dialog, and the class pair older `div.fixed.z-50` locators were written against (UI audit C4).
  */
 
 interface DialogProps {
@@ -32,8 +37,6 @@ interface DialogProps {
   maxWidth?: string;
   /** Extra classes for the panel element (background, border, radius come standard). */
   className?: string;
-  /** Extra classes for the backdrop layer (e.g. a different z-index). */
-  backdropClassName?: string;
   /** data-testid for the panel element, so adopters keep their e2e contract. */
   testId?: string;
   /**
@@ -42,13 +45,23 @@ interface DialogProps {
    * accessibility contract, instead of a hand-rolled overlay (UI audit J1-F18, J2-F25).
    */
   variant?: 'modal' | 'sheet';
+  /**
+   * Which edge a `sheet` is anchored to. `right` (default) is the side panel, full height below the
+   * top bar. `left` is the navigation drawer below 768 px (D1): full height, over the top bar, on a
+   * solid ground, because it carries the whole navigation rather than a detail of one object.
+   */
+  side?: 'right' | 'left';
   /** `alertdialog` for a confirmation that interrupts to ask for a decision (WAI-ARIA APG). */
   role?: 'dialog' | 'alertdialog';
+  /**
+   * Where a modal sits: `center` (default), or `top` — a search box that grows downwards as its
+   * results arrive (the command palette), which would otherwise jump as it re-centres.
+   */
+  align?: 'center' | 'top';
+  /** What takes focus on open, when the first control is not it (a search field below a toolbar). */
+  initialFocusRef?: React.RefObject<HTMLElement | null>;
   children: React.ReactNode;
 }
-
-const FOCUSABLE =
-  'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 export const Dialog: React.FC<DialogProps> = ({
   open,
@@ -56,12 +69,14 @@ export const Dialog: React.FC<DialogProps> = ({
   label,
   maxWidth,
   className = '',
-  backdropClassName = '',
   testId,
   variant = 'modal',
+  side = 'right',
   labelledBy,
   describedBy,
   role = 'dialog',
+  align = 'center',
+  initialFocusRef,
   children,
 }) => {
   const panelRef = useRef<HTMLDivElement>(null);
@@ -73,14 +88,21 @@ export const Dialog: React.FC<DialogProps> = ({
     // Focus the first focusable control, falling back to the panel itself.
     const panel = panelRef.current;
     if (panel) {
-      const first = panel.querySelector<HTMLElement>(FOCUSABLE);
-      (first ?? panel).focus();
+      (initialFocusRef?.current ?? tabStops(panel)[0] ?? panel).focus();
     }
     return () => {
       // Restore focus to whatever opened the dialog — screen-reader and keyboard
-      // users otherwise land back at the top of the document.
-      if (openerRef.current instanceof HTMLElement) openerRef.current.focus();
+      // users otherwise land back at the top of the document. Only when focus went with the
+      // panel (it is on <body> once the panel is gone): a page that has taken focus since keeps
+      // it. A navigation drawer closed by the browser's Back button is the case — the new
+      // page's heading has focus by then (AppLayout's route focus), and the menu button must not
+      // pull it away (D1).
+      const active = document.activeElement;
+      const focusWentWithPanel = !active || active === document.body || !!panel?.contains(active);
+      if (focusWentWithPanel && openerRef.current instanceof HTMLElement) openerRef.current.focus();
     };
+    // The initial-focus ref is read once, on open.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
   if (!open) return null;
@@ -91,20 +113,7 @@ export const Dialog: React.FC<DialogProps> = ({
       onClose();
       return;
     }
-    if (e.key !== 'Tab') return;
-    const panel = panelRef.current;
-    if (!panel) return;
-    const focusables = Array.from(panel.querySelectorAll<HTMLElement>(FOCUSABLE));
-    if (focusables.length === 0) return;
-    const first = focusables[0];
-    const last = focusables[focusables.length - 1];
-    if (e.shiftKey && document.activeElement === first) {
-      e.preventDefault();
-      last.focus();
-    } else if (!e.shiftKey && document.activeElement === last) {
-      e.preventDefault();
-      first.focus();
-    }
+    trapTab(e, panelRef.current);
   };
 
   const sheet = variant === 'sheet';
@@ -114,8 +123,8 @@ export const Dialog: React.FC<DialogProps> = ({
     <div
       className={
         sheet
-          ? `fixed inset-0 z-50 bg-black/35 backdrop-blur-[2px] ${backdropClassName}`
-          : `fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-in ${backdropClassName}`
+          ? `fixed inset-0 ${LAYER.overlay} bg-black/35 backdrop-blur-[2px]`
+          : `fixed inset-0 ${LAYER.overlay} flex ${align === 'top' ? 'items-start pt-[15vh]' : 'items-center'} justify-center bg-black/60 backdrop-blur-sm p-4 animate-in`
       }
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
@@ -137,7 +146,9 @@ export const Dialog: React.FC<DialogProps> = ({
         onKeyDown={onKeyDown}
         className={
           sheet
-            ? `absolute right-0 top-12 bottom-0 w-full ${width} glass border-l border-border shadow-2xl flex flex-col outline-none animate-in ${className}`
+            ? side === 'left'
+              ? `absolute left-0 top-0 bottom-0 w-full ${width} bg-card border-r border-border shadow-2xl flex flex-col outline-none animate-in ${className}`
+              : `absolute right-0 top-12 bottom-0 w-full ${width} glass border-l border-border shadow-2xl flex flex-col outline-none animate-in ${className}`
             : `w-full ${width} bg-card border border-border rounded-lg shadow-2xl overflow-hidden outline-none ${className}`
         }
       >
@@ -146,5 +157,3 @@ export const Dialog: React.FC<DialogProps> = ({
     </div>
   );
 };
-
-export default Dialog;

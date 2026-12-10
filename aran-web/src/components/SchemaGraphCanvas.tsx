@@ -1,5 +1,6 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useRef, useEffect } from 'react';
 import type { GraphNode, GraphEdge } from '@/services/types';
+import { useIsDark } from '@/lib/theme';
 import type { SchemaGraphInstance } from '@/lib/schema-graph';
 
 /**
@@ -37,15 +38,8 @@ export const SchemaGraphCanvas: React.FC<SchemaGraphCanvasProps> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const instanceRef = useRef<SchemaGraphInstance | null>(null);
-  const [isDark, setIsDark] = useState(() => document.documentElement.classList.contains('dark'));
-
-  useEffect(() => {
-    const observer = new MutationObserver(() => {
-      setIsDark(document.documentElement.classList.contains('dark'));
-    });
-    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
-    return () => observer.disconnect();
-  }, []);
+  // From the one theme store (J8-F20), not a MutationObserver on <html>.
+  const isDark = useIsDark();
 
   // Push controlled selection into the mounted graph. Skipped entirely in
   // uncontrolled mode (prop undefined) so click selections aren't cleared.

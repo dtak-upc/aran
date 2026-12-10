@@ -8,8 +8,9 @@ GET {{baseUrl}}/api/me
 Authorization: Bearer {{access_token}}
 Accept: application/json
 
-### Health probe (no auth required)
-GET {{baseUrl}}/actuator/health/readiness
+### Health probe (no auth required): readiness and the database, statuses only.
+### The full actuator endpoints are on the management port (8082), not here.
+GET {{baseUrl}}/api/health
 
 ### OpenAPI spec (no auth required)
 GET {{baseUrl}}/v3/api-docs

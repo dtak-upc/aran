@@ -17,6 +17,9 @@ export type WrapperSaveCheck =
   | { kind: 'not-yet'; message: string }
   | { kind: 'unknown'; message: string }
 
+/** A save changes the model, not what queries read: the active schema keeps the previous wrapper. */
+export const WRAPPER_SAVED_NOTE = 'Queries use it after the next rebuild and promote.'
+
 export function describeWrapperSaveCheck(
   submitted: string,
   storedNow: string | null | undefined,
@@ -32,7 +35,7 @@ export function describeWrapperSaveCheck(
   if (storedNow === submitted) {
     return {
       kind: 'saved',
-      message: 'Saved — the server finished after the page stopped waiting.',
+      message: `Saved — the server finished after the page stopped waiting. ${WRAPPER_SAVED_NOTE}`,
     }
   }
   return {

@@ -1,5 +1,7 @@
 package edu.upc.dtak.aran.operators.queryengine;
 
+import edu.upc.dtak.aran.core.testing.TestProjects;
+
 import static org.assertj.core.api.Assertions.assertThat;
 
 import edu.upc.dtak.aran.core.domain.AuditedActor;
@@ -83,10 +85,10 @@ class MappingCatalogOperatorCacheTest {
     }
 
     /** A GraphStore that hands back a fixed schema and a fixed (never-changing) active version. */
-    private static final class FixedGraphStore implements GraphStore {
+    private static class FixedGraphStore implements GraphStore {
         private final Model schema;
         private final GraphVersion version = new GraphVersion(
-                UUID.randomUUID(), UUID.randomUUID(), 1, "ACTIVE", Instant.now(), null, null, null);
+                UUID.randomUUID(), UUID.randomUUID(), TestProjects.DEFAULT, 1, "ACTIVE", Instant.now(), null, null, null);
 
         FixedGraphStore(Model schema) {
             this.schema = schema;
@@ -96,7 +98,7 @@ class MappingCatalogOperatorCacheTest {
             return schema;
         }
 
-        @Override public @Nullable GraphVersion currentVersion(TenantContext tenant) {
+        @Override public @Nullable GraphVersion currentVersion(TenantContext tenant, UUID projectId) {
             return version;
         }
 
@@ -104,11 +106,11 @@ class MappingCatalogOperatorCacheTest {
             throw new UnsupportedOperationException();
         }
 
-        @Override public GraphVersion replaceDraft(TenantContext tenant, Model fullGraph, AuditedActor actor) {
+        @Override public GraphVersion replaceDraft(TenantContext tenant, UUID projectId, Model fullGraph, AuditedActor actor) {
             throw new UnsupportedOperationException();
         }
 
-        @Override public GraphVersion promote(TenantContext tenant, UUID draftVersionId, AuditedActor actor) {
+        @Override public GraphVersion promote(TenantContext tenant, UUID projectId, UUID draftVersionId, AuditedActor actor) {
             throw new UnsupportedOperationException();
         }
 
@@ -145,6 +147,28 @@ class MappingCatalogOperatorCacheTest {
     }
 
     @Test
+    @DisplayName("the cache keeps one catalog per project: B is never served A's, even under the same version id")
+    void theCacheDoesNotServeOneProjectsCatalogToAnother() {
+        TenantContext tenant = new TenantContext(UUID.randomUUID().toString());
+        UUID projectA = TestProjects.DEFAULT;
+        UUID projectB = UUID.randomUUID();
+        Model onlyDepartments = ModelFactory.createDefaultModel();
+        addClass(onlyDepartments, DEPT_INT, DEPT_SRC, DEPARTMENTS_DS, DEPT_ID_PROP, "id");
+        // One version id for both live graphs: only the key's project can tell them apart.
+        GraphStore store = new FixedGraphStore(schema()) {
+            @Override public Model query(TenantContext t, String sparql) {
+                return sparql.contains(edu.upc.dtak.aran.core.domain.SchemaGraphs.active(projectB))
+                        ? onlyDepartments : super.query(t, sparql);
+            }
+        };
+        MappingCatalogOperator operator = new MappingCatalogOperator(store, null);
+
+        assertThat(operator.getCatalog(tenant, projectA).classes()).containsKeys(EMP_INT, DEPT_INT);
+        assertThat(operator.getCatalog(tenant, projectB).classes()).containsOnlyKeys(DEPT_INT);
+        assertThat(operator.getCatalog(tenant, projectA).classes()).containsKeys(EMP_INT, DEPT_INT);
+    }
+
+    @Test
     @DisplayName("a harvest that drops an FK reaches the catalog only after invalidate — not while the version is unchanged")
     void droppedForeignKeyReachesTheCatalogOnlyAfterInvalidation() {
         TenantContext tenant = new TenantContext(UUID.randomUUID().toString());
@@ -154,20 +178,20 @@ class MappingCatalogOperatorCacheTest {
                 new MappingCatalogOperator(new FixedGraphStore(schema()), null, fks);
 
         // 1. First build resolves the harvested FK into a DECLARED edge.
-        assertThat(exposesEmployeesDeclaredEdge(operator.getCatalog(tenant)))
+        assertThat(exposesEmployeesDeclaredEdge(operator.getCatalog(tenant, TestProjects.DEFAULT)))
                 .as("the harvested FK must resolve to a DECLARED edge on first build").isTrue();
 
         // 2. A refresh-tick harvest removes the FK (source dropped it). The graph version is
         //    unchanged, so the cache still serves the stale catalog — the exact window I3 targets.
         fks.current = new ArrayList<>();
-        assertThat(exposesEmployeesDeclaredEdge(operator.getCatalog(tenant)))
+        assertThat(exposesEmployeesDeclaredEdge(operator.getCatalog(tenant, TestProjects.DEFAULT)))
                 .as("without invalidation the cached (stale) DECLARED edge is still served").isTrue();
 
         // 3. The harvest-persistence path invalidates the tenant's cache.
         operator.invalidate(tenant);
 
         // 4. The next build no longer exposes the dropped FK's edge.
-        assertThat(exposesEmployeesDeclaredEdge(operator.getCatalog(tenant)))
+        assertThat(exposesEmployeesDeclaredEdge(operator.getCatalog(tenant, TestProjects.DEFAULT)))
                 .as("after invalidate the dropped FK's DECLARED edge is gone").isFalse();
     }
 }

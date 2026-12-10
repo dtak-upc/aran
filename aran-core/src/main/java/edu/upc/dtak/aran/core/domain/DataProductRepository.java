@@ -32,6 +32,14 @@ public interface DataProductRepository {
     void delete(TenantContext tenant, UUID productId);
 
     /**
+     * Every tenant holding at least one VIRTUAL product, installation wide — the startup re-record
+     * of virtual columns ({@code DataProductService#reRecordLegacyVirtualColumns}, UD3.B3) needs to
+     * know whose products to look at, and startup has no tenant. Tenant-blind for the same reason
+     * as {@link #failInterruptedMaterializations}.
+     */
+    List<UUID> tenantsWithVirtualProducts();
+
+    /**
      * Fail every product a previous run of the backend left {@code MATERIALIZING}, installation
      * wide — the product half of the startup sweep ({@code OrphanedJobSweep}, UI audit J6-F7).
      *

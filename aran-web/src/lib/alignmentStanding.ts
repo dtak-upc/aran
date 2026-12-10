@@ -1,5 +1,5 @@
 import type {
-  CubeEdgeTier, CubeEvidenceEdge, DraftRunInfo, IntegrationModelBundle, ModelMapping, VersionRef,
+  CubeEdgeTier, CubeEvidenceEdge, Dataset, DraftRunInfo, IntegrationModelBundle, ModelMapping, VersionRef,
 } from '@/services/types';
 
 /**
@@ -62,7 +62,8 @@ export function alignmentStanding(
     return {
       key: 'deferred',
       label: 'deferred',
-      detail: `The compiler deferred it${app.reason ? `: ${app.reason}` : ''}. It is not in the schema, and compiling again unchanged defers it again.`,
+      // The server's reason is a sentence of its own, full stop included.
+      detail: `The compiler deferred it${app.reason ? `: ${app.reason.trim().replace(/\.+$/, '')}` : ''}. It is not in the schema, and compiling again unchanged defers it again.`,
     };
   }
   if (activeVersion && app.versionId === activeVersion.id) {
@@ -101,27 +102,36 @@ export function alignmentStanding(
 }
 
 /**
- * Who added an accepted row, as far as the page can say it (J4-F14). Only the viewer's own id is
- * known here — a member's name needs a directory non-admins cannot read yet, the same deferral as
- * the Versions page's promoter — so another member is said to be one, never guessed at.
+ * Who added an accepted row (J4-F14): the viewer, or a member named from the organization's member
+ * list, which every member reads. An author the list no longer holds (they left) is said to be
+ * another member, never guessed at.
  */
-export function addedBy(author: string | null, currentUserId: string | null | undefined): string | null {
+export function addedBy(
+  author: string | null,
+  currentUserId: string | null | undefined,
+  memberName?: (userId: string) => string | undefined,
+): string | null {
   if (!author) return null;
-  return currentUserId && author === currentUserId ? 'by you' : 'by another member';
+  if (currentUserId && author === currentUserId) return 'by you';
+  const name = memberName?.(author);
+  return name ? `by ${name}` : 'by another member';
 }
 
 /**
  * What the stepper says about the accepted work (J4-F5). "Changes to compile" means a compile would
- * change something: an alignment not compiled yet, one whose version is no longer served, or a
- * required rebuild. A DEFERRED alignment is none of these — compiling again unchanged defers it
- * again — so it is counted apart and said, instead of pinning the stepper at "changes to compile".
+ * change something: an alignment not compiled yet, one whose version is no longer served, a
+ * required rebuild, or a dataset that waits for one. A DEFERRED alignment is none of these —
+ * compiling again unchanged defers it again — so it is counted apart and said, instead of pinning
+ * the stepper at "changes to compile".
  */
 export function compileBacklog(
   accepted: Array<Pick<ModelMapping, 'application'>>,
   ctx: StandingContext,
   rebuildRequired: boolean,
+  /** Datasets that wait for a compile (`datasetsAwaitingCompile`). */
+  datasetsWaiting = 0,
 ): { changesToCompile: boolean; deferredCount: number } {
-  let changesToCompile = rebuildRequired;
+  let changesToCompile = rebuildRequired || datasetsWaiting > 0;
   let deferredCount = 0;
   for (const m of accepted) {
     const key = alignmentStanding(m, ctx).key;
@@ -129,6 +139,70 @@ export function compileBacklog(
     if (key === 'deferred') deferredCount++;
   }
   return { changesToCompile, deferredCount };
+}
+
+export interface WaitingDataset {
+  datasetId: string;
+  name: string;
+  reason: 'newer-copy' | 'not-in-active';
+}
+
+/**
+ * Enrolled datasets a compile would change although every alignment is live: one whose newest copy
+ * queries do not read, and one the active schema does not hold. Without them the page said "up to
+ * date" while both still waited. Only once a version is live: before the first compile everything
+ * waits, and the stepper already says so. A dataset a draft already holds waits for a promote, not a
+ * compile; one without a reach is unknown, not counted. Unread datasets: nothing is said.
+ */
+export function datasetsAwaitingCompile(
+  datasets: ReadonlyArray<Pick<Dataset, 'id' | 'name' | 'reach'>> | null,
+  enrolledIds: readonly string[],
+  addableIds: readonly string[],
+  hasLiveVersion: boolean,
+): WaitingDataset[] {
+  if (!hasLiveVersion || !datasets) return [];
+  const out: WaitingDataset[] = [];
+  for (const id of enrolledIds) {
+    const d = datasets.find((x) => x.id === id);
+    const reach = d?.reach;
+    // Named as the rest of this page names a dataset, so the line matches the select under it.
+    const name = d?.name ?? id.substring(0, 8);
+    if (addableIds.includes(id) && reach?.state !== 'IN_DRAFT') {
+      out.push({ datasetId: id, name, reason: 'not-in-active' });
+    } else if (reach?.state === 'LIVE_OLDER_COPY' && reach.draftVersionNumber == null) {
+      out.push({ datasetId: id, name, reason: 'newer-copy' });
+    }
+  }
+  return out;
+}
+
+/** `a`, `a and b`, `a, b and c`; past three, null — the caller counts instead. */
+function listed(names: string[]): string | null {
+  if (names.length > 3) return null;
+  return names.length === 1 ? names[0] : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+}
+
+/**
+ * What the Compile stage says waits: one sentence per reason. An incremental add is offered only
+ * when the page allows one (`canIncrement`): beside a required rebuild it would contradict the
+ * banner above it.
+ */
+export function waitingSentences(waiting: readonly WaitingDataset[], canIncrement = true): string[] {
+  const out: string[] = [];
+  const copies = waiting.filter((w) => w.reason === 'newer-copy').map((w) => w.name);
+  if (copies.length === 1) {
+    out.push(`${copies[0]} has a newer copy that queries do not read yet: rebuild and promote to read it.`);
+  } else if (copies.length > 1) {
+    out.push(`${listed(copies) ?? `${copies.length} datasets`} have newer copies that queries do not read yet: rebuild and promote to read them.`);
+  }
+  const absent = waiting.filter((w) => w.reason === 'not-in-active').map((w) => w.name);
+  if (absent.length === 1) {
+    out.push(`${absent[0]} is enrolled but not in the active schema: ${canIncrement ? 'add it incrementally or rebuild' : 'rebuild'}, then promote.`);
+  } else if (absent.length > 1) {
+    const who = listed(absent);
+    out.push(`${who ? `${who} are enrolled but` : `${absent.length} enrolled datasets are`} not in the active schema: ${canIncrement ? 'add them incrementally or rebuild' : 'rebuild'}, then promote.`);
+  }
+  return out;
 }
 
 /**

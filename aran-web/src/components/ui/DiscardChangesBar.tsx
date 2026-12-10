@@ -59,5 +59,3 @@ export const DiscardChangesBar: React.FC<{ what: string; onKeep: () => void; onD
     </div>
   );
 };
-
-export default DiscardChangesBar;

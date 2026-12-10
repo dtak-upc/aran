@@ -1,5 +1,6 @@
 import type { QueryRunResult } from '../services/types';
 
+import { formatCount, formatDuration } from './format';
 export type QueryLang = 'oql' | 'sql';
 
 /**
@@ -17,7 +18,28 @@ export interface LastRun {
   /** The ACTIVE schema version the run executed against, when the catalog knew it. */
   schemaVersion: number | null;
   result: QueryRunResult;
+  /**
+   * The SQL this run executed: what the engine generated from an OQL run, or the statement itself
+   * in the SQL tier. Kept on the run, never beside it, so the plan of the result on screen cannot
+   * be shown with an Explain's SQL (R3).
+   */
+  sql?: string;
+  /**
+   * What of the editor ran: all of it (Run), the statement at the caret, or the selection. A
+   * part of the buffer is still "this result's query" while the buffer contains it.
+   */
+  scope?: RunScope;
+  /** When the answer arrived (epoch ms) — the save dialog's "what produced this result (14 min ago)". */
+  ranAt?: number;
+  /**
+   * Milliseconds from sending the request to holding the answer, measured here — the meta line's
+   * "round trip", which is what the user waited and includes what the server's own timings do not
+   * (the network, the queue, parsing the payload).
+   */
+  roundTripMs?: number;
 }
+
+export type RunScope = 'all' | 'statement' | 'selection';
 
 export type RunAction = 'run' | 'page' | 'export' | 'save';
 
@@ -45,9 +67,28 @@ export function statementFor(
  * cosmetic, and saying "changed" when it did not matter costs a glance, while saying nothing
  * when it did is J5-F1.
  */
-export function editorDiverged(lastRun: LastRun | null, text: string, lang: QueryLang): boolean {
+export function editorDiverged(lastRun: Pick<LastRun, 'text' | 'lang' | 'scope'> | null, text: string, lang: QueryLang): boolean {
   if (!lastRun) return false;
-  return lastRun.lang !== lang || lastRun.text.trim() !== text.trim();
+  if (lastRun.lang !== lang) return true;
+  // A statement or a selection ran: the result still answers the buffer while the buffer still
+  // holds that text — the rest of the worksheet is other questions, not an edit of this one.
+  if (lastRun.scope === 'statement' || lastRun.scope === 'selection') return !text.includes(lastRun.text.trim());
+  return lastRun.text.trim() !== text.trim();
+}
+
+/**
+ * The schema version a share link names (`&v=`, audit §4.3 S9): the one the run on screen ran on
+ * while the editor still holds that run's query — what the link's reader is warned against when
+ * theirs differs. A text that never ran (no run, or the editor moved on since) was written against
+ * the ACTIVE version, so it names that. Null — no `v` — when the run's version was never known.
+ */
+export function shareVersion(
+  lastRun: Pick<LastRun, 'text' | 'lang' | 'scope' | 'schemaVersion'> | null,
+  text: string,
+  lang: QueryLang,
+  active: number | null,
+): number | null {
+  return lastRun && !editorDiverged(lastRun, text, lang) ? lastRun.schemaVersion : active;
 }
 
 /** What the result pane is showing — carried as `data-state` so a test reads the lifecycle, not copy. */
@@ -70,13 +111,36 @@ export function resultState(s: {
 
 export type ExportFormat = 'csv' | 'parquet';
 
+/** What the save dialog offers for each export format (File System Access API, D5). */
+export const EXPORT_FILE_TYPES: Record<ExportFormat, { suggestedName: string; description: string; mime: string; extension: string }> = {
+  csv: { suggestedName: 'aran-export.csv', description: 'CSV file', mime: 'text/csv', extension: '.csv' },
+  parquet: { suggestedName: 'aran-export.parquet', description: 'Parquet file', mime: 'application/vnd.apache.parquet', extension: '.parquet' },
+};
+
+/** "412 ms round trip", or "1.2 s round trip" from a second up. */
+export function roundTripLabel(ms: number): string {
+  return `${formatDuration(ms, { fine: true })} round trip`;
+}
+
+/**
+ * The query's own trailing LIMIT, when the rows on screen reached it: the answer stopped at the
+ * user's cap, so it may not be every matching row (§4.3 S4's "LIMIT applied" banner). Null when
+ * there is no LIMIT or the result ended before it.
+ */
+export function limitReached(text: string, result: { offset?: number; rowCount: number }): number | null {
+  const limit = limitOf(text);
+  if (limit === null) return null;
+  return (result.offset ?? 0) + result.rowCount >= limit ? limit : null;
+}
+
 /**
  * The row cap a query sets with its own trailing `LIMIT`, or null.
  *
  * A hint, not a parse — there is no TypeScript OQL parser (D6): it reads only a final
  * `LIMIT <n>`, which is the one place the grammar allows it, so a "LIMIT 5" inside a string
  * literal (followed by its closing quote) is not mistaken for one. Export and save honour the
- * query's LIMIT, and the builder appends one, which is how "every row" silently became 100 (J5-F14).
+ * query's LIMIT. Until Tier B's builder sheet (S8) the builder appended one of its own, which is how
+ * "every row" silently became 100 (J5-F14); the Start-from examples are the only generated LIMITs now.
  */
 export function limitOf(text: string): number | null {
   const m = /\bLIMIT\s+(\d+)\s*;?\s*$/i.exec(text);
@@ -91,16 +155,22 @@ export function limitOf(text: string): number | null {
  * backend never sent it): the notice then says the file downloaded and states no number, rather
  * than "0 rows" for a file that may hold millions.
  */
-export function exportNotice(rowCount: number | null, format: ExportFormat, limit: number | null): string {
+export function exportNotice(
+  rowCount: number | null, format: ExportFormat, limit: number | null, savedAs: string | null = null,
+): string {
   const as = `as ${format === 'csv' ? 'CSV' : 'Parquet'}`;
+  // "Downloaded" is the browser's own download (the e2e contract's words); "Saved … to <file>" is the
+  // file the person chose in the save dialog, written as the bytes arrived (D5).
+  const verb = savedAs === null ? 'Downloaded' : 'Saved';
+  const to = savedAs === null ? '' : ` to ${savedAs}`;
   if (rowCount === null) {
-    const base = `Downloaded the file ${as}; the server did not report its row count.`;
+    const base = `${verb} the file ${as}${to}; the server did not report its row count.`;
     return limit !== null
-      ? `${base} Your query ends in LIMIT ${limit}, so it holds at most ${limit.toLocaleString('en-US')} rows.`
+      ? `${base} Your query ends in LIMIT ${limit}, so it holds at most ${formatCount(limit)} rows.`
       : base;
   }
-  const rows = `${rowCount.toLocaleString('en-US')} row${rowCount === 1 ? '' : 's'}`;
-  const base = `Downloaded ${rows} ${as}.`;
+  const rows = `${formatCount(rowCount)} row${rowCount === 1 ? '' : 's'}`;
+  const base = `${verb} ${rows} ${as}${to}.`;
   return limit !== null && rowCount >= limit
     ? `${base} Your query's LIMIT ${limit} applied — remove it to export every row.`
     : base;

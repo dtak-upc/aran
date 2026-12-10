@@ -15,9 +15,7 @@ import org.springframework.stereotype.Component;
  * JPA-backed implementation of the core {@link CubeRepository} port (V40).
  *
  * <p><b>Tenant scoping is explicit here</b>, exactly as in {@link JpaDataProductRepository}:
- * every finder names {@code tenantId} in its predicate because the shared {@code tenantFilter}
- * Hibernate filter is not consulted on a load by primary key. The filter stays on
- * {@code CubeDefinitionEntity} as defence in depth for the list query.
+ * every finder names {@code tenantId} in its predicate.
  *
  * <p>{@code definitionJson} and {@code productIdsJson} pass through untouched. The domain owns
  * that JSON in both directions, so an adapter that parsed it would be a second author of the wire
@@ -36,18 +34,18 @@ class JpaCubeRepository implements CubeRepository {
     @Override
     public List<CubeRecord> list(TenantContext tenant, UUID projectId) {
         return jpa.findAllByTenantIdAndProjectIdOrderByCreatedAtDesc(
-                        UUID.fromString(tenant.value()), projectId)
+                        tenant.uuid(), projectId)
                 .stream().map(this::toDomain).toList();
     }
 
     @Override
     public Optional<CubeRecord> find(TenantContext tenant, UUID id) {
-        return jpa.findByIdAndTenantId(id, UUID.fromString(tenant.value())).map(this::toDomain);
+        return jpa.findByIdAndTenantId(id, tenant.uuid()).map(this::toDomain);
     }
 
     @Override
     public CubeRecord save(TenantContext tenant, CubeRecord cube) {
-        UUID tenantId = UUID.fromString(tenant.value());
+        UUID tenantId = tenant.uuid();
         if (!cube.tenantId().equals(tenantId)) {
             throw new IllegalArgumentException(
                     "Cube tenant ID does not match the transactional tenant context");
@@ -65,7 +63,7 @@ class JpaCubeRepository implements CubeRepository {
 
     @Override
     public void delete(TenantContext tenant, UUID id) {
-        jpa.findByIdAndTenantId(id, UUID.fromString(tenant.value())).ifPresent(jpa::delete);
+        jpa.findByIdAndTenantId(id, tenant.uuid()).ifPresent(jpa::delete);
     }
 
     private CubeRecord toDomain(CubeDefinitionEntity e) {

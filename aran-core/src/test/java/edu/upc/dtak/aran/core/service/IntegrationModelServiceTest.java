@@ -4,14 +4,17 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import edu.upc.dtak.aran.core.domain.Dataset;
 import edu.upc.dtak.aran.core.domain.DatasetRepository;
 import edu.upc.dtak.aran.core.domain.IntegrationModel;
 import edu.upc.dtak.aran.core.domain.MappingKinds;
 import edu.upc.dtak.aran.core.domain.ModelConstraint;
 import edu.upc.dtak.aran.core.domain.ModelMapping;
 import edu.upc.dtak.aran.core.domain.ModelSource;
+import edu.upc.dtak.aran.core.domain.NxVocab;
 import edu.upc.dtak.aran.core.fake.FakeGraphStore;
 import edu.upc.dtak.aran.core.fake.InMemoryIntegrationModelRepository;
+import edu.upc.dtak.aran.core.fake.StubOperator;
 import edu.upc.dtak.aran.core.operator.Operator;
 import edu.upc.dtak.aran.core.operator.OperatorOrchestrator;
 import edu.upc.dtak.aran.core.operator.OperatorRequest;
@@ -22,6 +25,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.jena.rdf.model.Model;
@@ -62,14 +66,10 @@ class IntegrationModelServiceTest {
     private final AtomicReference<OperatorRequest> captured = new AtomicReference<>();
 
     private OperatorOrchestrator orchestratorReturning(OperatorResult result) {
-        Operator capturing = new Operator() {
-            @Override public String getOperatorId() { return "schema-integration"; }
-            @Override public String getDisplayName() { return "Schema Integration (capturing)"; }
-            @Override public OperatorResult execute(OperatorRequest request) {
-                captured.set(request);
-                return result;
-            }
-        };
+        Operator capturing = StubOperator.of("schema-integration", request -> {
+            captured.set(request);
+            return result;
+        });
         return new OperatorOrchestrator(List.of(capturing));
     }
 
@@ -81,14 +81,10 @@ class IntegrationModelServiceTest {
 
     /** A service whose query-engine {@code validate-constraint} returns the given result. */
     private IntegrationModelService serviceValidatingWith(OperatorResult validation) {
-        Operator queryEngine = new Operator() {
-            @Override public String getOperatorId() { return "query-engine"; }
-            @Override public String getDisplayName() { return "Query Engine (validating)"; }
-            @Override public OperatorResult execute(OperatorRequest request) {
-                captured.set(request);
-                return validation;
-            }
-        };
+        Operator queryEngine = StubOperator.of("query-engine", request -> {
+            captured.set(request);
+            return validation;
+        });
         return new IntegrationModelService(repo, graphStore,
                 new OperatorOrchestrator(List.of(queryEngine)), objectMapper, datasetRepository,
                 mock(DataProductService.class));
@@ -156,6 +152,20 @@ class IntegrationModelServiceTest {
         assertThatThrownBy(() -> service.rebuildToDraft(tenant, projectId, actor))
                 .isInstanceOf(JobFailureException.class)
                 .hasMessageContaining("no graph");
+    }
+
+    @Test
+    @DisplayName("a failing operator's detail travels on the job failure, so the job can name what to fix")
+    void compile_carries_the_operators_detail() {
+        String dataset = UUID.randomUUID().toString();
+        IntegrationModelService service = serviceReturning(OperatorResult.failure("SOURCE_GRAPH_MISSING",
+                "No bootstrapped schema for datasets: " + dataset + ".", Map.of("datasetId", dataset)));
+
+        assertThatThrownBy(() -> service.rebuildToDraft(tenant, projectId, actor))
+                .isInstanceOfSatisfying(JobFailureException.class, e -> {
+                    assertThat(e.errorCode()).isEqualTo("SOURCE_GRAPH_MISSING");
+                    assertThat(e.detail()).containsExactly(Map.entry("datasetId", dataset));
+                });
     }
 
     @Test
@@ -259,6 +269,75 @@ class IntegrationModelServiceTest {
                 .isEqualTo("SELECT 1");
     }
 
+    /**
+     * UI Tier C1, audit J4-F13: "Validate & Preview" showed rows, then Save refused the same text
+     * for a dropped alias. The dry run is the save's own checks, not a second opinion: the same
+     * refusals in the same words, the verdict a save would store — and nothing written.
+     */
+    @Test
+    @DisplayName("checkWrapper refuses what setWrapper refuses, in the same words, and writes nothing")
+    void checkWrapper_is_setWrappers_checks_without_the_write() {
+        IntegrationModelService service = serviceValidatingWith(OperatorResult.success(Map.of(
+                "status", "OPAQUE", "reason", "the wrapper does not output column(s) …",
+                "missingColumns", "http://src/ds/Paper/title")));
+        IntegrationModel model = repo.getOrCreate(tenant, projectId);
+        UUID datasetId = UUID.randomUUID();
+        repo.addSource(tenant, new ModelSource(UUID.randomUUID(), UUID.fromString(tenant.value()),
+                model.id(), datasetId, "http://ex/Paper", "SELECT 1", null, null, false));
+        String sql = "SELECT \"title\" AS renamed FROM ${SNAPSHOT}";
+
+        IntegrationModelService.WrapperCheck check = service.checkWrapper(tenant, projectId, datasetId, "http://ex/Paper", sql);
+
+        assertThat(check.refusals()).hasSize(1);
+        assertThatThrownBy(() -> service.setWrapper(tenant, projectId, datasetId, "http://ex/Paper", sql))
+                .hasMessage(check.refusals().get(0));
+        assertThat(onlySource(service, projectId, "http://ex/Paper").wrapperSql()).isEqualTo("SELECT 1");
+    }
+
+    @Test
+    @DisplayName("checkWrapper names a bind failure as setWrapper does, and lists every refusal at once")
+    void checkWrapper_lists_every_refusal() {
+        String binder = "Binder Error: Referenced column \"titel\" not found in FROM clause!";
+        IntegrationModelService service = serviceValidatingWith(OperatorResult.success(Map.of(
+                "status", "OPAQUE", "reason", "does not bind", "bindError", binder,
+                "missingColumns", "http://src/ds/Paper/year")));
+        UUID datasetId = UUID.randomUUID();
+
+        IntegrationModelService.WrapperCheck check = service.checkWrapper(tenant, projectId, datasetId, "http://ex/Paper",
+                "SELECT \"titel\" AS \"http://src/ds/Paper/title\" FROM ${SNAPSHOT}");
+
+        assertThat(check.refusals()).hasSize(2);
+        assertThat(check.refusals().get(0)).contains("http://src/ds/Paper/year");
+        assertThat(check.refusals().get(1)).contains("does not run over its dataset's data").contains("titel");
+    }
+
+    @Test
+    @DisplayName("checkWrapper refuses forbidden SQL before it reaches the engine")
+    void checkWrapper_screens_before_verifying() {
+        IntegrationModelService service = serviceValidatingWith(OperatorResult.success(Map.of("status", "EXPANDED")));
+
+        IntegrationModelService.WrapperCheck check = service.checkWrapper(tenant, projectId, UUID.randomUUID(), "http://ex/Paper",
+                "SELECT * FROM read_csv('/etc/passwd')");
+
+        assertThat(check.refusals()).singleElement().asString().startsWith("Forbidden construct in wrapper SQL");
+        assertThat(check.expansionStatus()).isNull();
+        assertThat(captured.get()).as("nothing was sent to the engine").isNull();
+    }
+
+    @Test
+    @DisplayName("checkWrapper on a wrapper Save would accept reports the verdict Save would store")
+    void checkWrapper_reports_the_verdict() {
+        IntegrationModelService service = serviceValidatingWith(OperatorResult.success(Map.of(
+                "status", "OPAQUE", "reason", "not a shape-preserving projection")));
+
+        IntegrationModelService.WrapperCheck check = service.checkWrapper(tenant, projectId, UUID.randomUUID(), "http://ex/Paper",
+                "SELECT * FROM ${SNAPSHOT}");
+
+        assertThat(check.refusals()).isEmpty();
+        assertThat(check.expansionStatus()).isEqualTo("OPAQUE");
+        assertThat(check.expansionReason()).isEqualTo("not a shape-preserving projection");
+    }
+
     @Test
     @DisplayName("setWrapper saves a wrapper whose bind check could not run — no bindError, no refusal")
     void setWrapper_saves_when_the_bind_check_could_not_run() {
@@ -329,13 +408,9 @@ class IntegrationModelServiceTest {
     @Test
     @DisplayName("setWrapper degrades to OPAQUE and still saves when the verify-wrapper invocation itself throws")
     void setWrapper_degrades_to_opaque_when_verify_invocation_throws() {
-        Operator throwing = new Operator() {
-            @Override public String getOperatorId() { return "query-engine"; }
-            @Override public String getDisplayName() { return "Query Engine (throwing)"; }
-            @Override public OperatorResult execute(OperatorRequest request) {
-                throw new IllegalStateException("boom");
-            }
-        };
+        Operator throwing = StubOperator.of("query-engine", request -> {
+            throw new IllegalStateException("boom");
+        });
         IntegrationModelService service = new IntegrationModelService(
                 repo, graphStore, new OperatorOrchestrator(List.of(throwing)), objectMapper, datasetRepository,
                 mock(DataProductService.class));
@@ -405,14 +480,14 @@ class IntegrationModelServiceTest {
 
         IntegrationModelService service = serviceReturning(OperatorResult.success(Map.of()));
 
-        assertThat(service.activeIntegratedClassIris(tenant))
+        assertThat(service.activeIntegratedClassIris(tenant, projectId))
                 .containsExactly("http://ex/integration/Merged");
     }
 
     /**
      * The narrowed CONSTRUCT is real SPARQL that only Fuseki ever executes: both test graph stores
-     * ({@code FakeGraphStore} here, {@code BaseIntegrationTest.InMemoryGraphStore} in the app
-     * module) answer a query by pattern-matching its graph URI and never parse it. So a syntax
+     * ({@code FakeGraphStore} here, {@code InMemoryGraphStore} in the test fixtures the other
+     * modules use) answer a query by pattern-matching its graph URI and never parse it. So a syntax
      * error, or a predicate missing from the FILTER, would pass every other test in the repo and
      * fail only against a live backend. This runs it for real.
      */
@@ -434,10 +509,10 @@ class IntegrationModelServiceTest {
                 "http://www.essi.upc.edu/DTIM/NextiaDI/snapshotId"), "snap-1");
 
         org.apache.jena.query.Dataset ds = org.apache.jena.query.DatasetFactory.create();
-        ds.addNamedModel("urn:aran:schema", schema);
+        ds.addNamedModel(edu.upc.dtak.aran.core.domain.SchemaGraphs.active(projectId), schema);
         Model constructed;
         try (org.apache.jena.query.QueryExecution qexec = org.apache.jena.query.QueryExecutionFactory
-                .create(IntegrationModelService.ACTIVE_CLASS_QUERY, ds)) {
+                .create(IntegrationModelService.activeClassQuery(projectId), ds)) {
             constructed = qexec.execConstruct();
         }
 
@@ -464,7 +539,7 @@ class IntegrationModelServiceTest {
         graphStore.stage(tenant, g);
 
         assertThat(serviceReturning(OperatorResult.success(Map.of()))
-                .activeIntegratedClassIris(tenant)).isEmpty();
+                .activeIntegratedClassIris(tenant, projectId)).isEmpty();
     }
 
     @Test
@@ -472,7 +547,7 @@ class IntegrationModelServiceTest {
     void activeIntegratedClassIris_is_empty_without_an_active_schema() {
         IntegrationModelService service = serviceReturning(OperatorResult.success(Map.of()));
 
-        assertThat(service.activeIntegratedClassIris(tenant)).isEmpty();
+        assertThat(service.activeIntegratedClassIris(tenant, projectId)).isEmpty();
     }
 
     private ModelSource onlySource(IntegrationModelService service, UUID projectId, String classIri) {
@@ -510,6 +585,112 @@ class IntegrationModelServiceTest {
         assertThat(saved.origin()).as("hand-authored through this path, never DISCOVERED").isEqualTo("MANUAL");
     }
 
+    // ── enforcing re-checks the rule against the class as served ──────────────────
+
+    /** The query-engine requests the service sent, in order. */
+    private final List<OperatorRequest> engineRequests = new ArrayList<>();
+
+    private IntegrationModelService serviceEnforcingWith(OperatorResult validation, OperatorResult impact) {
+        Operator queryEngine = StubOperator.of("query-engine", request -> {
+            engineRequests.add(request);
+            return "validate-constraint".equals(request.operation()) ? validation : impact;
+        });
+        return new IntegrationModelService(repo, graphStore,
+                new OperatorOrchestrator(List.of(queryEngine)), objectMapper, datasetRepository,
+                mock(DataProductService.class));
+    }
+
+    private ModelConstraint storedRule(String expression) {
+        IntegrationModel model = repo.getOrCreate(tenant, projectId);
+        return repo.addConstraint(tenant, new ModelConstraint(UUID.randomUUID(),
+                UUID.fromString(tenant.value()), model.id(), "urn:IPaper", expression, false,
+                Instant.now(), ModelConstraint.MANUAL));
+    }
+
+    private boolean enforced(UUID id) {
+        return repo.load(tenant, projectId).constraints().stream()
+                .filter(c -> c.id().equals(id)).findFirst().orElseThrow().enforced();
+    }
+
+    private static final OperatorResult VALIDATED =
+            OperatorResult.success(Map.of("status", "ok", "validated", "true"));
+    private static final OperatorResult IMPACT_OK = OperatorResult.success(Map.of("status", "ok"));
+
+    @Test
+    @DisplayName("enforcing a good rule re-validates it, runs it once over all the class's rows, then enforces it")
+    void enforceRechecksAGoodRule() {
+        ModelConstraint rule = storedRule("year >= 2000");
+
+        serviceEnforcingWith(VALIDATED, IMPACT_OK).setConstraintEnforced(tenant, projectId, rule.id(), true);
+
+        assertThat(enforced(rule.id())).isTrue();
+        assertThat(engineRequests).extracting(OperatorRequest::operation)
+                .containsExactly("validate-constraint", "constraint-impact");
+        assertThat(engineRequests.get(1).parameters())
+                .containsEntry("classIri", "urn:IPaper")
+                .containsEntry("expression", "year >= 2000")
+                .containsEntry("allRows", "true");
+    }
+
+    @Test
+    @DisplayName("a rule saved before its class was promoted, with a wrong column, is refused at enforce")
+    void enforceRefusesAWrongColumnFoundOnlyNow() {
+        ModelConstraint rule = storedRule("yeer >= 2000");
+        IntegrationModelService service = serviceEnforcingWith(
+                OperatorResult.failure("INVALID_CONSTRAINT",
+                        "Binder Error: Referenced column \"yeer\" not found in FROM clause!"),
+                IMPACT_OK);
+
+        assertThatThrownBy(() -> service.setConstraintEnforced(tenant, projectId, rule.id(), true))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("The rule 'yeer >= 2000' cannot be enforced: Binder Error: Referenced column"
+                        + " \"yeer\" not found in FROM clause!");
+        assertThat(enforced(rule.id())).isFalse();
+        assertThat(engineRequests).extracting(OperatorRequest::operation).containsExactly("validate-constraint");
+    }
+
+    @Test
+    @DisplayName("a rule that raises on a real row is refused at enforce with the engine's sentence")
+    void enforceRefusesARuleThatFailsOnRealRows() {
+        ModelConstraint rule = storedRule("CAST(title AS INTEGER) > 0");
+        IntegrationModelService service = serviceEnforcingWith(VALIDATED,
+                OperatorResult.failure("QUERY_ENGINE_ERROR",
+                        "Conversion Error: Could not convert string 'twelve' to INT32"));
+
+        assertThatThrownBy(() -> service.setConstraintEnforced(tenant, projectId, rule.id(), true))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("The rule 'CAST(title AS INTEGER) > 0' cannot be enforced:"
+                        + " Conversion Error: Could not convert string 'twelve' to INT32");
+        assertThat(enforced(rule.id())).isFalse();
+    }
+
+    @Test
+    @DisplayName("a rule whose class is not in the active schema version cannot be enforced until it is promoted")
+    void enforceRefusesAClassNotServed() {
+        ModelConstraint rule = storedRule("year >= 2000");
+        IntegrationModelService service = serviceEnforcingWith(
+                OperatorResult.success(Map.of("status", "ok", "validated", "false")), IMPACT_OK);
+
+        assertThatThrownBy(() -> service.setConstraintEnforced(tenant, projectId, rule.id(), true))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("'year >= 2000' cannot be enforced yet")
+                .hasMessageContaining("Promote a schema version that includes the class first");
+        assertThat(enforced(rule.id())).isFalse();
+    }
+
+    @Test
+    @DisplayName("disabling a rule asks the engine nothing")
+    void disablingIsNotChecked() {
+        ModelConstraint rule = storedRule("yeer >= 2000");
+        repo.setConstraintEnforced(tenant, rule.id(), true);
+
+        serviceEnforcingWith(OperatorResult.failure("X", "x"), OperatorResult.failure("X", "x"))
+                .setConstraintEnforced(tenant, projectId, rule.id(), false);
+
+        assertThat(enforced(rule.id())).isFalse();
+        assertThat(engineRequests).isEmpty();
+    }
+
     @Test
     @DisplayName("integratedDatasetIds reads the active graph's provenance, not the query catalog")
     void integrated_dataset_ids_from_active_graph() {
@@ -529,15 +710,123 @@ class IntegrationModelServiceTest {
         g.add(g.createResource("urn:src:c"), provenance, "not-a-uuid");
         graphStore.stage(tenant, g);
 
-        assertThat(serviceReturning(OperatorResult.success(Map.of())).integratedDatasetIds(tenant))
+        assertThat(serviceReturning(OperatorResult.success(Map.of()))
+                .activeModelFacts(tenant, projectId).integratedDatasetIds())
                 .containsExactlyInAnyOrder(dsA, dsB);
     }
 
     @Test
     @DisplayName("integratedDatasetIds is empty when nothing has been promoted")
     void integrated_dataset_ids_empty_without_a_graph() {
-        assertThat(serviceReturning(OperatorResult.success(Map.of())).integratedDatasetIds(tenant))
+        assertThat(serviceReturning(OperatorResult.success(Map.of()))
+                .activeModelFacts(tenant, projectId).integratedDatasetIds())
                 .isEmpty();
+    }
+
+    // ── shapes the query engine cannot serve are refused where they are made ─────────
+
+    private static final UUID PAPERS = UUID.fromString("11111111-1111-1111-1111-111111111111");
+    private static final String DOC = NxVocab.SOURCE_NS + PAPERS + "/";
+    private static final String OTHER = NxVocab.SOURCE_NS + "22222222-2222-2222-2222-222222222222/";
+
+    private IntegrationModelService serviceWithPapersDataset() {
+        IntegrationModelService service = serviceKnowingPapersDataset();
+        repo.addSource(tenant, new ModelSource(UUID.randomUUID(), UUID.fromString(tenant.value()),
+                repo.getOrCreate(tenant, projectId).id(), PAPERS, DOC + "papers.authors", null, null, null, false));
+        return service;
+    }
+
+    /** The dataset exists in the organisation, and this project's model does not enrol it. */
+    private IntegrationModelService serviceKnowingPapersDataset() {
+        org.mockito.Mockito.when(datasetRepository.findById(tenant, PAPERS)).thenReturn(Optional.of(
+                new Dataset(PAPERS, UUID.randomUUID(), "papers", "", null, List.of(), null, null)));
+        return serviceReturning(OperatorResult.success(Map.of()));
+    }
+
+    @Test
+    @DisplayName("the refusal names a dataset the model enrols, and prints back the id of any other: another project's dataset keeps its name")
+    void theRefusalNamesOnlyAnEnrolledDataset() {
+        IntegrationModelService service = serviceKnowingPapersDataset();
+
+        assertThatThrownBy(() -> service.addMapping(tenant, projectId, MappingKinds.CLASS,
+                DOC + "x", DOC + "y", "Person", actor, null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("'x' and 'y' are both classes of dataset '" + PAPERS + "',"
+                        + " and one integrated class cannot take two classes of one dataset in this release.");
+    }
+
+    @Test
+    @DisplayName("addMapping refuses two classes of one dataset under one class, naming both and the dataset")
+    void addMappingRefusesTwoClassesOfOneDataset() {
+        IntegrationModelService service = serviceWithPapersDataset();
+
+        assertThatThrownBy(() -> service.addMapping(tenant, projectId, MappingKinds.CLASS,
+                DOC + "papers.authors", DOC + "papers.reviewers", "Person", actor, null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("'papers.authors' and 'papers.reviewers' are both classes of dataset 'papers',"
+                        + " and one integrated class cannot take two classes of one dataset in this release.");
+        assertThat(service.getBundle(tenant, projectId).mappings()).isEmpty();
+    }
+
+    @Test
+    @DisplayName("addMapping refuses a second class of a dataset folded in through another source's class or the class's own IRI")
+    void addMappingRefusesTheSecondClassOfADatasetThroughTheConcept() {
+        IntegrationModelService service = serviceWithPapersDataset();
+        service.addMapping(tenant, projectId, MappingKinds.CLASS, DOC + "papers.authors", OTHER + "people",
+                "Person", actor, null);
+
+        assertThatThrownBy(() -> service.addMapping(tenant, projectId, MappingKinds.CLASS,
+                OTHER + "people", DOC + "papers.reviewers", "Person", actor, null))
+                .hasMessageContaining("are both classes of dataset 'papers'");
+        assertThatThrownBy(() -> service.addMapping(tenant, projectId, MappingKinds.CLASS,
+                NxVocab.NS + "integration/Person", DOC + "papers.reviewers", "Human", actor, null))
+                .hasMessageContaining("are both classes of dataset 'papers'");
+        assertThat(service.getBundle(tenant, projectId).mappings()).hasSize(1);
+    }
+
+    @Test
+    @DisplayName("accepting a suggested class alignment meets the same refusal")
+    void acceptingASuggestionRefusesTwoClassesOfOneDataset() {
+        IntegrationModelService service = serviceWithPapersDataset();
+        IntegrationModel model = repo.getOrCreate(tenant, projectId);
+        ModelMapping suggested = repo.addMapping(tenant, new ModelMapping(UUID.randomUUID(),
+                UUID.fromString(tenant.value()), model.id(), MappingKinds.CLASS, DOC + "papers.authors",
+                DOC + "papers.reviewers", "Person", ModelMapping.SUGGESTED, null, actor, null, Instant.now()));
+
+        assertThatThrownBy(() -> service.reviewMapping(tenant, projectId, suggested.id(),
+                ModelMapping.ACCEPTED, null, null))
+                .hasMessageContaining("are both classes of dataset 'papers'");
+        assertThat(service.getBundle(tenant, projectId).mappings()).singleElement()
+                .satisfies(m -> assertThat(m.status()).isEqualTo(ModelMapping.SUGGESTED));
+    }
+
+    @Test
+    @DisplayName("addMapping refuses a second column of one source class under one property, naming both")
+    void addMappingRefusesTwoColumnsOfOneClass() {
+        IntegrationModelService service = serviceWithPapersDataset();
+        service.addMapping(tenant, projectId, MappingKinds.DATATYPE, DOC + "A/first_name", OTHER + "B/name",
+                "name", actor, null);
+
+        assertThatThrownBy(() -> service.addMapping(tenant, projectId, MappingKinds.DATATYPE,
+                DOC + "A/last_name", OTHER + "B/name", "name", actor, null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("'first_name' and 'last_name' are both columns of class 'A', and one integrated"
+                        + " property cannot take two columns of one source class.");
+    }
+
+    @Test
+    @DisplayName("classes of two datasets, and one column of each class, are still accepted")
+    void addMappingAcceptsServableShapes() {
+        IntegrationModelService service = serviceWithPapersDataset();
+
+        service.addMapping(tenant, projectId, MappingKinds.CLASS, DOC + "papers.authors", OTHER + "people",
+                "Person", actor, null);
+        service.addMapping(tenant, projectId, MappingKinds.DATATYPE, DOC + "papers.authors/name",
+                OTHER + "people/name", "name", actor, null);
+        service.addMapping(tenant, projectId, MappingKinds.DATATYPE, DOC + "papers.reviewers/name",
+                OTHER + "people/full_name", "reviewer", actor, null);
+
+        assertThat(service.getBundle(tenant, projectId).mappings()).hasSize(3);
     }
 
     // ── Audit JOIN_DISCOVERY-4: a label-less mapping bricks every future compile ──
@@ -790,7 +1079,7 @@ class IntegrationModelServiceTest {
         IntegrationModelService service = serviceReturning(OperatorResult.success(Map.of()));
         ModelMapping first = service.addMapping(tenant, projectId, MappingKinds.CLASS,
                 "http://ex/A", "http://ex/B", "Customer", actor, null);
-        service.setMappingStatus(tenant, projectId, first.id(), ModelMapping.REJECTED);
+        service.reviewMapping(tenant, projectId, first.id(), ModelMapping.REJECTED, null, null);
 
         ModelMapping second = service.addMapping(tenant, projectId, MappingKinds.CLASS,
                 "http://ex/C", "http://ex/D", "Customer", actor, null);

@@ -12,6 +12,10 @@ import org.junit.jupiter.api.Test;
 
 import java.util.List;
 
+import static edu.upc.dtak.aran.operators.schemaintegration.TestGraphs.cls;
+import static edu.upc.dtak.aran.operators.schemaintegration.TestGraphs.dtp;
+import static edu.upc.dtak.aran.operators.schemaintegration.TestGraphs.integratedCls;
+import static edu.upc.dtak.aran.operators.schemaintegration.TestGraphs.obp;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -135,8 +139,8 @@ class SchemaIntegratorTest {
         void i1_two_source_datatype_props() {
             Model a = sourceClass(A_NS + "Person");
             Model b = sourceClass(B_NS + "Employee");
-            addDatatypeProperty(a, A_NS + "name", A_NS + "Person");
-            addDatatypeProperty(b, B_NS + "fullName", B_NS + "Employee");
+            dtp(a, A_NS + "name", A_NS + "Person");
+            dtp(b, B_NS + "fullName", B_NS + "Employee");
 
             Alignment classAlign = new Alignment(A_NS + "Person", B_NS + "Employee", "Person", Alignment.Type.CLASS);
             Alignment propAlign = new Alignment(A_NS + "name", B_NS + "fullName", "name", Alignment.Type.DATATYPE);
@@ -207,8 +211,8 @@ class SchemaIntegratorTest {
         void prop_unused_without_class_alignment() {
             Model a = sourceClass(A_NS + "Person");
             Model b = sourceClass(B_NS + "Employee");
-            addDatatypeProperty(a, A_NS + "name", A_NS + "Person");
-            addDatatypeProperty(b, B_NS + "fullName", B_NS + "Employee");
+            dtp(a, A_NS + "name", A_NS + "Person");
+            dtp(b, B_NS + "fullName", B_NS + "Employee");
 
             // No class alignment → property domains will never find a common IR
             Alignment propAlign = new Alignment(A_NS + "name", B_NS + "fullName", "name", Alignment.Type.DATATYPE);
@@ -232,10 +236,10 @@ class SchemaIntegratorTest {
             Model b = sourceClass(B_NS + "Purchase");
             Model a2 = ModelFactory.createDefaultModel().add(a);
             Model b2 = ModelFactory.createDefaultModel().add(b);
-            addSourceClass(a2, A_NS + "Product");
-            addSourceClass(b2, B_NS + "Item");
-            addObjectProperty(a2, A_NS + "hasProduct", A_NS + "Order", A_NS + "Product");
-            addObjectProperty(b2, B_NS + "contains", B_NS + "Purchase", B_NS + "Item");
+            cls(a2, A_NS + "Product");
+            cls(b2, B_NS + "Item");
+            obp(a2, A_NS + "hasProduct", A_NS + "Order", A_NS + "Product");
+            obp(b2, B_NS + "contains", B_NS + "Purchase", B_NS + "Item");
 
             List<Alignment> alignments = List.of(
                     new Alignment(A_NS + "Order", B_NS + "Purchase", "Order", Alignment.Type.CLASS),
@@ -257,10 +261,10 @@ class SchemaIntegratorTest {
         void object_property_unused_without_range_alignment() {
             Model a = sourceClass(A_NS + "Order");
             Model b = sourceClass(B_NS + "Purchase");
-            addSourceClass(a, A_NS + "Product");
-            addSourceClass(b, B_NS + "Item");
-            addObjectProperty(a, A_NS + "hasProduct", A_NS + "Order", A_NS + "Product");
-            addObjectProperty(b, B_NS + "contains", B_NS + "Purchase", B_NS + "Item");
+            cls(a, A_NS + "Product");
+            cls(b, B_NS + "Item");
+            obp(a, A_NS + "hasProduct", A_NS + "Order", A_NS + "Product");
+            obp(b, B_NS + "contains", B_NS + "Purchase", B_NS + "Item");
 
             List<Alignment> alignments = List.of(
                     // Domains aligned, but ranges NOT aligned
@@ -287,12 +291,12 @@ class SchemaIntegratorTest {
         void join_uses_existing_ir_when_class_aligned_in_same_call() {
             // Two datasets: Artworks (ds1) and Artists (ds2)
             Model a = sourceClass(A_NS + "Artworks");
-            addDatatypeProperty(a, A_NS + "title", A_NS + "Artworks");
-            addDatatypeProperty(a, A_NS + "artist_id", A_NS + "Artworks");
+            dtp(a, A_NS + "title", A_NS + "Artworks");
+            dtp(a, A_NS + "artist_id", A_NS + "Artworks");
 
             Model b = sourceClass(B_NS + "Artists");
-            addDatatypeProperty(b, B_NS + "id", B_NS + "Artists");
-            addDatatypeProperty(b, B_NS + "name", B_NS + "Artists");
+            dtp(b, B_NS + "id", B_NS + "Artists");
+            dtp(b, B_NS + "name", B_NS + "Artists");
 
             // Provide a class alignment AND a join alignment together.
             // Phase order: CLASS runs before JOIN, so the IR is created first.
@@ -328,10 +332,10 @@ class SchemaIntegratorTest {
         void join_without_class_alignment_auto_promotes() {
             // Dataset 1: Artworks, Dataset 2: Artists — no class alignment
             Model a = sourceClass(A_NS + "Artworks");
-            addDatatypeProperty(a, A_NS + "artist_id", A_NS + "Artworks");
+            dtp(a, A_NS + "artist_id", A_NS + "Artworks");
 
             Model b = sourceClass(B_NS + "Artists");
-            addDatatypeProperty(b, B_NS + "id", B_NS + "Artists");
+            dtp(b, B_NS + "id", B_NS + "Artists");
 
             List<Alignment> alignments = List.of(
                     new Alignment(A_NS + "artist_id", B_NS + "id", "artistId|hasArtist|forward", Alignment.Type.JOIN)
@@ -368,10 +372,10 @@ class SchemaIntegratorTest {
             // This verifies that when class alignment uses effectiveIR, it finds the IR
             // created for the source class by the JOIN and uses I3 (no duplicate IR).
             Model a = sourceClass(A_NS + "Artworks");
-            addDatatypeProperty(a, A_NS + "artist_id", A_NS + "Artworks");
+            dtp(a, A_NS + "artist_id", A_NS + "Artworks");
 
             Model b = sourceClass(B_NS + "Artists");
-            addDatatypeProperty(b, B_NS + "id", B_NS + "Artists");
+            dtp(b, B_NS + "id", B_NS + "Artists");
 
             Model extra = sourceClass(A_NS + "ArtCollection"); // another source for Artworks
 
@@ -406,10 +410,10 @@ class SchemaIntegratorTest {
         @DisplayName("JOIN emits the paper's two-node form: P_l datatype-property parent + P_s join object-property (Fig. 14)")
         void join_emits_two_node_form() {
             Model a = sourceClass(A_NS + "Artworks");
-            addDatatypeProperty(a, A_NS + "artist_id", A_NS + "Artworks");
+            dtp(a, A_NS + "artist_id", A_NS + "Artworks");
 
             Model b = sourceClass(B_NS + "Artists");
-            addDatatypeProperty(b, B_NS + "id", B_NS + "Artists");
+            dtp(b, B_NS + "id", B_NS + "Artists");
 
             List<Alignment> alignments = List.of(
                     new Alignment(A_NS + "artist_id", B_NS + "id", "hasArtistJoin|hasArtist|forward", Alignment.Type.JOIN)
@@ -482,9 +486,9 @@ class SchemaIntegratorTest {
         @DisplayName("two independent class alignments produce two independent integrated resources")
         void two_independent_class_alignments() {
             Model a = sourceClass(A_NS + "Person");
-            addSourceClass(a, A_NS + "Company");
+            cls(a, A_NS + "Company");
             Model b = sourceClass(B_NS + "Employee");
-            addSourceClass(b, B_NS + "Organisation");
+            cls(b, B_NS + "Organisation");
 
             List<Alignment> alignments = List.of(
                     new Alignment(A_NS + "Person", B_NS + "Employee", "Person", Alignment.Type.CLASS),
@@ -528,8 +532,8 @@ class SchemaIntegratorTest {
         void applied_and_deferred_carry_mapping_ids() {
             Model a = sourceClass(A_NS + "Person");
             Model b = sourceClass(B_NS + "Employee");
-            addDatatypeProperty(a, A_NS + "name", A_NS + "Person");
-            addDatatypeProperty(b, B_NS + "fullName", B_NS + "Employee");
+            dtp(a, A_NS + "name", A_NS + "Person");
+            dtp(b, B_NS + "fullName", B_NS + "Employee");
 
             java.util.UUID classId = java.util.UUID.randomUUID();
             java.util.UUID propId = java.util.UUID.randomUUID();
@@ -554,10 +558,10 @@ class SchemaIntegratorTest {
         @DisplayName("deferred property retries and applies when its classes are integrated in a later call with the deferred set fed back")
         void deferred_property_retries_when_classes_arrive() {
             Model g = ModelFactory.createDefaultModel();
-            addSourceClass(g, A_NS + "Person");
-            addSourceClass(g, B_NS + "Employee");
-            addDatatypeProperty(g, A_NS + "name", A_NS + "Person");
-            addDatatypeProperty(g, B_NS + "fullName", B_NS + "Employee");
+            cls(g, A_NS + "Person");
+            cls(g, B_NS + "Employee");
+            dtp(g, A_NS + "name", A_NS + "Person");
+            dtp(g, B_NS + "fullName", B_NS + "Employee");
 
             java.util.UUID propId = java.util.UUID.randomUUID();
 
@@ -633,7 +637,7 @@ class SchemaIntegratorTest {
         @DisplayName("structurally invalid CLASS alignment (target is a property) is a validation failure")
         void invalid_class_alignment_is_validation_failure() {
             Model m = ModelFactory.createDefaultModel();
-            addSourceClass(m, B_NS + "Employee");
+            cls(m, B_NS + "Employee");
             // A_NS+"Person" is present but typed as an rdf:Property, not a class.
             Resource bogus = m.createResource(A_NS + "Person");
             m.add(bogus, RDF.type, RDF.Property);
@@ -650,10 +654,10 @@ class SchemaIntegratorTest {
         @DisplayName("structurally invalid DATATYPE alignment (target is a class) is a validation failure")
         void invalid_datatype_alignment_target_is_a_class() {
             Model m = ModelFactory.createDefaultModel();
-            addSourceClass(m, A_NS + "Person");
-            addDatatypeProperty(m, A_NS + "name", A_NS + "Person");
+            cls(m, A_NS + "Person");
+            dtp(m, A_NS + "name", A_NS + "Person");
             // The B side is an rdfs:Class, not a property — invalid as a datatype target.
-            addSourceClass(m, B_NS + "Employee");
+            cls(m, B_NS + "Employee");
 
             Alignment invalid = new Alignment(
                     A_NS + "name", B_NS + "Employee", "name", Alignment.Type.DATATYPE);
@@ -668,8 +672,8 @@ class SchemaIntegratorTest {
         @DisplayName("DATATYPE alignment onto a property with no rdfs:domain is a validation failure")
         void invalid_datatype_alignment_property_without_domain() {
             Model m = ModelFactory.createDefaultModel();
-            addSourceClass(m, A_NS + "Person");
-            addDatatypeProperty(m, A_NS + "name", A_NS + "Person");
+            cls(m, A_NS + "Person");
+            dtp(m, A_NS + "name", A_NS + "Person");
             // Typed as a property but carrying no domain — not M-compliant (paper §5.1).
             m.add(m.createResource(B_NS + "fullName"), RDF.type, RDF.Property);
 
@@ -686,12 +690,12 @@ class SchemaIntegratorTest {
         @DisplayName("OBJECT alignment onto a property with no rdfs:range is a validation failure")
         void invalid_object_alignment_property_without_range() {
             Model m = ModelFactory.createDefaultModel();
-            addSourceClass(m, A_NS + "Person");
-            addSourceClass(m, A_NS + "Address");
-            addSourceClass(m, B_NS + "Employee");
-            addObjectProperty(m, A_NS + "livesAt", A_NS + "Person", A_NS + "Address");
+            cls(m, A_NS + "Person");
+            cls(m, A_NS + "Address");
+            cls(m, B_NS + "Employee");
+            obp(m, A_NS + "livesAt", A_NS + "Person", A_NS + "Address");
             // Domain but no range — legal for a datatype property, invalid for an object one.
-            addDatatypeProperty(m, B_NS + "worksAt", B_NS + "Employee");
+            dtp(m, B_NS + "worksAt", B_NS + "Employee");
 
             Alignment invalid = new Alignment(
                     A_NS + "livesAt", B_NS + "worksAt", "location", Alignment.Type.OBJECT);
@@ -706,8 +710,8 @@ class SchemaIntegratorTest {
         @DisplayName("a property alignment naming an absent resource defers — it is not a validation failure")
         void absent_property_defers_rather_than_failing_validation() {
             Model m = ModelFactory.createDefaultModel();
-            addSourceClass(m, A_NS + "Person");
-            addDatatypeProperty(m, A_NS + "name", A_NS + "Person");
+            cls(m, A_NS + "Person");
+            dtp(m, A_NS + "name", A_NS + "Person");
             // B_NS+"fullName" is absent entirely — its source has not arrived yet. This is
             // the "conditions not yet met" case the paper defers via A_unused, and must be
             // kept distinct from the structural failures above.
@@ -732,42 +736,14 @@ class SchemaIntegratorTest {
     /** Source (non-integrated) class model. */
     private static Model sourceClass(String iri) {
         Model m = ModelFactory.createDefaultModel();
-        addSourceClass(m, iri);
+        cls(m, iri);
         return m;
-    }
-
-    private static void addSourceClass(Model m, String iri) {
-        m.add(m.createResource(iri), RDF.type, RDFS.Class);
-        m.add(m.createResource(iri), RDFS.label, localName(iri));
     }
 
     /** Already-integrated class (carries the IntegratedResource marker). */
     private static Model integratedClass(String iri) {
         Model m = ModelFactory.createDefaultModel();
-        Resource r = m.createResource(iri);
-        m.add(r, RDF.type, RDFS.Class);
-        m.add(r, RDF.type, m.createResource(IntegrationVocab.INTEGRATED_RESOURCE));
-        m.add(r, RDFS.label, localName(iri));
+        integratedCls(m, iri);
         return m;
-    }
-
-    private static void addDatatypeProperty(Model m, String propIri, String domainIri) {
-        Resource p = m.createResource(propIri);
-        m.add(p, RDF.type, RDF.Property);
-        m.add(p, RDFS.domain, m.createResource(domainIri));
-        m.add(p, RDFS.label, localName(propIri));
-    }
-
-    private static void addObjectProperty(Model m, String propIri, String domainIri, String rangeIri) {
-        Resource p = m.createResource(propIri);
-        m.add(p, RDF.type, RDF.Property);
-        m.add(p, RDFS.domain, m.createResource(domainIri));
-        m.add(p, RDFS.range, m.createResource(rangeIri));
-        m.add(p, RDFS.label, localName(propIri));
-    }
-
-    private static String localName(String iri) {
-        int i = Math.max(iri.lastIndexOf('/'), iri.lastIndexOf('#'));
-        return i >= 0 ? iri.substring(i + 1) : iri;
     }
 }

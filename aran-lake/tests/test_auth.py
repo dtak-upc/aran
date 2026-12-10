@@ -19,17 +19,15 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from aran_lake.auth.bearer import CallerIdentity, require_bearer
-from aran_lake.config import Profile, Settings
+from aran_lake.config import Profile, Settings, get_settings
 
 
 def _mini_app_with(settings: Settings) -> FastAPI:
     """Build a tiny FastAPI app whose only route requires the bearer."""
     from fastapi import Depends
 
-    from aran_lake.auth.bearer import _settings_dep
-
     app = FastAPI()
-    app.dependency_overrides[_settings_dep] = lambda: settings
+    app.dependency_overrides[get_settings] = lambda: settings
 
     @app.get("/whoami")
     def whoami(caller: CallerIdentity = Depends(require_bearer)) -> dict:  # noqa: B008

@@ -208,22 +208,6 @@ class BootstrapEngineTest {
         }
 
         @Test
-        @DisplayName("empty root array returns empty model")
-        void empty_root_array_returns_empty_model() throws IOException {
-            byte[] json = "[]".getBytes(StandardCharsets.UTF_8);
-            Model m = engine.bootstrap(DATASET_ID, DS_NAME, SNAPSHOT_ID, json);
-            assertThat(m.isEmpty()).isTrue();
-        }
-
-        @Test
-        @DisplayName("root primitive (string) returns empty model — no schema to extract")
-        void root_primitive_returns_empty_model() throws IOException {
-            byte[] json = "\"just a string\"".getBytes(StandardCharsets.UTF_8);
-            Model m = engine.bootstrap(DATASET_ID, DS_NAME, SNAPSHOT_ID, json);
-            assertThat(m.isEmpty()).isTrue();
-        }
-
-        @Test
         @DisplayName("sourceRef wrapper is attached to each leaf property")
         void source_ref_on_leaf_properties() throws IOException {
             byte[] json = "{\"title\":\"Aran\",\"year\":2024}".getBytes(StandardCharsets.UTF_8);

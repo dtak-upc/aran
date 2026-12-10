@@ -1,7 +1,6 @@
 ---
 title: 'Your first OQL query'
 sidebar_label: 'Tutorial'
-sidebar_position: 1
 description: 'Write a projection, then a path join, then a filtered join, against the walkthrough''s integrated schema.'
 # Diátaxis mode: tutorial
 ---
@@ -13,15 +12,15 @@ guessing at it.
 ## Before you start
 
 You need an integrated schema with something in it. The
-[full walkthrough](../getting-started/walkthrough.md) builds exactly the one used
+[full walkthrough](../start-here/walkthrough.md) builds exactly the one used
 here: two paper sources unioned into `IPaper`, researchers in `Int_researchers`
 (named after the source class, because only the join created it), and a
 `hasAuthor` join between them.
 
-Open the **Workbench** at the `/oql` route.
+Open the **Query workbench** at the `/oql` route.
 
-:::tip Read the class names off the catalog
-The panel beside the editor lists the integrated classes that actually exist.
+:::tip[Read the class names off the catalog]
+The **Schema** panel beside the editor lists the integrated classes that actually exist.
 Class names come from **alignment labels**. A class reached only through a
 join is auto-named `Int_<sourceClass>`. If yours are not `IPaper` and
 `Int_researchers`, substitute what the catalog shows.
@@ -159,7 +158,7 @@ HAVING COUNT(*) > 2
 The result lists institutions whose researchers appear on more than two
 paper–author rows, counted across both paper sources.
 
-:::warning `HAVING` takes `AND` only
+:::warning[`HAVING` takes `AND` only]
 `WHERE` accepts `OR` between `AND` groups. `HAVING` joins its predicates with
 `AND` only.
 :::
@@ -178,8 +177,8 @@ paper–author rows, counted across both paper sources.
 
 ## When OQL is not enough
 
-`COUNT(DISTINCT …)`, `CASE`, `LIKE`, subqueries and parenthesised boolean logic
-are outside the language by design. [SQL mode](./sql-fallback.md) queries the
+`COUNT(DISTINCT …)`, `CASE`, `LIKE` and subqueries are outside the language by
+design. [SQL mode](./sql-fallback.md) queries the
 underlying views directly when you need them.
 
 ## Next

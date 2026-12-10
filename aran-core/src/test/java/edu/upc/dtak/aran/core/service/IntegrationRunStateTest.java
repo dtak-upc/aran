@@ -52,7 +52,7 @@ class IntegrationRunStateTest {
         assertThat(repo.acceptedPendingMappings(tenant, model.id())).extracting(ModelMapping::id)
                 .containsExactly(m.id());
 
-        IntegrationRun run = repo.startRun(tenant, model.id(), IntegrationRunMode.REBUILD, null, null);
+        IntegrationRun run = repo.startRun(tenant, model.id(), IntegrationRunMode.REBUILD, null, null, null);
         UUID versionId = UUID.randomUUID();
         repo.markMappingsApplied(tenant, run.id(), versionId, List.of(m.id()));
 
@@ -70,12 +70,12 @@ class IntegrationRunStateTest {
         ModelMapping m = repo.addMapping(tenant, mapping(model.id()));
         repo.upsertMappingApplicationPending(tenant, model.id(), m.id());
 
-        IntegrationRun run1 = repo.startRun(tenant, model.id(), IntegrationRunMode.REBUILD, null, null);
+        IntegrationRun run1 = repo.startRun(tenant, model.id(), IntegrationRunMode.REBUILD, null, null, null);
         repo.markMappingsDeferred(tenant, run1.id(), List.of(m.id()), "domains not integrated");
         assertThat(repo.acceptedDeferredMappings(tenant, model.id())).extracting(ModelMapping::id)
                 .containsExactly(m.id());
 
-        IntegrationRun run2 = repo.startRun(tenant, model.id(), IntegrationRunMode.INCREMENTAL, null, null);
+        IntegrationRun run2 = repo.startRun(tenant, model.id(), IntegrationRunMode.INCREMENTAL, null, null, null);
         UUID versionId = UUID.randomUUID();
         repo.markMappingsApplied(tenant, run2.id(), versionId, List.of(m.id()));
 
@@ -88,7 +88,7 @@ class IntegrationRunStateTest {
     @DisplayName("latestPromotedRun and active_integration_run_id reflect promotion")
     void promotion_is_reflected() {
         IntegrationModel model = repo.getOrCreate(tenant, projectId);
-        IntegrationRun run = repo.startRun(tenant, model.id(), IntegrationRunMode.REBUILD, null, null);
+        IntegrationRun run = repo.startRun(tenant, model.id(), IntegrationRunMode.REBUILD, null, null, null);
         assertThat(repo.latestPromotedRun(tenant, model.id())).isEmpty();
 
         UUID draftVersion = UUID.randomUUID();
@@ -117,7 +117,7 @@ class IntegrationRunStateTest {
     @DisplayName("removing a source under a promoted baseline sets rebuildRequired")
     void remove_source_under_baseline_sets_rebuild_required() {
         IntegrationModel model = repo.getOrCreate(tenant, projectId);
-        IntegrationRun run = repo.startRun(tenant, model.id(), IntegrationRunMode.REBUILD, null, null);
+        IntegrationRun run = repo.startRun(tenant, model.id(), IntegrationRunMode.REBUILD, null, null, null);
         repo.markRunPromoted(tenant, run.id(), UUID.randomUUID());
         repo.setActiveIntegrationRun(tenant, model.id(), run.id());
 
@@ -132,11 +132,11 @@ class IntegrationRunStateTest {
         IntegrationModel model = repo.getOrCreate(tenant, projectId);
         ModelMapping m = service().addMapping(tenant, projectId, MappingKinds.CLASS,
                 "http://ex/A", "http://ex/B", "Paper", actor, null);
-        IntegrationRun run = repo.startRun(tenant, model.id(), IntegrationRunMode.REBUILD, null, null);
+        IntegrationRun run = repo.startRun(tenant, model.id(), IntegrationRunMode.REBUILD, null, null, null);
         repo.markMappingsApplied(tenant, run.id(), UUID.randomUUID(), List.of(m.id()));
 
         assertThat(repo.getOrCreate(tenant, projectId).rebuildRequired()).isFalse();
-        service().setMappingStatus(tenant, projectId, m.id(), ModelMapping.REJECTED);
+        service().reviewMapping(tenant, projectId, m.id(), ModelMapping.REJECTED, null, null);
         assertThat(repo.getOrCreate(tenant, projectId).rebuildRequired()).isTrue();
     }
 
@@ -154,7 +154,7 @@ class IntegrationRunStateTest {
         // An APPLIED mapping: deleting it forces a rebuild.
         ModelMapping applied = service().addMapping(tenant, projectId, MappingKinds.DATATYPE,
                 "http://ex/A#t", "http://ex/B#t", "title", actor, null);
-        IntegrationRun run = repo.startRun(tenant, model.id(), IntegrationRunMode.REBUILD, null, null);
+        IntegrationRun run = repo.startRun(tenant, model.id(), IntegrationRunMode.REBUILD, null, null, null);
         repo.markMappingsApplied(tenant, run.id(), UUID.randomUUID(), List.of(applied.id()));
         service().deleteMapping(tenant, projectId, applied.id());
         assertThat(repo.getOrCreate(tenant, projectId).rebuildRequired()).isTrue();
@@ -164,7 +164,7 @@ class IntegrationRunStateTest {
     @DisplayName("incrementalIntegrateToDraft is rejected when rebuildRequired is set")
     void incremental_rejected_when_rebuild_required() {
         IntegrationModel model = repo.getOrCreate(tenant, projectId);
-        repo.setRebuildRequired(tenant, model.id(), true);
+        repo.recordModelChange(tenant, model.id(), true);
 
         org.assertj.core.api.Assertions.assertThatThrownBy(() ->
                 service().incrementalIntegrateToDraft(tenant, projectId, UUID.randomUUID(), actor))

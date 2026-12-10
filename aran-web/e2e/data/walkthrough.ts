@@ -20,7 +20,7 @@ import { fileURLToPath } from 'node:url';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 
-export const WALKTHROUGH_PATH = path.join(REPO, 'docs-site/docs/getting-started/walkthrough.md');
+export const WALKTHROUGH_PATH = path.join(REPO, 'docs-site/docs/start-here/walkthrough.md');
 export const SEMINAR_DIR = path.join(REPO, 'demo/seminar');
 
 export function seminarPath(file: string): string {

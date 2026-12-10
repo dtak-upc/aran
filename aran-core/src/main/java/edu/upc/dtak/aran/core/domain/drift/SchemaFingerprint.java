@@ -1,8 +1,6 @@
 package edu.upc.dtak.aran.core.domain.drift;
 
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
+import edu.upc.dtak.aran.core.util.Sha256;
 import java.util.Comparator;
 import java.util.List;
 import org.jspecify.annotations.NullMarked;
@@ -91,18 +89,7 @@ public record SchemaFingerprint(String datasetId, List<ClassShape> classes) {
      * common no-drift case costs one string comparison instead of a full diff.
      */
     public String hash() {
-        try {
-            byte[] digest = MessageDigest.getInstance("SHA-256")
-                    .digest(canonical().getBytes(StandardCharsets.UTF_8));
-            StringBuilder hex = new StringBuilder(64);
-            for (byte b : digest) {
-                hex.append(Character.forDigit((b >> 4) & 0xF, 16)).append(Character.forDigit(b & 0xF, 16));
-            }
-            return hex.toString();
-        } catch (NoSuchAlgorithmException e) {
-            // SHA-256 is mandated by the JLS for every conforming JRE.
-            throw new IllegalStateException("SHA-256 unavailable", e);
-        }
+        return Sha256.hex(canonical());
     }
 
     /** Total properties across all classes — the headline number for "this source has N columns". */

@@ -11,7 +11,6 @@ import lombok.AllArgsConstructor;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
-import org.hibernate.annotations.Filter;
 
 /**
  * JPA entity for a model-owned denial/validation constraint — counterpart of
@@ -19,12 +18,11 @@ import org.hibernate.annotations.Filter;
  */
 @Entity
 @Table(name = "model_constraint")
-@Filter(name = "tenantFilter", condition = "tenant_id = :tenantId")
 @Getter
 @Setter
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
 @AllArgsConstructor
-public class ModelConstraintEntity {
+public class ModelConstraintEntity implements TenantOwned {
 
     @Id
     @Column(nullable = false, updatable = false)

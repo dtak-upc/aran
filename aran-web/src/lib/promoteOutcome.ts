@@ -1,4 +1,4 @@
-import { errorDetail, errorMessage } from './errors'
+import { errorCodeOf, errorDetail, errorMessage, mayStillBeRunning } from './errors'
 
 /**
  * What a promote that did not answer "done" actually amounts to (J4-F11, review of UA2).
@@ -24,8 +24,7 @@ export type PromoteOutcome =
 
 /** Whether the model must be re-read before a failed promote can be described. */
 export function promoteNeedsRecheck(err: unknown): boolean {
-  const e = err as { mayStillBeRunning?: boolean; errorCode?: string | null } | null
-  return e?.mayStillBeRunning === true || e?.errorCode === 'NOT_A_DRAFT'
+  return mayStillBeRunning(err) || errorCodeOf(err) === 'NOT_A_DRAFT'
 }
 
 export function describePromoteFailure(
@@ -34,11 +33,10 @@ export function describePromoteFailure(
   activeRunIdNow: string | null | undefined,
 ): PromoteOutcome {
   if (activeRunIdNow === runId) return { kind: 'landed' }
-  const e = err as { mayStillBeRunning?: boolean; errorCode?: string | null } | null
-  if (e?.mayStillBeRunning === true) {
+  if (mayStillBeRunning(err)) {
     return { kind: 'pending', message: errorMessage(err) }
   }
-  if (e?.errorCode === 'NOT_A_DRAFT' && activeRunIdNow === undefined) {
+  if (errorCodeOf(err) === 'NOT_A_DRAFT' && activeRunIdNow === undefined) {
     // The server's sentence already says the run is no longer a draft, and most often why; with
     // no model read there is nothing to add but the way to find out.
     return {

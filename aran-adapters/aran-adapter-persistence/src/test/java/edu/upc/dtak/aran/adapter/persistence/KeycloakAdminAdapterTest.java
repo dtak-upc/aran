@@ -3,6 +3,7 @@ package edu.upc.dtak.aran.adapter.persistence;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
 import edu.upc.dtak.aran.core.domain.IdentityProviderPort;
+import edu.upc.dtak.aran.core.service.DependencyUnavailableException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -159,16 +160,53 @@ class KeycloakAdminAdapterTest {
         }
 
         @Test
-        @DisplayName("an unreachable Keycloak aborts rather than degrading")
-        void unreachableAborts() {
+        @DisplayName("an unreachable Keycloak aborts rather than degrading, as the sign-in service being unavailable")
+        void unreachableAborts() throws IOException {
             // User creation is transactional; a provider that cannot be reached must fail the
             // caller's operation, never let it continue and commit half of it.
-            var unreachable = new KeycloakAdminAdapter("http://127.0.0.1:9", "aran", "id",
+            int closedPort;
+            try (var socket = new java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress())) {
+                closedPort = socket.getLocalPort();
+            }
+            var unreachable = new KeycloakAdminAdapter("http://127.0.0.1:" + closedPort, "aran", "id",
                     "secret", new ObjectMapper(), HttpClient.newHttpClient());
 
             assertThatThrownBy(() -> unreachable.createUser("a", "a@b.c", "A"))
-                    .isInstanceOf(IdentityProviderPort.IdentityProviderException.class)
-                    .hasMessageContaining("could not reach Keycloak");
+                    .isInstanceOf(DependencyUnavailableException.class)
+                    .hasMessageContaining("could not reach Keycloak")
+                    .extracting(e -> ((DependencyUnavailableException) e).component())
+                    .isEqualTo(DependencyUnavailableException.Component.IDENTITY_PROVIDER);
+        }
+
+        @Test
+        @DisplayName("a request the HTTP client refuses to send is the port's own error, not an outage and not a raw exception")
+        @SuppressWarnings("unchecked")
+        void unsendableRequestIsAnIdentityProviderError() throws Exception {
+            HttpClient client = org.mockito.Mockito.mock(HttpClient.class);
+            java.net.http.HttpResponse<String> token = org.mockito.Mockito.mock(java.net.http.HttpResponse.class);
+            org.mockito.Mockito.when(token.statusCode()).thenReturn(200);
+            org.mockito.Mockito.when(token.body()).thenReturn("{\"access_token\":\"t\",\"expires_in\":300}");
+            org.mockito.Mockito.when(client.send(org.mockito.ArgumentMatchers.any(),
+                            org.mockito.ArgumentMatchers.<java.net.http.HttpResponse.BodyHandler<String>>any()))
+                    .thenReturn(token)
+                    .thenThrow(new IllegalStateException("client closed"));
+            var adapter = new KeycloakAdminAdapter(baseUrl, "aran", "id", "secret", new ObjectMapper(), client);
+
+            assertThatThrownBy(() -> adapter.disableUser("subject-1"))
+                    .isInstanceOf(IdentityProviderPort.IdentityProviderException.class);
+        }
+
+        @Test
+        @DisplayName("an admin call to a Keycloak that stopped after the token was fetched is the same unavailability")
+        void unreachableAfterTokenAborts() {
+            var adapter = new KeycloakAdminAdapter(baseUrl, "aran", "id", "secret",
+                    new ObjectMapper(), HttpClient.newHttpClient());
+            adapter.setTemporaryPassword("subject-1", "pw");
+            server.stop(0);
+
+            assertThatThrownBy(() -> adapter.disableUser("subject-1"))
+                    .isInstanceOf(DependencyUnavailableException.class)
+                    .hasMessageContaining("could not reach Keycloak to disable user");
         }
     }
 

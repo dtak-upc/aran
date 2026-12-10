@@ -28,9 +28,7 @@ final class StubProductRepository implements DataProductRepository {
 
     @Override
     public List<DataProduct> findAll(TenantContext tenant) {
-        return products.stream()
-                .filter(p -> p.tenantId().toString().equals(tenant.value()))
-                .toList();
+        throw new UnsupportedOperationException("the products schema is one project's");
     }
 
     @Override
@@ -45,7 +43,9 @@ final class StubProductRepository implements DataProductRepository {
 
     @Override
     public List<DataProduct> findByProject(TenantContext tenant, UUID projectId) {
-        throw new UnsupportedOperationException("the products schema is tenant-wide");
+        return products.stream()
+                .filter(p -> p.tenantId().toString().equals(tenant.value()) && p.projectId().equals(projectId))
+                .toList();
     }
 
     @Override
@@ -55,6 +55,11 @@ final class StubProductRepository implements DataProductRepository {
 
     @Override
     public void delete(TenantContext tenant, UUID productId) {
+        throw new UnsupportedOperationException("the query engine does not write the registry");
+    }
+
+    @Override
+    public java.util.List<java.util.UUID> tenantsWithVirtualProducts() {
         throw new UnsupportedOperationException("the query engine does not write the registry");
     }
 

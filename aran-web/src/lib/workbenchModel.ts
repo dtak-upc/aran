@@ -1,27 +1,35 @@
-import { QueryCatalog, CatalogClass } from '../services/types';
+import { QueryCatalog, CatalogClass, type CubeEdgeTier } from '../services/types';
+import { catalogProperties } from './catalogClass';
+
+/**
+ * How the builder writes and checks a literal for a column (UI Tier B3, §4.3 S8): from the type the
+ * `int_` view hands the column back as (W-B4's `sqlType`). `unknown` is honest — no type was
+ * recorded — and offers only the comparisons every type supports.
+ */
+export type FieldType = 'string' | 'integer' | 'decimal' | 'boolean' | 'date' | 'datetime' | 'unknown';
 
 export interface WorkbenchField {
   name: string;
-  type: string;
-  key: boolean;
+  type: FieldType;
+  /** The engine's type name, for display; null when none was recorded. */
+  sqlType: string | null;
+}
+
+/** The builder's type for an engine type name (`ResultColumn.typeName`'s vocabulary). */
+export function builderType(sqlType: string | null | undefined): FieldType {
+  const t = (sqlType ?? '').toUpperCase();
+  if (!t) return 'unknown';
+  if (/^(VARCHAR|CHAR|TEXT|STRING)/.test(t)) return 'string';
+  if (/^(TINYINT|SMALLINT|INTEGER|INT|BIGINT|HUGEINT|UTINYINT|USMALLINT|UINTEGER|UBIGINT)\b/.test(t)) return 'integer';
+  if (/^(DECIMAL|NUMERIC|DOUBLE|FLOAT|REAL)/.test(t)) return 'decimal';
+  if (t === 'BOOLEAN') return 'boolean';
+  if (t === 'DATE') return 'date';
+  if (t.startsWith('TIMESTAMP')) return 'datetime';
+  return 'unknown';
 }
 
 export interface WorkbenchClass extends CatalogClass {
   fields: WorkbenchField[];
-}
-
-export interface OqlParseResult {
-  classes: Record<string, boolean>;
-  fields: Record<string, boolean>;
-  edges: Record<string, boolean>;
-}
-
-export interface Suggestion {
-  label: string;
-  kind: string;
-  detail: string;
-  replace: number;
-  insert: string;
 }
 
 export interface Predicate {
@@ -58,6 +66,8 @@ export interface HavingClause {
 }
 
 export interface BuildState {
+  /** The class the FROM path starts at; hops in `joins` grow the path from it, in order. */
+  from?: string;
   classes: Record<string, boolean>;
   fields: Record<string, boolean>;
   joins: MappedEdge[];
@@ -74,13 +84,8 @@ export interface MappedEdge {
   name: string;
   from: string;
   to: string;
-  leftCol: string;
-  rightCol: string;
-  card?: string;
   _key?: string;
 }
-
-const KEYWORDS = ['SELECT', 'DISTINCT', 'FROM', 'WHERE', 'LIMIT', 'AND', 'OR', 'ORDER BY', 'GROUP BY', 'HAVING', 'COUNT', 'SUM', 'AVG', 'MIN', 'MAX'];
 
 // Map QueryCatalog to unified classes and edges arrays for the UI
 export function getCatalogData(catalog: QueryCatalog | null) {
@@ -89,47 +94,19 @@ export function getCatalogData(catalog: QueryCatalog | null) {
   }
   const classByName: Record<string, WorkbenchClass> = {};
   const classes: WorkbenchClass[] = catalog.classes.map(c => {
-    // Derive a flat fields list from the union of global columns across all sources.
-    const seen = new Set<string>();
-    const fields: WorkbenchField[] = [];
-    c.sources.forEach(sv => {
-      sv.columns.forEach(col => {
-        if (!seen.has(col.globalName)) {
-          seen.add(col.globalName);
-          fields.push({ name: col.globalName, type: 'string', key: col.globalName === 'id' });
-        }
-      });
-    });
+    // Typed from W-B4's `sqlType` — the class-wide type, the same for every source of the class.
+    // No key glyph: nothing in the catalog is verified unique (audit §4.3 S7).
+    const fields: WorkbenchField[] = catalogProperties(c)
+      .map(p => ({ name: p.name, type: builderType(p.sqlType), sqlType: p.sqlType }));
     return { ...c, fields };
   });
   classes.forEach(c => classByName[c.name] = c);
 
-  const edges: MappedEdge[] = [];
-  // Removed duplicate: classes already built above
-  catalog.objectProperties.forEach(op => {
-    edges.push({
-      name: op.name,
-      from: op.domainClass,
-      to: op.rangeClass,
-      leftCol: op.name, // Mocked leftCol/rightCol for object properties if not strictly known, but we only use them for joins anyway
-      rightCol: 'id',
-      card: 'n..1'
-    });
-  });
-  catalog.joinProperties.forEach(jp => {
-    edges.push({
-      name: jp.name,
-      from: jp.leftClass,
-      to: jp.rightClass,
-      leftCol: jp.leftCol,
-      rightCol: jp.rightCol,
-      card: 'n..1'
-    });
-  });
-
-  // Assign _key to edges
-  edges.forEach((e, i) => {
-    e._key = edgeKey(e, i);
+  // Join properties only: an object property is not joinable in OQL, and a path over one would be
+  // a path nobody can run. The schema list keeps showing them, from the catalog.
+  const edges: MappedEdge[] = catalog.joinProperties.map((jp, i) => {
+    const e: MappedEdge = { name: jp.name, from: jp.leftClass, to: jp.rightClass };
+    return { ...e, _key: edgeKey(e, i) };
   });
 
   return { classes, edges, classByName };
@@ -137,105 +114,6 @@ export function getCatalogData(catalog: QueryCatalog | null) {
 
 export function edgeKey(e: MappedEdge, i: number) {
   return `${e.from}.${e.name}.${e.to}#${i}`;
-}
-
-export function parseQuery(text: string, catalog: QueryCatalog | null): OqlParseResult {
-  const refClasses: Record<string, boolean> = {};
-  const refFields: Record<string, boolean> = {};
-  const refEdges: Record<string, boolean> = {};
-  if (!text || !catalog) return { classes: refClasses, fields: refFields, edges: refEdges };
-
-  const { classByName, edges } = getCatalogData(catalog);
-
-  // Class.field references
-  const fieldRe = /\b([A-Z][A-Za-z0-9_]*)\.([a-zA-Z_][A-Za-z0-9_]*|\*)/g;
-  let m;
-  while ((m = fieldRe.exec(text)) !== null) {
-    const cls = m[1], fld = m[2];
-    if (classByName[cls]) {
-      refClasses[cls] = true;
-      if (fld !== '*') refFields[`${cls}.${fld}`] = true;
-    }
-  }
-
-  // Bare class references
-  catalog.classes.forEach(c => {
-    const re = new RegExp(`\\b${c.name}\\b`);
-    if (re.test(text)) refClasses[c.name] = true;
-  });
-
-  // Relationship hops
-  const hopRe = /([A-Z][A-Za-z0-9_]*)\s*(?:<-\[|-\[)\s*([a-zA-Z_][A-Za-z0-9_]*)\s*\]?(?:->|-)?\s*([A-Z][A-Za-z0-9_]*)?/g;
-  while ((m = hopRe.exec(text)) !== null) {
-    const a = m[1], prop = m[2], b = m[3];
-    edges.forEach((e, i) => {
-      if (e.name !== prop) return;
-      const pair = [e.from, e.to];
-      if ((pair.includes(a)) && (!b || pair.includes(b))) {
-        refEdges[edgeKey(e, i)] = true;
-      }
-    });
-  }
-  return { classes: refClasses, fields: refFields, edges: refEdges };
-}
-
-export function suggest(text: string, caret: number, catalog: QueryCatalog | null): Suggestion[] {
-  if (!catalog) return [];
-  const { classes, edges, classByName } = getCatalogData(catalog);
-  
-  const before = text.slice(0, caret);
-  const sugg: Suggestion[] = [];
-
-  const dotMatch = before.match(/([A-Z][A-Za-z0-9_]*)\.([a-zA-Z_][A-Za-z0-9_]*)?$/);
-  if (dotMatch && classByName[dotMatch[1]]) {
-    const cls = classByName[dotMatch[1]];
-    const frag = (dotMatch[2] || '').toLowerCase();
-    // `*` last and only before a name is being typed: it is the rarest pick, and as the first item
-    // it was what Tab or Enter inserted by default (J5-F3).
-    const items = cls.fields
-      .map(f => ({ name: f.name, type: f.key ? 'key' : 'field', detail: f.type }))
-      .filter(it => it.name.toLowerCase().indexOf(frag) === 0)
-      .concat(frag === '' ? [{ name: '*', type: 'all', detail: 'all properties' }] : []);
-    return items
-      .map(it => ({ label: it.name, kind: it.type, detail: it.detail, replace: frag.length, insert: it.name === '*' ? '*' : ident(it.name) }));
-  }
-
-  const relMatch = before.match(/([A-Z][A-Za-z0-9_]*)\s*<?-\[\s*([a-zA-Z_]*)$/);
-  if (relMatch && classByName[relMatch[1]]) {
-    const rfrag = (relMatch[2] || '').toLowerCase();
-    const rels: { name: string, to: string, dir: string }[] = [];
-    edges.forEach(e => {
-      if (e.from === relMatch[1]) rels.push({ name: e.name, to: e.to, dir: '->' });
-      if (e.to === relMatch[1]) rels.push({ name: e.name, to: e.from, dir: '<-' });
-    });
-    return rels
-      .filter(r => r.name.toLowerCase().indexOf(rfrag) === 0)
-      .map(r => ({ label: r.name, kind: 'relation', detail: r.dir + ' ' + r.to, replace: rfrag.length, insert: ident(r.name) }));
-  }
-
-  const wordMatch = before.match(/([A-Za-z_][A-Za-z0-9_]*)$/);
-  const word = wordMatch ? wordMatch[1] : '';
-  const wl = word.toLowerCase();
-
-  KEYWORDS.forEach(k => {
-    if (k.toLowerCase().indexOf(wl) === 0 && wl.length > 0) {
-      sugg.push({ label: k, kind: 'keyword', detail: 'keyword', replace: word.length, insert: k + ' ' });
-    }
-  });
-
-  classes.forEach(c => {
-    if (c.name.toLowerCase().indexOf(wl) === 0) {
-      sugg.push({ label: c.name, kind: 'class', detail: c.fields.length + ' props', replace: word.length, insert: ident(c.name) });
-    }
-  });
-
-  if (sugg.length === 0 && wl.length === 0) {
-    classes.forEach(c => {
-      sugg.push({ label: c.name, kind: 'class', detail: c.fields.length + ' props', replace: 0, insert: ident(c.name) });
-    });
-  }
-
-  return sugg;
 }
 
 const BARE_IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -276,7 +154,7 @@ export interface AggregateOutput {
 export function aggregateOutputs(state: BuildState): AggregateOutput[] {
   const taken = new Set<string>();
   for (const k of Object.keys(state.fields || {})) {
-    if (!(state.aggregates || {})[k]) taken.add(k.split('.')[1]);
+    if (!(state.aggregates || {})[k]) taken.add(splitKey(k)[1]);
   }
   const unique = (base: string) => {
     let alias = base;
@@ -289,7 +167,7 @@ export function aggregateOutputs(state: BuildState): AggregateOutput[] {
     for (const fk of Object.keys(state.fields || {}).filter(k => k.startsWith(cls + '.'))) {
       const fn = (state.aggregates || {})[fk];
       if (!fn) continue;
-      const base = `${fn.toLowerCase()}_${fk.split('.')[1]}`.replace(/[^A-Za-z0-9_]/g, '_');
+      const base = `${fn.toLowerCase()}_${splitKey(fk)[1]}`.replace(/[^A-Za-z0-9_]/g, '_');
       out.push({ fn, field: fk, alias: unique(base) });
     }
   }
@@ -302,58 +180,11 @@ function aggregates(state: BuildState): boolean {
 }
 
 /**
- * The completion list's state. `moved` records that the user moved the highlight — the only
- * condition under which Enter accepts, so an Enter typed to end a line is a newline (J5-F3).
+ * The OQL the builder writes for `state`. No LIMIT is written (§4.3 S8): the server pages every
+ * result at 1,000 rows, and a LIMIT the builder appended silently capped every export and data
+ * product built from its text at 100 rows (inventory #1, J5-F14).
  */
-export interface CompletionState {
-  open: boolean;
-  items: Suggestion[];
-  idx: number;
-  moved: boolean;
-}
-
-export const CLOSED_COMPLETION: CompletionState = { open: false, items: [], idx: 0, moved: false };
-
-/**
- * The list after an edit, computed from THAT edit's text and caret.
- *
- * It used to be computed a tick later from the previous render's text, so typing `IPaper` then
- * Enter accepted a suggestion for `IPape` and wrote `IIPaper`, and `-[` offered classes because
- * the list was built before the `[` landed (J5-F3). Opens by itself only after `Class.` or `-[`;
- * otherwise it only narrows a list already open, and closes at whitespace.
- */
-export function completeOnInput(
-  prev: CompletionState, value: string, caret: number, catalog: QueryCatalog | null,
-): CompletionState {
-  const before = value.slice(0, caret);
-  const trigger = /[A-Za-z0-9_"]\.$/.test(before) || /-\[\s*$/.test(before);
-  if (!trigger && (!prev.open || /\s$/.test(before))) return CLOSED_COMPLETION;
-  const items = suggest(value, caret, catalog);
-  return items.length > 0 ? { open: true, items, idx: 0, moved: false } : CLOSED_COMPLETION;
-}
-
-/** An explicit request (Ctrl+Space) opens the list in any context. */
-export function completeOnRequest(value: string, caret: number, catalog: QueryCatalog | null): CompletionState {
-  const items = suggest(value, caret, catalog);
-  return items.length > 0 ? { open: true, items, idx: 0, moved: false } : CLOSED_COMPLETION;
-}
-
-/** What a key does to an open list; `pass` lets the key reach the text as typed. */
-export function completionKey(
-  state: CompletionState, key: string,
-): 'next' | 'prev' | 'accept' | 'close' | 'pass' {
-  if (!state.open) return 'pass';
-  switch (key) {
-    case 'ArrowDown': return 'next';
-    case 'ArrowUp': return 'prev';
-    case 'Tab': return 'accept';
-    case 'Enter': return state.moved ? 'accept' : 'close';
-    case 'Escape': return 'close';
-    default: return 'pass';
-  }
-}
-
-export function buildOql(state: BuildState, limit = 100): string {
+export function buildOql(state: BuildState): string {
   const classes = Object.keys(state.classes || {});
   const fields = state.fields || {};
   const joins = state.joins || [];
@@ -377,7 +208,7 @@ export function buildOql(state: BuildState, limit = 100): string {
       if (!hasAgg) selParts.push(`${ident(cn)}.*`);
     } else {
       picked.forEach(p => {
-        const [pc, pf] = p.split('.');
+        const [pc, pf] = splitKey(p);
         const fn = (state.aggregates || {})[p];
         if (fn) {
           selParts.push(`${fn}(${ref(pc, pf)}) AS ${ident(aliasOf.get(p) as string)}`);
@@ -393,15 +224,13 @@ export function buildOql(state: BuildState, limit = 100): string {
     selParts.push(`COUNT(*) AS ${ident(countAll ? countAll.alias : COUNT_ALL_ALIAS)}`);
   }
 
-  // Build FROM with topologically-sorted join chain
   let fromStr: string;
   if (joins.length === 0) {
     fromStr = classes.map(ident).join(', ');
   } else {
-    const chain = sortJoinChain(joins);
-    const anchor = chain[0].from;
-    fromStr = ident(anchor);
-    chain.forEach(j => { fromStr += ` -[${ident(j.name)}]-> ${ident(j.to)}`; });
+    const path = orderedPath(state.from, joins);
+    fromStr = ident(path.anchor);
+    path.hops.forEach(j => { fromStr += ` -[${ident(j.name)}]-> ${ident(j.to)}`; });
   }
 
   const lines = [];
@@ -428,8 +257,83 @@ export function buildOql(state: BuildState, limit = 100): string {
     lines.push('ORDER BY ' + orders.map(o => `${o.alias ? ident(o.alias) : ref(o.cls, o.field)} ${o.dir}`).join(', '));
   }
 
-  lines.push('LIMIT ' + limit);
   return lines.join('\n');
+}
+
+/** `Class.field` back into its two names — a field name may itself hold a dot. */
+function splitKey(fk: string): [string, string] {
+  const i = fk.indexOf('.');
+  return [fk.slice(0, i), fk.slice(i + 1)];
+}
+
+/**
+ * The FROM path as written: the anchor, then each hop in the order it was added, when every hop
+ * leaves a class already in the path (the builder only offers such hops). A state that does not
+ * read that way — an older, unanchored one — falls back to the chain order.
+ */
+function orderedPath(from: string | undefined, joins: MappedEdge[]): { anchor: string; hops: MappedEdge[] } {
+  if (from) {
+    const inPath = new Set([from]);
+    const ok = joins.every(j => {
+      if (!inPath.has(j.from)) return false;
+      inPath.add(j.to);
+      return true;
+    });
+    if (ok) return { anchor: from, hops: joins };
+  }
+  const chain = sortJoinChain(joins);
+  return { anchor: chain[0].from, hops: chain };
+}
+
+/** One join the builder may add: a join property from a class in the path to one that is not. */
+export interface HopOption {
+  property: string;
+  /** The class already in the path. */
+  from: string;
+  /** The class the hop adds. */
+  to: string;
+  /** The property's trust tier (W-B4): HYPOTHESIS joins can multiply rows. */
+  tier: CubeEdgeTier | null;
+  /** Stable key for the option list and the hop it becomes. */
+  key: string;
+}
+
+/**
+ * The hops the builder may offer next (§4.3 S8, W-B8): every JOIN property with one side in the
+ * path and the other side outside it, in either direction — the planner binds a hop's key against
+ * whichever side is already in the path — never a self-join and never back into the path (OQL
+ * refuses both), and never an object property (the planner indexes join properties only).
+ */
+export function hopOptions(catalog: QueryCatalog | null, path: string[]): HopOption[] {
+  if (!catalog || path.length === 0) return [];
+  const inPath = new Set(path);
+  const out: HopOption[] = [];
+  for (const jp of [...catalog.joinProperties].sort((a, b) => a.name.localeCompare(b.name))) {
+    if (jp.leftClass === jp.rightClass) continue;
+    const leftIn = inPath.has(jp.leftClass);
+    const rightIn = inPath.has(jp.rightClass);
+    if (leftIn === rightIn) continue;
+    const from = leftIn ? jp.leftClass : jp.rightClass;
+    const to = leftIn ? jp.rightClass : jp.leftClass;
+    out.push({ property: jp.name, from, to, tier: jp.tier ?? null, key: `${from}.${jp.name}.${to}` });
+  }
+  return out;
+}
+
+/**
+ * Why the builder cannot offer a join from the path, in words (§4.3 S8: "blocked states explain
+ * themselves"), or null when it can. Object properties are named, since they are what a reader of
+ * the schema expects to join through.
+ */
+export function whyNoHops(catalog: QueryCatalog | null, path: string[]): string | null {
+  if (!catalog || path.length === 0 || hopOptions(catalog, path).length > 0) return null;
+  const inPath = new Set(path);
+  const objectProps = catalog.objectProperties.filter(op => inPath.has(op.domainClass) || inPath.has(op.rangeClass));
+  const selfJoins = catalog.joinProperties.filter(jp => jp.leftClass === jp.rightClass && inPath.has(jp.leftClass));
+  const parts = [`No join property leads from ${path.length === 1 ? path[0] : 'these classes'} to another class — OQL joins through a path of join properties.`];
+  if (objectProps.length > 0) parts.push(`${objectProps.map(o => o.name).join(', ')} ${objectProps.length === 1 ? 'is an object property' : 'are object properties'}, which OQL cannot join through.`);
+  if (selfJoins.length > 0) parts.push(`${selfJoins.map(j => j.name).join(', ')} joins a class to itself, which OQL refuses.`);
+  return parts.join(' ');
 }
 
 /** One column the query outputs, which is all ORDER BY can name (the planner refuses the rest). */
@@ -465,7 +369,7 @@ export function orderOptions(
     }
     for (const fk of picked) {
       if ((state.aggregates || {})[fk]) continue;
-      out.push({ label: fk, cls, field: fk.split('.')[1] });
+      out.push({ label: fk, cls, field: splitKey(fk)[1] });
     }
   }
   for (const a of aggregateOutputs(state)) out.push({ label: a.alias, cls: '', field: '', alias: a.alias });
@@ -484,13 +388,50 @@ export interface HavingOption {
  * no groups — the planner used to drop such a HAVING and return every row under a chip that read
  * "having COUNT(*) > 5", and now refuses it. `COUNT(*)` is offered only when it is selected: the
  * planner refuses a HAVING aggregate the SELECT list does not compute.
+ *
+ * HAVING compares with a number literal, so given the catalog only an aggregate that IS a number is
+ * offered: COUNT, SUM and AVG always, MIN/MAX only over a numeric column. `MIN(Paper.title) > 5`
+ * is VARCHAR against an integer, which DuckDB refuses when the query runs — a builder that writes
+ * it breaks S8's promise of writing only what runs.
  */
-export function havingOptions(state: BuildState): HavingOption[] {
-  return aggregateOutputs(state).map(a => ({
-    label: a.field ? `${a.fn}(${a.field})` : `${a.fn}(*)`,
-    fn: a.fn,
-    field: a.field,
-  }));
+export function havingOptions(
+  state: BuildState,
+  catalogData?: { classByName: Record<string, WorkbenchClass> },
+): HavingOption[] {
+  return aggregateOutputs(state)
+    .filter(a => !catalogData || aggregateIsNumeric(a, catalogData))
+    .map(a => ({
+      label: aggregateLabel(a),
+      fn: a.fn,
+      field: a.field,
+    }));
+}
+
+function aggregateLabel(a: { fn: AggFn; field: string | null }): string {
+  return a.field ? `${a.fn}(${a.field})` : `${a.fn}(*)`;
+}
+
+function aggregateIsNumeric(
+  a: { fn: AggFn; field: string | null },
+  catalogData: { classByName: Record<string, WorkbenchClass> },
+): boolean {
+  if (a.fn !== 'MIN' && a.fn !== 'MAX') return true;
+  if (!a.field) return false;
+  const [cls, name] = splitKey(a.field);
+  return isNumericType(catalogData.classByName[cls]?.fields.find(f => f.name === name)?.type);
+}
+
+/** Whether a property of this type holds a number: what SUM/AVG take and what a numeric keyboard fits. */
+export function isNumericType(type: string | undefined): boolean {
+  return type === 'integer' || type === 'decimal';
+}
+
+/** The SELECT list's aggregates HAVING cannot compare with a number (MIN/MAX of a non-number), as labels. */
+export function nonNumericAggregates(
+  state: BuildState,
+  catalogData: { classByName: Record<string, WorkbenchClass> },
+): string[] {
+  return aggregateOutputs(state).filter(a => !aggregateIsNumeric(a, catalogData)).map(aggregateLabel);
 }
 
 /**
@@ -506,7 +447,7 @@ export function pruneBuild<T extends BuildState>(
   const outputs = orderOptions(state, catalogData);
   const validOrder = (o: OrderClause) => outputs.some(opt =>
     o.alias ? opt.alias === o.alias : (!opt.alias && opt.cls === o.cls && opt.field === o.field));
-  const aggs = havingOptions(state);
+  const aggs = havingOptions(state, catalogData);
   const validHaving = (h: HavingClause) => aggs.some(a => a.fn === h.fn && a.field === h.field);
   return {
     ...state,
@@ -571,7 +512,7 @@ function sortJoinChain(joins: MappedEdge[]): MappedEdge[] {
 }
 
 export function fmtHaving(h: HavingClause): string {
-  const expr = h.field ? `${h.fn}(${ref(h.field.split('.')[0], h.field.split('.')[1])})` : `${h.fn}(*)`;
+  const expr = h.field ? `${h.fn}(${ref(...splitKey(h.field))})` : `${h.fn}(*)`;
   return `${expr} ${h.op} ${h.value}`;
 }
 
@@ -587,29 +528,59 @@ const NUMERIC = /^-?\d+(\.\d+)?$/;
 export function formatPredicate(f: Predicate): string {
   const lhs = ref(f.cls, f.field);
   if (f.op === 'IS NULL' || f.op === 'IS NOT NULL') return `${lhs} ${f.op}`;
-  const v = f.value == null ? '' : String(f.value).trim();
+  let v = f.value == null ? '' : String(f.value).trim();
+  // A browser's date-time picker writes `2024-03-01T09:30`; the engine reads `2024-03-01 09:30:00`.
+  const dt = f.type === 'datetime' ? DATETIME.exec(v) : null;
+  if (dt) v = `${dt[1]} ${dt[2]}${dt[3] ?? ':00'}`;
   const quoted = `'${v.replace(/'/g, "''")}'`;
   let literal = quoted;
-  if ((f.type === 'decimal' || f.type === 'integer') && NUMERIC.test(v)) literal = v;
+  if (isNumericType(f.type) && NUMERIC.test(v)) literal = v;
   else if (f.type === 'boolean' && /^(true|false)$/i.test(v)) literal = v.toUpperCase();
   return `${lhs} ${f.op} ${literal}`;
 }
 
 // Only operators OqlParser accepts. LIKE, IN and BETWEEN used to be offered here and were
 // refused by the backend on Run — D6 keeps them out of the grammar until v1.1, so the builder
-// must not offer them either.
-export const OPS_BY_TYPE: Record<string, string[]> = {
+// must not offer them either. A text or unknown-typed column gets equality and the null tests
+// only: ordering text by a quoted value is rarely what a builder user means, and an unknown type
+// may refuse a range against a number (`typed-columns-and-costing.md`).
+export const OPS_BY_TYPE: Record<FieldType, string[]> = {
   string:   ['=', '!=', 'IS NULL', 'IS NOT NULL'],
-  date:     ['=', '>', '<', '>=', '<=', 'IS NULL', 'IS NOT NULL'],
-  datetime: ['=', '>', '<', '>=', '<=', 'IS NULL', 'IS NOT NULL'],
+  unknown:  ['=', '!=', 'IS NULL', 'IS NOT NULL'],
+  date:     ['=', '!=', '>', '<', '>=', '<=', 'IS NULL', 'IS NOT NULL'],
+  datetime: ['=', '!=', '>', '<', '>=', '<=', 'IS NULL', 'IS NOT NULL'],
+  integer:  ['=', '!=', '>', '<', '>=', '<=', 'IS NULL', 'IS NOT NULL'],
   decimal:  ['=', '!=', '>', '<', '>=', '<=', 'IS NULL', 'IS NOT NULL'],
   boolean:  ['=', '!=', 'IS NULL', 'IS NOT NULL'],
 };
 
 export function opsForType(type: string): string[] {
-  return OPS_BY_TYPE[type] || ['=', '!='];
+  return OPS_BY_TYPE[type as FieldType] || OPS_BY_TYPE.unknown;
 }
 
-export function valueHints(_className: string, _fieldName: string): string[] {
-  return [];
+const INTEGER = /^-?\d+$/;
+/**
+ * A number Number() reads but OqlParser does not: its lexer reads `.5` as DOT then 5 and `1e3` as
+ * 1 then the word `e3`, and has no unary plus — and a number input accepts all three.
+ */
+const PLAIN_DIGITS = 'Write it in plain digits, like 0.5 or 1000 — OQL reads no leading point, exponent or plus sign.';
+const DATE = /^\d{4}-\d{2}-\d{2}$/;
+const DATETIME = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})(:\d{2})?$/;
+
+/**
+ * Why `value` is not a literal of `type`, in words for the person typing it — or null when it is.
+ * The builder holds such a condition back instead of writing text the server would refuse with
+ * "literal '…' is not a valid BIGINT value"; the editor stays free to send anything (R1).
+ */
+export function literalProblem(type: string, value: string | number | boolean | null): string | null {
+  const v = value == null ? '' : String(value).trim();
+  if (v === '') return 'Give a value.';
+  switch (type) {
+    case 'integer': return INTEGER.test(v) ? null : 'A whole number, like 2024.';
+    case 'decimal': return NUMERIC.test(v) ? null : Number.isFinite(Number(v)) ? PLAIN_DIGITS : 'A number, like 9.5.';
+    case 'boolean': return /^(true|false)$/i.test(v) ? null : 'true or false.';
+    case 'date': return DATE.test(v) ? null : 'A date as yyyy-MM-dd, like 2024-03-01.';
+    case 'datetime': return DATETIME.test(v) ? null : 'A date and time as yyyy-MM-dd HH:mm:ss.';
+    default: return null;
+  }
 }

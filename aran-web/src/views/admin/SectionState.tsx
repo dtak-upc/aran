@@ -1,6 +1,17 @@
 import type React from 'react'
 import { RefreshCw } from 'lucide-react'
-import { formatRefreshed, type ResourceState } from './useAdminResource'
+import { formatAsOf } from '@/lib/format'
+import type { ResourceState } from './useAdminResource'
+
+/** A section's heading and the lede saying what it is for. */
+export function SectionHead({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <header className="admin-section-head">
+      <h1>{title}</h1>
+      <div className="admin-section-lede">{children}</div>
+    </header>
+  )
+}
 
 /**
  * How a section shows the state of its own read — loading, failed, or data with its age.
@@ -44,7 +55,7 @@ export function SectionState<T>({
       {error && (
         <p className="admin-error" role="alert">
           Refreshing {what} failed: {error}. The figures below are from{' '}
-          {refreshedAt ? formatRefreshed(refreshedAt) : 'an earlier read'}.
+          {refreshedAt ? formatAsOf(refreshedAt) : 'an earlier read'}.
         </p>
       )}
       {children(data)}
@@ -52,14 +63,14 @@ export function SectionState<T>({
   )
 }
 
-/** "Refreshed 14:02 UTC · Refresh" — the age of what is on screen, and the way to renew it. */
+/** "Refreshed 14:02 UTC · Refresh" — the age of what is on screen (`formatAsOf`), and the way to renew it. */
 export function RefreshedNote({
   refreshedAt, loading, onRefresh,
 }: { refreshedAt: Date | null; loading: boolean; onRefresh: () => void }) {
   return (
     <p className="admin-refreshed">
       <span role="status">
-        {loading ? 'Refreshing…' : refreshedAt ? `Refreshed ${formatRefreshed(refreshedAt)}` : ''}
+        {loading ? 'Refreshing…' : refreshedAt ? `Refreshed ${formatAsOf(refreshedAt)}` : ''}
       </span>
       <button type="button" className="admin-refresh" onClick={onRefresh} disabled={loading}>
         Refresh

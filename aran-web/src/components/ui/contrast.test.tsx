@@ -1,8 +1,6 @@
-/// <reference types="node" />
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { contrastRatio, over, rgb, skinTokens, type Rgb } from '@/test/contrast'
 
 /**
  * WCAG AA for the small text this package introduced (the owner's standing rule for the UI
@@ -25,37 +23,10 @@ afterEach(() => {
   vi.unstubAllEnvs()
 })
 
-const css = readFileSync(join(process.cwd(), 'src', 'index.css'), 'utf8')
-
-function tokens(block: RegExp): Record<string, string> {
-  const body = css.match(block)?.[1] ?? ''
-  return Object.fromEntries([...body.matchAll(/--([\w-]+):\s*(#[0-9A-Fa-f]{6})\s*;/g)].map((m) => [m[1], m[2]]))
-}
-
 const SKINS: Array<[name: string, palette: Record<string, string>]> = [
-  ['Graphite (dark)', tokens(/:root\s*\{([^}]*)\}/)],
-  ['Field Notes (light)', tokens(/\.light\s*\{([^}]*)\}/)],
+  ['Graphite (dark)', skinTokens(':root')],
+  ['Field Notes (light)', skinTokens('.light')],
 ]
-
-type Rgb = [number, number, number]
-
-const rgb = (hex: string): Rgb => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)) as Rgb
-
-const luminance = ([r, g, b]: Rgb): number => {
-  const lin = (c: number) => {
-    const s = c / 255
-    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4
-  }
-  return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
-}
-
-const ratio = (a: Rgb, b: Rgb): number => {
-  const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x)
-  return (hi + 0.05) / (lo + 0.05)
-}
-
-/** `bg-token/NN` composited over an opaque surface, as the browser paints it. */
-const over = (fg: Rgb, alpha: number, bg: Rgb): Rgb => fg.map((c, i) => c * alpha + bg[i] * (1 - alpha)) as Rgb
 
 /** The class list of the element carrying `data-testid`. */
 function classesOf(html: string, testId: string): string[] {
@@ -103,7 +74,7 @@ describe('small text meets WCAG AA (4.5:1) in both skins', () => {
     const classes = classesOf(html, testId)
     for (const [skin, palette] of SKINS) {
       for (const [fg, bg] of pairs(classes, palette)) {
-        expect(ratio(fg, bg), `${what} in ${skin}`).toBeGreaterThanOrEqual(4.5)
+        expect(contrastRatio(fg, bg), `${what} in ${skin}`).toBeGreaterThanOrEqual(4.5)
       }
     }
   })

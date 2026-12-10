@@ -1,17 +1,24 @@
 package edu.upc.dtak.aran.app.e2e;
 
+import edu.upc.dtak.aran.core.testing.TestProjects;
+import static edu.upc.dtak.aran.app.testsupport.SourceGraphs.align;
+import static edu.upc.dtak.aran.app.testsupport.SourceGraphs.wrapperSqlOf;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import edu.upc.dtak.aran.app.testsupport.SourceGraphs;
 import edu.upc.dtak.aran.core.domain.AuditedActor;
 import edu.upc.dtak.aran.core.domain.DatasetRepository;
 import edu.upc.dtak.aran.core.operator.OperatorRequest;
 import edu.upc.dtak.aran.core.operator.OperatorResult;
+import edu.upc.dtak.aran.core.source.SnapshotFormats;
 import edu.upc.dtak.aran.core.source.SourceConnector;
 import edu.upc.dtak.aran.core.source.SourceDescriptor;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
+import edu.upc.dtak.aran.core.testing.InMemoryGraphStore;
+import edu.upc.dtak.aran.core.testing.RepoRoot;
 import edu.upc.dtak.aran.core.util.Names;
 import edu.upc.dtak.aran.operators.bootstrapping.BootstrapEngine;
 import edu.upc.dtak.aran.operators.bootstrapping.CsvConnector;
@@ -50,7 +57,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 /**
- * The docs walkthrough ({@code docs-site/docs/getting-started/walkthrough.md}) performed
+ * The docs walkthrough ({@code docs-site/docs/start-here/walkthrough.md}) performed
  * in-process: the real connectors bootstrap {@code demo/seminar}'s three files, the real
  * integration operator compiles the page's own alignment tables, the page's own Step 8
  * constraints are enforced, and each of Step 9's queries — read from the page's code blocks —
@@ -69,7 +76,6 @@ import org.junit.jupiter.api.Test;
 @DisplayName("The docs walkthrough, in-process — bootstrap ×3 → compile → constraints → Q1–Q5")
 class WalkthroughEndToEndTest {
 
-    private static final String NS = "http://www.essi.upc.edu/DTIM/NextiaDI/";
     private static final String TENANT = UUID.randomUUID().toString();
     private static final UUID USER = UUID.randomUUID();
     private static final String NULL = "∅";
@@ -92,14 +98,10 @@ class WalkthroughEndToEndTest {
 
     @BeforeAll
     static void readThePage() throws IOException {
-        Path dir = Path.of(System.getProperty("user.dir")).toAbsolutePath();
-        while (dir != null && !Files.exists(dir.resolve("settings.gradle"))) {
-            dir = dir.getParent();
-        }
-        assertThat(dir).as("repository root above " + System.getProperty("user.dir")).isNotNull();
+        Path dir = RepoRoot.find();
         seminar = dir.resolve("demo/seminar");
         page = sections(Files.readString(
-                dir.resolve("docs-site/docs/getting-started/walkthrough.md")));
+                dir.resolve("docs-site/docs/start-here/walkthrough.md")));
     }
 
     // ── the page's queries, pinned to the rows the fixtures produce ────────────
@@ -159,7 +161,7 @@ class WalkthroughEndToEndTest {
         bootstrap("researchers", "researchers.json", new JsonConnector());
 
         // Step 4 — the seeded Semantic Scholar wrapper still says what the page quotes.
-        String unnest = fencedBlocks(section("Step 4: Enroll the datasets and check their wrappers"))
+        String unnest = fencedBlocks(section("Step 4: Enrol the datasets and check their wrappers"))
                 .get(0);
         assertThat(wrapperSqlOf(sourceGraph("semantic"))).contains(unnest);
 
@@ -179,15 +181,15 @@ class WalkthroughEndToEndTest {
                 j.get(3) + "|" + j.get(4) + "|forward", j.get(2)));
 
         // Step 7 — rebuild all three enrolled sources, then promote.
-        OperatorResult compiled = integration.execute(new OperatorRequest(TENANT, USER, "compile",
+        OperatorResult compiled = integration.execute(TestProjects.request(TENANT, USER, "compile",
                 Map.of("sourceDatasetIds", om.writeValueAsString(List.copyOf(datasetIds.values())),
                         "alignments", om.writeValueAsString(alignments),
                         "modelId", UUID.randomUUID().toString())));
         assertThat(compiled.success())
                 .as("compile: %s / %s", compiled.errorCode(), compiled.errorMessage()).isTrue();
-        store.promote(tenant, UUID.fromString(compiled.data().get("draftVersionId")),
+        store.promote(tenant, TestProjects.DEFAULT, UUID.fromString(compiled.data().get("draftVersionId")),
                 new AuditedActor(USER));
-        MappingCatalog catalog = new MappingCatalogOperator(store, null).getCatalog(tenant);
+        MappingCatalog catalog = new MappingCatalogOperator(store, null).getCatalog(tenant, TestProjects.DEFAULT);
 
         String relationship = j.get(4);
         MappingCatalog.JoinProperty edge = catalog.joinProperties().stream()
@@ -240,8 +242,7 @@ class WalkthroughEndToEndTest {
     }
 
     private Model sourceGraph(String name) {
-        return store.query(tenant, "CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <"
-                + BootstrapEngine.sourceGraphUri(datasetIds.get(name)) + "> { ?s ?p ?o } }");
+        return SourceGraphs.sourceGraphOf(store, tenant, UUID.fromString(datasetIds.get(name)));
     }
 
     /** A node of the named source's schema graph, picked by its label as the Alignments view shows it. */
@@ -255,18 +256,13 @@ class WalkthroughEndToEndTest {
                         "no " + kind + " node labelled '" + label + "' in " + dataset));
     }
 
-    private static String wrapperSqlOf(Model source) {
-        return source.listObjectsOfProperty(source.createProperty(NS + "wrapperSql")).toList()
-                .stream().map(n -> n.asLiteral().getString()).findFirst()
-                .orElseThrow(() -> new AssertionError("no nx:wrapperSql on the source graph"));
-    }
-
     private DuckDbExecutor.QueryResult runOql(MappingCatalog catalog,
                                               Map<String, List<String>> enforced, String oql)
             throws Exception {
         DuckDbExecutor.SnapshotResolver resolver = ds -> {
             String fn = Objects.requireNonNull(snapshots.get(ds), ds).toAbsolutePath().toString();
-            return fn.endsWith(".csv") ? "read_csv_auto('" + fn + "')" : "read_json_auto('" + fn + "')";
+            // The query path's own reader, so this test runs the reader options a deployment runs.
+            return SnapshotFormats.readExpression(fn.endsWith(".csv") ? "CSV" : "JSON", fn);
         };
         RelNode logical = new OqlPlanner(catalog, enforced).lower(OqlParser.parse(oql));
         String sql = PlanExecutor.toSqlFromOptimized(PlanExecutor.optimize(logical));
@@ -276,12 +272,11 @@ class WalkthroughEndToEndTest {
         }
     }
 
-    /** The named columns of each row, in order; a star query's headers are full IRIs. */
+    /** The named columns of each row, in order, by the headers the query answers with. */
     private static List<List<Object>> project(DuckDbExecutor.QueryResult result,
                                               List<String> columns, String heading) {
-        List<String> locals = result.headers().stream().map(Names::localName).toList();
         List<Integer> at = columns.stream().map(c -> {
-            int i = locals.indexOf(c);
+            int i = result.headers().indexOf(c);
             assertThat(i).as("%s has no '%s' column: %s", heading, c, result.headers())
                     .isNotNegative();
             return i;
@@ -300,15 +295,6 @@ class WalkthroughEndToEndTest {
 
     private static List<Object> row(@Nullable Object... cells) {
         return java.util.Arrays.asList(cells);
-    }
-
-    private Map<String, String> align(String iriA, String iriB, String label, String type) {
-        Map<String, String> row = new LinkedHashMap<>();
-        row.put("iriA", iriA);
-        row.put("iriB", iriB);
-        row.put("label", label);
-        row.put("type", type);
-        return row;
     }
 
     // ── the fixtures ───────────────────────────────────────────────────────────

@@ -1,5 +1,6 @@
 package edu.upc.dtak.aran.core.domain.drift;
 
+import edu.upc.dtak.aran.core.domain.NxVocab;
 import java.util.ArrayList;
 import java.util.List;
 import org.apache.jena.query.QueryExecution;
@@ -21,21 +22,11 @@ import org.jspecify.annotations.Nullable;
 @NullMarked
 public final class SourceGraphFingerprinter {
 
-    /**
-     * The bootstrapping vocabulary namespace.
-     *
-     * <p>Duplicated from {@code WrapperVocab.NS} because {@code aran-core} must not depend on an
-     * operator module. {@code WrapperVocabMatchesCoreTest} in {@code aran-operators/bootstrapping}
-     * asserts the two are equal — the module that can see both owns the check, so a change to
-     * either side fails a build rather than silently producing empty fingerprints.
-     */
-    public static final String NX_NS = "http://www.essi.upc.edu/DTIM/NextiaDI/";
-
     private static final String PREFIXES = """
             PREFIX rdf:  <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
             PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
             PREFIX nx:   <%s>
-            """.formatted(NX_NS);
+            """.formatted(NxVocab.NS);
 
     private SourceGraphFingerprinter() {}
 

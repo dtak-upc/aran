@@ -16,6 +16,11 @@ import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.oauth2.server.resource.web.authentication.BearerTokenAuthenticationFilter;
 import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.header.writers.DelegatingRequestMatcherHeaderWriter;
+import org.springframework.security.web.header.writers.frameoptions.XFrameOptionsHeaderWriter;
+import org.springframework.security.web.header.writers.frameoptions.XFrameOptionsHeaderWriter.XFrameOptionsMode;
+import org.springframework.security.web.util.matcher.NegatedRequestMatcher;
+import org.springframework.security.web.util.matcher.RequestMatcher;
 import org.springframework.security.web.header.writers.ReferrerPolicyHeaderWriter;
 import org.springframework.web.cors.CorsConfiguration;
 import org.springframework.web.cors.CorsConfigurationSource;
@@ -30,9 +35,14 @@ import java.util.List;
  * standards-compliant OIDC provider; Spring Security 7 OAuth2 does the rest.
  * Swapping IdPs is a configuration change with no code impact.
  *
- * <p>Two filter chains:
+ * <p>Five filter chains, tried in {@code @Order}:
  * <ol>
- *   <li><b>API chain</b> — {@code /api/**}: stateless JWT resource server.
+ *   <li><b>SPA shell</b> ({@code -2}) and <b>auth proxy</b> ({@code -1}) — only when
+ *       {@code aran.auth-proxy.enabled} (the standalone topology): the public SPA shell, and
+ *       the same-origin {@code /auth/**} route to Keycloak, both anonymous.</li>
+ *   <li><b>Health probes</b> ({@code 0}) — {@code /actuator/health/**}, anonymous.</li>
+ *   <li><b>API chain</b> ({@code 1}) — {@code /api/**}: stateless JWT resource server, plus
+ *       Aran's own API tokens ({@link ApiTokenAuthenticationFilter}).
  *       Rate-limited via two {@link RateLimitingFilter} passes (see that
  *       class's Javadoc for the full rationale). A {@code PRE_AUTH} instance
  *       runs <em>before</em> {@code BearerTokenAuthenticationFilter} and
@@ -41,14 +51,16 @@ import java.util.List;
  *       reaching a limiter, and a flood of invalid JWTs costs an attacker
  *       nothing. A {@code POST_AUTH} instance runs <em>after</em> that filter
  *       and, only for requests that authenticated successfully, consumes the
- *       generous per-user bucket keyed on the JWT {@code sub} — it is a
- *       deliberate no-op for anonymous requests so they are never counted
- *       against both the IP and (nonexistent) user bucket.</li>
- *   <li><b>Web chain</b> — everything else: authorization-code login for the
+ *       generous per-user bucket keyed on the JWT {@code sub} or the API
+ *       token's id — it is a deliberate no-op for anonymous requests so they
+ *       are never counted against both the IP and (nonexistent) user bucket.</li>
+ *   <li><b>Web chain</b> ({@code 2}) — everything else: authorization-code login for the
  *       browser/BFF surface and actuator.</li>
  * </ol>
  *
- * <p><b>Security headers</b> are applied to both chains:
+ * <p><b>Security headers</b> are applied to the API and web chains (the auth proxy disables
+ * header writing so Keycloak's own headers arrive unchanged; the probe and SPA-shell chains keep
+ * Spring Security's defaults):
  * <ul>
  *   <li>HSTS — forces HTTPS for 1 year including sub-domains.</li>
  *   <li>Content-Security-Policy — tight allow-list; adjust {@code connect-src}
@@ -94,7 +106,7 @@ public class SecurityConfig {
      * healthcheck can then never pass.
      *
      * <p>Deliberately scoped to {@code /actuator/health/**} alone. Everything else under
-     * {@code /actuator} — metrics, prometheus, info — stays behind authentication via
+     * {@code /actuator} — metrics, info — stays behind authentication via
      * chain 2. The management port is not published to the host in production compose.
      */
     @Bean
@@ -148,12 +160,20 @@ public class SecurityConfig {
      * the static shell and the SPA's client-routed paths. Ordered ahead of the catch-all —
      * which has no matcher and would otherwise swallow every request first — and safe ahead of
      * the rest because the matcher explicitly cedes their paths.
+     *
+     * <p>One page of the shell may be framed, by its own origin only. keycloak-js looks for an
+     * existing session in a hidden frame that ends on {@code /silent-check-sso.html}. Under
+     * {@code X-Frame-Options: DENY} the browser refuses that frame, keycloak-js waits for its
+     * message for ever, and a signed-in user who reloads a page is left with a blank one.
+     * Everything else keeps {@code DENY}.
      */
     @Bean
     @Order(-2)
     @org.springframework.boot.autoconfigure.condition.ConditionalOnProperty(
             name = "aran.auth-proxy.enabled", havingValue = "true")
     SecurityFilterChain spaShellSecurityFilterChain(HttpSecurity http) throws Exception {
+        RequestMatcher silentSignInCheck =
+                request -> "/silent-check-sso.html".equals(request.getRequestURI());
         http
                 .securityMatcher(request -> {
                     String uri = request.getRequestURI();
@@ -164,7 +184,14 @@ public class SecurityConfig {
                         .anyRequest().permitAll())
                 .sessionManagement(session -> session
                         .sessionCreationPolicy(SessionCreationPolicy.STATELESS))
-                .csrf(csrf -> csrf.disable());
+                .csrf(csrf -> csrf.disable())
+                .headers(headers -> headers
+                        .frameOptions(frame -> frame.disable())
+                        .addHeaderWriter(new DelegatingRequestMatcherHeaderWriter(silentSignInCheck,
+                                new XFrameOptionsHeaderWriter(XFrameOptionsMode.SAMEORIGIN)))
+                        .addHeaderWriter(new DelegatingRequestMatcherHeaderWriter(
+                                new NegatedRequestMatcher(silentSignInCheck),
+                                new XFrameOptionsHeaderWriter(XFrameOptionsMode.DENY))));
         return http.build();
     }
 
@@ -181,6 +208,19 @@ public class SecurityConfig {
             @Value("${aran.security.auth.require-tls:false}") boolean requireTls) {
         return AuthPolicy.parse(methods, requireTls);
     }
+
+    /**
+     * The API routes anyone may GET without signing in. Public because the published REST
+     * description marks exactly these as needing no credential; a second list there would drift.
+     */
+    public static final List<String> ANONYMOUS_API_GETS = List.of(
+            // "How may I authenticate?" is the one question that cannot require an authenticated
+            // answer. It discloses a list of accepted mechanisms and nothing else — no secrets, no
+            // user or tenant information — which is what an OIDC discovery document is too.
+            AuthPolicyController.PATH,
+            // The SPA's up/down probe runs before sign-in (the offline screen) and answers
+            // statuses only — see ApiHealthController.
+            "/api/health");
 
     /**
      * Filter chain 1 — the stateless JSON API.
@@ -213,14 +253,7 @@ public class SecurityConfig {
         http
                 .securityMatcher("/api/**")
                 .authorizeHttpRequests(auth -> auth
-                        // "How may I authenticate?" is the one question that cannot require an
-                        // authenticated answer. It discloses a list of accepted mechanisms and
-                        // nothing else — no secrets, no user or tenant information — which is what
-                        // an OIDC discovery document is too.
-                        .requestMatchers(HttpMethod.GET, "/api/auth/policy").permitAll()
-                        // The SPA's up/down probe runs before sign-in (the offline screen) and
-                        // answers statuses only — see ApiHealthController.
-                        .requestMatchers(HttpMethod.GET, "/api/health").permitAll()
+                        .requestMatchers(HttpMethod.GET, ANONYMOUS_API_GETS.toArray(String[]::new)).permitAll()
                         .anyRequest().authenticated())
                 .cors(Customizer.withDefaults())
                 .sessionManagement(session -> session

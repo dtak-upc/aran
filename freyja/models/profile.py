@@ -51,6 +51,10 @@ class ProfileSet:
     columns: list[ColumnProfile]
     row_count: int = 0
     errors: dict[str, str] = field(default_factory=dict)  # column_name → error
+    # Columns the run measured and deliberately left out (column_name → why): an entirely NULL
+    # column has no distribution to profile. Distinct from ``errors`` (a query that failed) so a
+    # reader looking for a column can tell "nothing to measure" from "could not measure" (J3-F10).
+    excluded: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -58,6 +62,7 @@ class ProfileSet:
             "row_count": self.row_count,
             "columns": [c.to_dict() for c in self.columns],
             "errors": dict(self.errors),
+            "excluded": dict(self.excluded),
         }
 
     def column(self, name: str) -> ColumnProfile | None:

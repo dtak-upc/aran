@@ -2,10 +2,13 @@ package edu.upc.dtak.aran.app.web.dto;
 
 import edu.upc.dtak.aran.core.domain.Project;
 import edu.upc.dtak.aran.core.domain.ProjectMember;
+import edu.upc.dtak.aran.core.domain.ProjectRole;
+import edu.upc.dtak.aran.core.identity.ProjectAccess;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
 import java.time.Instant;
 import java.util.UUID;
+import org.jspecify.annotations.Nullable;
 
 /**
  * Data-transfer objects for the project API.
@@ -52,12 +55,31 @@ public final class ProjectDtos {
         }
     }
 
+    /** {@code role} is optional: a member added without one is a viewer, the least they can be. */
     public record AddMemberRequest(
             @jakarta.validation.constraints.NotNull
-            UUID userId
+            UUID userId,
+            @Nullable ProjectRole role
+    ) {
+        public ProjectRole roleOrDefault() {
+            return role == null ? ProjectRole.VIEWER : role;
+        }
+    }
+
+    public record SetMemberRoleRequest(
+            @jakarta.validation.constraints.NotNull
+            ProjectRole role
     ) {
     }
 
+    /**
+     * A project, with the caller's role in it ({@code myRole}): {@code VIEWER}, {@code EDITOR},
+     * {@code ADMIN}, or {@code OWNER_NOT_MEMBER} for an organization owner who reads it through
+     * that role. The client hides what the server would refuse; the server still refuses it.
+     *
+     * <p>{@code handle} is the name the JDBC catalog, the Iceberg warehouse and the Python SDK give
+     * the project ({@code ProjectHandles}).
+     */
     public record ProjectResponse(
             UUID id,
             UUID tenantId,
@@ -68,23 +90,27 @@ public final class ProjectDtos {
             String color,
             String privacy,
             String status,
-            int progress
+            int progress,
+            ProjectAccess.EffectiveRole myRole,
+            String handle
     ) {
-        public static ProjectResponse from(Project p) {
+        public static ProjectResponse from(Project p, ProjectAccess.EffectiveRole myRole,
+                                           String handle) {
             return new ProjectResponse(
                     p.id(), p.tenantId(), p.name(), p.description(),
                     p.createdBy(), p.createdAt(), p.color(), p.privacy(),
-                    p.status(), p.progress());
+                    p.status(), p.progress(), myRole, handle);
         }
     }
 
-    /** Response view of a project-member visibility row. */
+    /** Response view of a project member and their role. */
     public record ProjectMemberResponse(
             UUID userId,
-            Instant addedAt
+            Instant addedAt,
+            ProjectRole role
     ) {
         public static ProjectMemberResponse from(ProjectMember m) {
-            return new ProjectMemberResponse(m.userId(), m.addedAt());
+            return new ProjectMemberResponse(m.userId(), m.addedAt(), m.role());
         }
     }
 }

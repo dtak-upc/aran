@@ -63,6 +63,15 @@ public class InMemoryDataProductRepository implements DataProductRepository {
     }
 
     @Override
+    public synchronized List<UUID> tenantsWithVirtualProducts() {
+        return products.values().stream()
+                .filter(p -> p.accessMode() == edu.upc.dtak.aran.core.domain.ProductAccessMode.VIRTUAL)
+                .map(DataProduct::tenantId)
+                .distinct()
+                .toList();
+    }
+
+    @Override
     public synchronized int failInterruptedMaterializations(String error) {
         int failed = 0;
         for (DataProduct p : List.copyOf(products.values())) {

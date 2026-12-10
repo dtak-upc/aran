@@ -1,12 +1,12 @@
 import { describe, it, expect } from 'vitest';
 import {
-  buildOql, formatPredicate, fmtHaving, parseQuery, suggest,
+  buildOql, formatPredicate, fmtHaving,
   getCatalogData, edgeKey, opsForType, OPS_BY_TYPE,
-  orderOptions, havingOptions, pruneBuild, filterGroups, insertIntoGroup, removeFromGroup, ident,
-  completeOnInput, completeOnRequest, completionKey, CLOSED_COMPLETION,
-  BuildState, Predicate, CompletionState,
+  orderOptions, havingOptions, nonNumericAggregates, pruneBuild, filterGroups, insertIntoGroup, removeFromGroup, ident,
+  builderType, hopOptions, literalProblem, whyNoHops,
+  BuildState, Predicate,
 } from './workbenchModel';
-import { QueryCatalog } from '../services/types';
+import type { QueryCatalog } from '../services/types';
 
 // Minimal two-class catalog: Artist -[created]-> Artwork
 const catalog: QueryCatalog = {
@@ -55,8 +55,20 @@ describe('getCatalogData', () => {
     const { classes, edges, classByName } = getCatalogData(catalog);
     expect(classes.map(c => c.name)).toEqual(['Artist', 'Artwork']);
     expect(classByName['Artist'].fields.map(f => f.name)).toEqual(['id', 'name']);
+    // No type recorded is "unknown", never "string"; and no key glyph — nothing is verified unique.
+    expect(classByName['Artist'].fields[0]).toEqual({ name: 'id', type: 'unknown', sqlType: null });
     expect(edges).toHaveLength(1);
     expect(edges[0]._key).toBe(edgeKey(edges[0], 0));
+  });
+
+  it('draws join properties only — an object property is not a path OQL can run', () => {
+    const withObject: QueryCatalog = {
+      ...catalog,
+      objectProperties: [{ iri: 'http://ex/livedIn', name: 'livedIn', domainClass: 'Artist', rangeClass: 'Artwork' }],
+    };
+    expect(getCatalogData(withObject).edges).toEqual([
+      { name: 'created', from: 'Artist', to: 'Artwork', _key: 'Artist.created.Artwork#0' },
+    ]);
   });
 
   it('returns empty shapes for a null or empty catalog', () => {
@@ -70,9 +82,22 @@ describe('buildOql', () => {
     expect(buildOql(emptyState())).toBe('');
   });
 
+  // The `LIMIT 100` these pins used to end with is retired deliberately (UI Tier B3, audit §4.3
+  // S8 and §4.5): the builder writes no LIMIT — the server pages every result at 1,000 rows — and
+  // the one it appended silently capped every export and data product built from its text at 100
+  // rows (inventory #1, J5-F14). The test below pins that it is gone.
   it('selects Class.* when no fields are picked', () => {
     const oql = buildOql({ ...emptyState(), classes: { Artist: true } });
-    expect(oql).toBe('SELECT Artist.*\nFROM Artist\nLIMIT 100');
+    expect(oql).toBe('SELECT Artist.*\nFROM Artist');
+  });
+
+  it('writes no LIMIT, whatever the query (§4.3 S8)', () => {
+    const { edges } = getCatalogData(catalog);
+    const oql = buildOql({
+      ...emptyState(), classes: { Artist: true, Artwork: true }, joins: edges, distinct: true,
+      orders: [{ id: 'o', cls: 'Artist', field: 'name', dir: 'ASC' }],
+    });
+    expect(oql).not.toMatch(/LIMIT/i);
   });
 
   it('builds a join chain FROM the anchor class', () => {
@@ -129,22 +154,20 @@ describe('buildOql', () => {
       'SELECT Artwork.title, COUNT(Artwork.id) AS count_id\n'
       + 'FROM Artist -[created]-> Artwork\n'
       + "WHERE Artist.name = 'Miró'\n"
-      + 'GROUP BY Artwork.title\n'
-      + 'LIMIT 100');
+      + 'GROUP BY Artwork.title');
     // Without an aggregate the star is legal and still emitted — only the aggregate drops it.
     expect(buildOql({ ...state, aggregates: {} })).toContain('SELECT Artist.*, Artwork.title, Artwork.id');
   });
 
-  it('honors DISTINCT, ORDER BY, and a custom limit', () => {
+  it('honors DISTINCT and ORDER BY', () => {
     const oql = buildOql({
       ...emptyState(),
       classes: { Artist: true },
       distinct: true,
       orders: [{ id: 'o1', cls: 'Artist', field: 'name', dir: 'DESC' }],
-    }, 25);
+    });
     expect(oql).toContain('SELECT DISTINCT');
     expect(oql).toContain('ORDER BY Artist.name DESC');
-    expect(oql).toContain('LIMIT 25');
   });
 });
 
@@ -173,45 +196,12 @@ describe('fmtHaving', () => {
   });
 });
 
-describe('parseQuery', () => {
-  it('finds referenced classes, fields, and relationship hops', () => {
-    const res = parseQuery('SELECT Artist.name FROM Artist -[created]-> Artwork', catalog);
-    expect(res.classes).toEqual({ Artist: true, Artwork: true });
-    expect(res.fields).toEqual({ 'Artist.name': true });
-    expect(Object.keys(res.edges)).toHaveLength(1);
-  });
-
-  it('returns empty maps for empty input', () => {
-    const res = parseQuery('', catalog);
-    expect(res.classes).toEqual({});
-  });
-});
-
-describe('suggest', () => {
-  it('suggests fields after Class., with * last — it is the rarest pick, not the default', () => {
-    const s = suggest('SELECT Artist.', 14, catalog);
-    expect(s.map(x => x.label)).toEqual(['id', 'name', '*']);
-  });
-
-  it('drops * once a field name is being typed', () => {
-    expect(suggest('SELECT Artist.na', 16, catalog).map(x => x.label)).toEqual(['name']);
-  });
-
-  it('suggests relations after -[', () => {
-    const s = suggest('FROM Artist -[', 14, catalog);
-    expect(s.map(x => x.label)).toEqual(['created']);
-  });
-
-  it('suggests keywords and classes by prefix', () => {
-    const labels = suggest('SEL', 3, catalog).map(x => x.label);
-    expect(labels).toContain('SELECT');
-  });
-});
-
 describe('opsForType', () => {
-  it('falls back to equality ops for unknown types', () => {
-    expect(opsForType('geometry')).toEqual(['=', '!=']);
+  it('falls back to equality and the null tests for an unknown type', () => {
+    expect(opsForType('geometry')).toEqual(['=', '!=', 'IS NULL', 'IS NOT NULL']);
+    expect(opsForType('unknown')).toEqual(['=', '!=', 'IS NULL', 'IS NOT NULL']);
     expect(opsForType('string')).toContain('IS NULL');
+    expect(opsForType('integer')).toContain('>=');
   });
 
   it('offers no operator the OQL parser refuses', () => {
@@ -248,8 +238,7 @@ describe('COUNT(*) AS n and aliased aggregates (J5-F9)', () => {
       'SELECT Artwork.title, COUNT(*) AS n\n'
       + 'FROM Artwork\n'
       + 'GROUP BY Artwork.title\n'
-      + 'ORDER BY n DESC\n'
-      + 'LIMIT 100')
+      + 'ORDER BY n DESC')
   })
 
   it('keeps two aggregates over same-named properties apart', () => {
@@ -293,6 +282,40 @@ describe('havingOptions — HAVING only with an aggregate (J5-F2)', () => {
     expect(havingOptions(aggState()).map(o => o.label)).toEqual(['COUNT(Artwork.id)'])
     expect(havingOptions({ ...aggState(), countAll: true }).map(o => o.label))
       .toEqual(['COUNT(Artwork.id)', 'COUNT(*)'])
+  })
+
+  // HAVING's literal is a number: `MIN(Artwork.title) > 5` is VARCHAR against an integer, which
+  // DuckDB refuses when the query runs.
+  const typed = getCatalogData({
+    ...catalog,
+    classes: catalog.classes.map(c => c.name !== 'Artwork' ? c : {
+      ...c,
+      sources: [{ ...c.sources[0], columns: [
+        { globalName: 'id', sourceName: 'id', sqlType: 'INTEGER' } as never,
+        { globalName: 'title', sourceName: 'title', sqlType: 'VARCHAR' } as never,
+        { globalName: 'made', sourceName: 'made', sqlType: 'DATE' } as never,
+      ] }],
+    }),
+  })
+  const minMax: BuildState = {
+    ...emptyState(),
+    classes: { Artwork: true },
+    fields: { 'Artwork.title': true, 'Artwork.id': true, 'Artwork.made': true },
+    aggregates: { 'Artwork.title': 'MIN', 'Artwork.id': 'MAX', 'Artwork.made': 'MAX' },
+    countAll: true,
+  }
+
+  it('given the catalog, offers MIN/MAX only over a numeric column; COUNT always', () => {
+    expect(havingOptions(minMax, typed).map(o => o.label)).toEqual(['MAX(Artwork.id)', 'COUNT(*)'])
+    expect(nonNumericAggregates(minMax, typed)).toEqual(['MIN(Artwork.title)', 'MAX(Artwork.made)'])
+  })
+
+  it('prunes a HAVING whose aggregate stopped being a number', () => {
+    const pruned = pruneBuild({ ...minMax, having: [
+      { id: 'h1', fn: 'MIN', field: 'Artwork.title', op: '>', value: '5' },
+      { id: 'h2', fn: 'MAX', field: 'Artwork.id', op: '>', value: '5' },
+    ] }, typed)
+    expect(pruned.having.map(h => h.id)).toEqual(['h2'])
   })
 })
 
@@ -392,59 +415,92 @@ describe('WHERE as OR-groups (J5-F8)', () => {
   })
 })
 
-// ── J5-F3: completion never rewrites ordinary typing ─────────────────────────────────────
+// The textarea's completion (J5-F3) went with the textarea: the worksheet editor's completion
+// rules are tested over an EditorState in components/workbench/oqlLanguage.test.ts.
 
-/** Type `text` one character at a time, as the textarea's input events would. */
-function typeInto(text: string, start: CompletionState = CLOSED_COMPLETION): CompletionState {
-  let state = start
-  for (let i = 1; i <= text.length; i++) state = completeOnInput(state, text.slice(0, i), i, catalog)
-  return state
-}
+// ── UI Tier B3 (§4.3 S8): typed literals, the join path, blocked states ───────────────────
 
-describe('completion (J5-F3)', () => {
-  it('stays closed while a query is typed without . or -[, so Enter is a newline', () => {
-    // "SELECT Artist.name FROM Artist⏎" used to become "FROM AArtist": the list, computed from
-    // the previous render's text, was open and Enter accepted its first item.
-    const state = typeInto('SELECT Artist.name FROM Artist')
-    expect(state.open).toBe(false)
-  })
+describe('literals are typed from the catalog (W-B4)', () => {
+  it('maps the engine\'s types to the builder\'s, and says "unknown" for none', () => {
+    expect(builderType('VARCHAR')).toBe('string');
+    expect(builderType('BIGINT')).toBe('integer');
+    expect(builderType('INTEGER')).toBe('integer');
+    expect(builderType('DECIMAL(18,3)')).toBe('decimal');
+    expect(builderType('DOUBLE')).toBe('decimal');
+    expect(builderType('BOOLEAN')).toBe('boolean');
+    expect(builderType('DATE')).toBe('date');
+    expect(builderType('TIMESTAMP WITH TIME ZONE')).toBe('datetime');
+    expect(builderType(undefined)).toBe('unknown');
+    expect(builderType('BLOB')).toBe('unknown');
+  });
 
-  it('opens by itself after "Class." and narrows as the property is typed', () => {
-    expect(typeInto('SELECT Artist.').items.map(i => i.label)).toEqual(['id', 'name', '*'])
-    expect(typeInto('SELECT Artist.na').items.map(i => i.label)).toEqual(['name'])
-  })
+  it('takes a typed column from the catalog', () => {
+    const typed = { ...catalog, classes: [{ ...catalog.classes[0], sources: [{ ...catalog.classes[0].sources[0],
+      columns: [{ global: 'g:year', globalName: 'year', source: 's:year', sqlType: 'BIGINT' }] }] }] } as QueryCatalog;
+    expect(getCatalogData(typed).classByName['Artist'].fields[0]).toEqual({ name: 'year', type: 'integer', sqlType: 'BIGINT' });
+  });
 
-  it('opens on -[ with the class\'s join properties, not classes', () => {
-    const state = typeInto('SELECT Artist.name FROM Artist -[')
-    expect(state.open).toBe(true)
-    expect(state.items.map(i => i.kind)).toEqual(['relation'])
-  })
+  it('writes each type the way the engine reads it: numbers bare, dates quoted, a picker\'s date-time normalised', () => {
+    const base = { id: 'x', cls: 'Paper', field: 'f' };
+    expect(formatPredicate({ ...base, type: 'integer', op: '>=', value: '2023' })).toBe('Paper.f >= 2023');
+    expect(formatPredicate({ ...base, type: 'date', op: '>', value: '2024-03-01' })).toBe("Paper.f > '2024-03-01'");
+    expect(formatPredicate({ ...base, type: 'datetime', op: '<', value: '2024-03-01T09:30' })).toBe("Paper.f < '2024-03-01 09:30:00'");
+    expect(formatPredicate({ ...base, type: 'boolean', op: '=', value: 'false' })).toBe('Paper.f = FALSE');
+    expect(formatPredicate({ ...base, type: 'unknown', op: '=', value: "it's" })).toBe("Paper.f = 'it''s'");
+  });
 
-  it('closes on whitespace rather than offering every class after a finished word', () => {
-    expect(typeInto('SELECT Artist.name ').open).toBe(false)
-  })
+  it('says why a value is not a literal of its type, before the server has to', () => {
+    expect(literalProblem('integer', '12.5')).toBe('A whole number, like 2024.');
+    expect(literalProblem('integer', '2024')).toBeNull();
+    expect(literalProblem('decimal', 'abc')).toBe('A number, like 9.5.');
+    // Numbers to Number() and to a number input, but not to OqlParser's lexer.
+    for (const v of ['.5', '1e3', '+5']) expect(literalProblem('decimal', v)).toContain('plain digits, like 0.5 or 1000');
+    expect(literalProblem('decimal', '-0.5')).toBeNull();
+    expect(literalProblem('date', '01/03/2024')).toContain('yyyy-MM-dd');
+    expect(literalProblem('datetime', '2024-03-01T09:30')).toBeNull();
+    expect(literalProblem('boolean', 'yes')).toBe('true or false.');
+    expect(literalProblem('string', '')).toBe('Give a value.');
+    expect(literalProblem('string', 'anything')).toBeNull();
+  });
+});
 
-  it('Tab accepts; Enter accepts only once the user moved the highlight, otherwise the newline passes', () => {
-    const open = typeInto('SELECT Artist.')
-    expect(completionKey(open, 'Tab')).toBe('accept')
-    expect(completionKey(open, 'Enter')).toBe('close')
-    expect(completionKey({ ...open, moved: true }, 'Enter')).toBe('accept')
-    expect(completionKey(open, 'ArrowDown')).toBe('next')
-    expect(completionKey(open, 'Escape')).toBe('close')
-    expect(completionKey(open, 'a')).toBe('pass')
-    expect(completionKey(CLOSED_COMPLETION, 'Enter')).toBe('pass')
-  })
+describe('the FROM path: join properties only, either direction, never a class twice (W-B8)', () => {
+  const three: QueryCatalog = {
+    ...catalog,
+    classes: [...catalog.classes, { ...catalog.classes[0], iri: 'http://ex/Museum', name: 'Museum', intView: 'int_Museum' }],
+    joinProperties: [
+      ...catalog.joinProperties,
+      { iri: 'http://ex/exhibits', name: 'exhibits', leftClass: 'Museum', rightClass: 'Artwork', leftCol: 'm', rightCol: 'a', tier: 'HYPOTHESIS' },
+      { iri: 'http://ex/knows', name: 'knows', leftClass: 'Artist', rightClass: 'Artist', leftCol: 'a', rightCol: 'b' },
+    ],
+    objectProperties: [{ iri: 'http://ex/livedIn', name: 'livedIn', domainClass: 'Artist', rangeClass: 'Museum' }],
+  };
 
-  it('opens anywhere on an explicit request (Ctrl+Space)', () => {
-    expect(completeOnRequest('SEL', 3, catalog).items.map(i => i.label)).toContain('SELECT')
-  })
+  it('offers hops from any class in the path, against a property\'s direction too, with its tier', () => {
+    expect(hopOptions(three, ['Artist']).map(h => h.key)).toEqual(['Artist.created.Artwork']);
+    expect(hopOptions(three, ['Artwork']).map(h => `${h.from}.${h.property}.${h.to}:${h.tier}`))
+      .toEqual(['Artwork.created.Artist:null', 'Artwork.exhibits.Museum:HYPOTHESIS']);
+    // Never back into the path, never the self-join, never the object property.
+    expect(hopOptions(three, ['Artist', 'Artwork', 'Museum'])).toEqual([]);
+  });
 
-  it('inserts a name that is not a bare identifier quoted, so it parses', () => {
-    const quirky = {
-      ...catalog,
-      classes: [{ ...catalog.classes[0], sources: [{ ...catalog.classes[0].sources[0],
-        columns: [{ globalName: 'first-name', sourceName: 'first-name' } as never] }] }],
-    }
-    expect(suggest('SELECT Artist.', 14, quirky).find(x => x.label === 'first-name')?.insert).toBe('"first-name"')
-  })
-})
+  it('writes the path in the order the hops were added, from its anchor — a star included', () => {
+    const oql = buildOql({
+      ...emptyState(), from: 'Artwork', classes: { Artwork: true, Artist: true, Museum: true },
+      joins: [
+        { name: 'created', from: 'Artwork', to: 'Artist' },
+        { name: 'exhibits', from: 'Artwork', to: 'Museum' },
+      ],
+    });
+    expect(oql).toContain('FROM Artwork -[created]-> Artist -[exhibits]-> Museum');
+  });
+
+  it('explains a class it cannot join from, naming object properties and self-joins', () => {
+    const lonely: QueryCatalog = { ...three, joinProperties: three.joinProperties.filter(j => j.name === 'knows') };
+    const why = whyNoHops(lonely, ['Artist']);
+    expect(why).toContain('No join property leads from Artist to another class');
+    expect(why).toContain('livedIn is an object property, which OQL cannot join through');
+    expect(why).toContain('knows joins a class to itself, which OQL refuses');
+    expect(whyNoHops(three, ['Artist'])).toBeNull();
+  });
+});

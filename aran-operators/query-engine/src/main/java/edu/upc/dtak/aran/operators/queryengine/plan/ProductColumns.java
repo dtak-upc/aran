@@ -17,15 +17,19 @@ import org.jspecify.annotations.NullMarked;
  * reading the file {@code materialize-oql} wrote — that path is untouched. A VIRTUAL product
  * (Phase 5) has no file, ever, so its {@code output_schema} is derived here instead, straight
  * from the optimizer's own {@code RelNode#getRowType()} at plan time (see {@code rewrite-oql}
- * in {@code QueryEngineOperator}, the only caller). Field order and field name both come
- * straight off the row type, and this is never a positional placeholder for an OQL query, only
- * one of two human-meaningful shapes: {@code OqlPlanner.buildProject} names an explicit
- * projection's output from the OQL's own local property name or its {@code AS} alias (so
- * {@code SELECT Class.prop} yields {@code "prop"}, matching the SQL {@code materialize-oql}
- * would run for the same query — see {@code ProductColumnsParityTest}); only star-expansion
- * ({@code Class.*}) falls back to the full global property IRI (see
- * {@code OqlPlannerTest#starExpansionProducesAllColumns}), because there is no per-column alias
- * to draw a shorter name from.
+ * in {@code QueryEngineOperator}; {@code check-oql}, {@code oql-references} and {@code run-oql}
+ * report their columns through it too, and the {@code catalog} payload uses {@link #typeName}).
+ * Field order and field name both come straight off the row type, and this is never a
+ * positional placeholder for an OQL query, only one of three human-meaningful shapes:
+ * {@code OqlPlanner.buildProject} — and {@code projectSelectList} for a grouped query — names
+ * an explicit projection's output from the OQL's own local
+ * property name or its {@code AS} alias (so {@code SELECT Class.prop} yields {@code "prop"},
+ * matching the SQL {@code materialize-oql} would run for the same query — see
+ * {@code ProductColumnsParityTest}); a star over a lone class ({@code Class.*}) names each column
+ * by the property's local name, as the explicit projection would (see
+ * {@code StarColumnNamesTest}); and a star across a join names each
+ * column {@code <Class>_<property>} ({@code OqlPlanner.starColumnName}, see
+ * {@code StarColumnNamesTest}), so a column says which class it came from.
  *
  * <p>{@code jdbcType} is {@link SqlTypeName#getJdbcOrdinal()} — Calcite already carries the
  * {@link java.sql.Types} code for every type it knows, so there is nothing to hand-roll there.
@@ -54,6 +58,16 @@ public final class ProductColumns {
                     field.getName(), duckDbTypeName(sqlType), sqlType.getJdbcOrdinal()));
         }
         return columns;
+    }
+
+    /**
+     * The type name a result column of SQL type {@code type} is reported under — the one
+     * vocabulary {@code run-oql}'s and {@code rewrite-oql}'s {@code columns}, {@code check-oql} and
+     * the catalog's per-column {@code sqlType} share, so a type badge reads the same in every place
+     * a column appears.
+     */
+    public static String typeName(SqlTypeName type) {
+        return duckDbTypeName(type);
     }
 
     /**

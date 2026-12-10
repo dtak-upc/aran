@@ -21,10 +21,10 @@ import org.junit.jupiter.api.Test;
  * harvested foreign key was declared on exactly one source dataset. If that integrated class has
  * more than one source, the edge would falsely assert that the co-source's rows also satisfy the FK
  * — and {@code AranJoinRemoveRule} trusts a {@code DECLARED} edge specifically to skip re-verifying
- * it. This pins that such an edge is <b>never exposed</b> for a multi-source referencing class, at
- * both GAV levels, so the unsoundness cannot reach the elimination rule structurally — not merely
- * because today's plan shape (a multi-source class unfolds to a UNION) happens to dodge the rule's
- * match. The gate is tier-aware: a {@code HYPOTHESIS} edge (estimate-only, the rule refuses it) is
+ * it. This pins that such an edge is <b>never exposed</b> for a multi-source referencing class's
+ * members, so the unsoundness cannot reach the elimination rule structurally — not merely because
+ * today's plan shape (a multi-source class unfolds to a UNION) happens to dodge the rule's match.
+ * The gate is tier-aware: a {@code HYPOTHESIS} edge (estimate-only, the rule refuses it) is
  * unaffected, which is what keeps every existing golden plan byte-identical.
  */
 class ReferentialConstraintsSourceGateTest {
@@ -57,19 +57,7 @@ class ReferentialConstraintsSourceGateTest {
     }
 
     @Test
-    @DisplayName("int_: a multi-source referencing class exposes the HYPOTHESIS edge but NOT the DECLARED one")
-    void multiSourceReferencingClassHidesDeclaredEdgeAtIntLevel() {
-        MappingCatalog catalog = catalog(List.of(orderSource("dso1"), orderSource("dso2")));
-        List<RelReferentialConstraint> constraints =
-                ReferentialConstraints.forIntegratedClass(catalog, catalog.classes().get(ORDER));
-
-        assertThat(tiers(constraints))
-                .as("only the estimate-only HYPOTHESIS edge survives; the DECLARED edge is gated out")
-                .containsExactly(Tier.HYPOTHESIS);
-    }
-
-    @Test
-    @DisplayName("u_ member: a multi-source referencing class exposes no DECLARED edge for any member either")
+    @DisplayName("a multi-source referencing class exposes no DECLARED edge for any member")
     void multiSourceReferencingClassHidesDeclaredEdgeAtWrapperMemberLevel() {
         MappingCatalog catalog = catalog(List.of(orderSource("dso1"), orderSource("dso2")));
         IntegratedClass order = catalog.classes().get(ORDER);
@@ -84,8 +72,9 @@ class ReferentialConstraintsSourceGateTest {
     @DisplayName("control: a SINGLE-source referencing class DOES expose the DECLARED edge (the gate only tightens multi-source)")
     void singleSourceReferencingClassStillExposesDeclaredEdge() {
         MappingCatalog catalog = catalog(List.of(orderSource("dso1")));
+        IntegratedClass order = catalog.classes().get(ORDER);
         List<RelReferentialConstraint> constraints =
-                ReferentialConstraints.forIntegratedClass(catalog, catalog.classes().get(ORDER));
+                ReferentialConstraints.forWrapperMember(catalog, order, order.sources().get(0));
 
         assertThat(tiers(constraints))
                 .as("single-source: both the accepted-join HYPOTHESIS and the harvested DECLARED edge are exposed")

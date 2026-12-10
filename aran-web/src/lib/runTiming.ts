@@ -1,15 +1,11 @@
 import type { PlanningReport, QueryRunResult } from '@/services/types'
 
+import { formatMs } from './format'
+import { wireValue } from './wireJson'
 /** `elapsedMillis` off a planning report that may arrive as an object or a JSON string. */
 function planningMillis(planning: PlanningReport | string | null | undefined): number | null {
-  if (!planning) return null
-  if (typeof planning !== 'string') return Number.isFinite(planning.elapsedMillis) ? planning.elapsedMillis : null
-  try {
-    const parsed = JSON.parse(planning) as PlanningReport
-    return Number.isFinite(parsed.elapsedMillis) ? parsed.elapsedMillis : null
-  } catch {
-    return null
-  }
+  const millis = wireValue<PlanningReport>(planning)?.elapsedMillis
+  return typeof millis === 'number' && Number.isFinite(millis) ? millis : null
 }
 
 /**
@@ -19,6 +15,6 @@ function planningMillis(planning: PlanningReport | string | null | undefined): n
  */
 export function runTiming(result: Pick<QueryRunResult, 'elapsedMs' | 'planning'>): string {
   const planned = planningMillis(result.planning)
-  const ran = `${result.elapsedMs.toLocaleString('en-US')} ms`
-  return planned === null ? ran : `planned ${planned.toLocaleString('en-US')} ms · ran ${ran}`
+  const ran = formatMs(result.elapsedMs)
+  return planned === null ? ran : `planned ${formatMs(planned)} · ran ${ran}`
 }

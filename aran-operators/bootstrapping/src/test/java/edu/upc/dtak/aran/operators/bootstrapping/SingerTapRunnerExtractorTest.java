@@ -1,6 +1,6 @@
 package edu.upc.dtak.aran.operators.bootstrapping;
 
-import edu.upc.dtak.aran.core.domain.SingerTapExtractor;
+import edu.upc.dtak.aran.core.domain.ParquetExtract;
 import edu.upc.dtak.aran.core.domain.SingerTapRepository;
 import edu.upc.dtak.aran.core.source.SingerTapCatalog;
 import edu.upc.dtak.aran.core.source.TapConfig;
@@ -56,7 +56,7 @@ class SingerTapRunnerExtractorTest {
                 + "{\"type\":\"RECORD\",\"stream\":\"orders\",\"record\":{\"id\":9}}\n"
                 + "EOF\n");
 
-        SingerTapExtractor.Extracted extracted = new SingerTapRunnerExtractor(catalog)
+        ParquetExtract extracted = new SingerTapRunnerExtractor(catalog)
                 .extract(repository(Map.of("base", "EUR")), "users", 10_000_000);
 
         assertThat(new String(extracted.parquet(), 0, 4, StandardCharsets.US_ASCII))
@@ -79,7 +79,7 @@ class SingerTapRunnerExtractorTest {
                 + "base=$(sed -n 's/.*\"base\":\"\\([^\"]*\\)\".*/\\1/p' \"$config\")\n"
                 + "printf '{\"type\":\"RECORD\",\"stream\":\"s\",\"record\":{\"base\":\"%s\"}}\\n' \"$base\"\n");
 
-        SingerTapExtractor.Extracted extracted = new SingerTapRunnerExtractor(catalog)
+        ParquetExtract extracted = new SingerTapRunnerExtractor(catalog)
                 .extract(repository(Map.of("base", "EUR", "api_key", "k-123")), "s", 10_000_000);
 
         assertThat(extracted.rowCount()).isEqualTo(1);

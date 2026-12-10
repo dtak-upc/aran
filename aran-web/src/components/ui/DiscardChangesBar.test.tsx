@@ -34,12 +34,22 @@ describe('DiscardChangesBar (J2-F26)', () => {
   })
 })
 
-describe('the J2-F26 dialogs route every dismissal through dismissOutcome', () => {
-  it.each(['components/RegisterRepositoryDialog.tsx', 'components/RegisterDatasetDialog.tsx'])(
-    '%s: a second Escape while asking keeps editing',
+describe('the J2-F26 dialogs route every dismissal through useDismissGuard', () => {
+  // The guard's transitions — a second Escape while asking keeps editing — are asserted in
+  // hooks/useDismissGuard.dom.test.tsx; the add-datasets sheet (C3) and the dataset edit dialog
+  // are also asserted rendered: components/addDatasets.dom.test.tsx,
+  // components/datasets/editDataset.dom.test.tsx.
+  it.each([
+    'components/RegisterRepositoryDialog.tsx',
+    'components/RegisterDatasetDialog.tsx',
+    'components/datasets/EditDatasetDialog.tsx',
+    'components/datasets/UploadVersionControl.tsx',
+  ])(
+    '%s has no hand-rolled dismissal state of its own',
     (file) => {
       const text = readFileSync(join(process.cwd(), 'src', file), 'utf8')
-      expect(text).toMatch(/dismissOutcome\(\{ dirty, asking: confirmingDiscard \}\)/)
+      expect(text).toContain('useDismissGuard(')
+      expect(text).not.toContain('dismissOutcome(')
     },
   )
 })

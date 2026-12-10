@@ -1,5 +1,8 @@
 package edu.upc.dtak.aran.app.web;
 
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
+import io.swagger.v3.oas.annotations.tags.Tag;
 import edu.upc.dtak.aran.app.web.dto.AdminDtos.AdminAddMemberRequest;
 import edu.upc.dtak.aran.app.web.dto.AdminDtos.CreateTenantRequest;
 import edu.upc.dtak.aran.app.web.dto.AdminDtos.TenantResponse;
@@ -48,6 +51,7 @@ import org.springframework.web.bind.annotation.RestController;
 @ConditionalOnBean(LicenseAdminPort.class)
 public class PlatformAdminController {
 
+    @Tag(name = "Platform administration")
     @RestController
     @RequestMapping("/api/admin/tenants")
     @PreAuthorize("hasRole('PLATFORM-ADMIN')")
@@ -60,6 +64,9 @@ public class PlatformAdminController {
         }
 
         /** {@code POST /api/admin/tenants} — create a tenant + license + first owner. */
+        @Operation(operationId = "createTenant")
+        @ApiResponse(responseCode = "201", description = "Created.")
+        @ApiResponse(responseCode = "409", description = "DEMONSTRATION_ACCOUNT: the demonstration account cannot own an organization.")
         @PostMapping
         ResponseEntity<TenantResponse> createTenant(@Valid @RequestBody CreateTenantRequest body) {
             Tenant tenant = tenantAdmin.createTenant(
@@ -70,6 +77,10 @@ public class PlatformAdminController {
         }
 
         /** {@code POST /api/admin/tenants/{id}/members} — admin-driven member add. */
+        @Operation(operationId = "addTenantMemberByAdmin")
+        @ApiResponse(responseCode = "201", description = "Created.")
+        @ApiResponse(responseCode = "402")
+        @ApiResponse(responseCode = "409", description = "DEMONSTRATION_ACCOUNT: the demonstration account cannot join an organization.")
         @PostMapping("/{tenantId}/members")
         ResponseEntity<Membership> addMember(@PathVariable UUID tenantId,
                                              @Valid @RequestBody AdminAddMemberRequest body) {

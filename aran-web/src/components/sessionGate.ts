@@ -1,4 +1,5 @@
 import type { Me } from '@/services/types'
+import { errorKind } from '@/lib/errors'
 
 /**
  * What a protected route renders, decided from the session's state alone.
@@ -33,7 +34,7 @@ export const SESSION_RETRY_BACKOFF = [2, 4, 8, 16, 30] as const
 
 /** Whether a failure is worth retrying by itself — a slow or unreachable server, not a refusal. */
 export function isTransient(error: unknown): boolean {
-  const kind = (error as { kind?: string } | null)?.kind
+  const kind = errorKind(error)
   return kind === 'timeout' || kind === 'network' || kind === 'server'
 }
 

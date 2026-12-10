@@ -5,19 +5,19 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
-import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.spi.ILoggingEvent;
-import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import edu.upc.dtak.aran.core.domain.Dataset;
 import edu.upc.dtak.aran.core.domain.DatasetRepository;
 import edu.upc.dtak.aran.core.fake.FakeGraphStore;
 import edu.upc.dtak.aran.core.fake.InMemoryIntegrationModelRepository;
+import edu.upc.dtak.aran.core.fake.StubOperator;
 import edu.upc.dtak.aran.core.operator.Operator;
 import edu.upc.dtak.aran.core.operator.OperatorOrchestrator;
 import edu.upc.dtak.aran.core.operator.OperatorRequest;
 import edu.upc.dtak.aran.core.operator.OperatorResult;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
+import edu.upc.dtak.aran.core.testing.LogCapture;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -30,7 +30,6 @@ import org.apache.jena.rdf.model.Resource;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
-import org.slf4j.LoggerFactory;
 
 /**
  * Task 3 (phase 3B): after a successful compile, {@link IntegrationModelService} orchestrates
@@ -60,24 +59,15 @@ class IntegrationModelServiceWrapperOutputProfilingTest {
     private final List<OperatorRequest> profilingRequests = new CopyOnWriteArrayList<>();
 
     private Operator schemaIntegrationReturning(UUID draftVersionId) {
-        return new Operator() {
-            @Override public String getOperatorId() { return "schema-integration"; }
-            @Override public String getDisplayName() { return "stub"; }
-            @Override public OperatorResult execute(OperatorRequest request) {
-                return OperatorResult.success(Map.of("draftVersionId", draftVersionId.toString()));
-            }
-        };
+        return StubOperator.of("schema-integration",
+                request -> OperatorResult.success(Map.of("draftVersionId", draftVersionId.toString())));
     }
 
     private Operator capturingProfilingOperator(OperatorResult toReturn) {
-        return new Operator() {
-            @Override public String getOperatorId() { return "profiling"; }
-            @Override public String getDisplayName() { return "capturing"; }
-            @Override public OperatorResult execute(OperatorRequest request) {
-                profilingRequests.add(request);
-                return toReturn;
-            }
-        };
+        return StubOperator.of("profiling", request -> {
+            profilingRequests.add(request);
+            return toReturn;
+        });
     }
 
     private IntegrationModelService service(UUID draftVersionId, OperatorResult profilingResult) {
@@ -85,29 +75,6 @@ class IntegrationModelServiceWrapperOutputProfilingTest {
                 schemaIntegrationReturning(draftVersionId), capturingProfilingOperator(profilingResult)));
         return new IntegrationModelService(repo, graphStore, orchestrator, objectMapper, datasetRepository,
                 org.mockito.Mockito.mock(DataProductService.class));
-    }
-
-    /** Runs {@code body} with {@link IntegrationModelService}'s WARNs captured. */
-    private static List<ILoggingEvent> capturingWarnings(Runnable body) {
-        ch.qos.logback.classic.Logger logger =
-                (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(IntegrationModelService.class);
-        ListAppender<ILoggingEvent> captured = new ListAppender<>();
-        captured.start();
-        logger.addAppender(captured);
-        try {
-            body.run();
-        } finally {
-            logger.detachAppender(captured);
-            captured.stop();
-        }
-        return captured.list;
-    }
-
-    private static void assertWarned(List<ILoggingEvent> events, String... fragments) {
-        assertThat(events).anySatisfy(event -> {
-            assertThat(event.getLevel()).isEqualTo(Level.WARN);
-            assertThat(event.getFormattedMessage()).contains(fragments);
-        });
     }
 
     /** Shapes one compiled source class fact the way SchemaIntegrationOperator writes it. */
@@ -177,13 +144,13 @@ class IntegrationModelServiceWrapperOutputProfilingTest {
         graphStore.stage(tenant, draft);
 
         IntegrationModelService service = service(draftVersionId, OperatorResult.success(Map.of()));
-        List<ILoggingEvent> events = capturingWarnings(
+        List<ILoggingEvent> events = LogCapture.capture(IntegrationModelService.class,
                 () -> service.rebuildToDraft(tenant, projectId, actor));
 
         assertThat(profilingRequests)
                 .as("a forbidden construct must never reach the orchestrator, screened or not")
                 .isEmpty();
-        assertWarned(events, "http://ex/Malicious", "forbidden function call");
+        LogCapture.assertWarned(events, "http://ex/Malicious", "forbidden function call");
     }
 
     @Test
@@ -201,14 +168,15 @@ class IntegrationModelServiceWrapperOutputProfilingTest {
                 "PROFILING_ERROR", "wrapper output column named 'snapshot' is not allowed"));
 
         AtomicReference<Map<String, String>> resultHolder = new AtomicReference<>();
-        List<ILoggingEvent> events = capturingWarnings(() ->
+        List<ILoggingEvent> events = LogCapture.capture(IntegrationModelService.class, () ->
                 resultHolder.set(service.rebuildToDraft(tenant, projectId, actor)));
 
         assertThat(resultHolder.get()).containsEntry("draftVersionId", draftVersionId.toString());
         assertThat(profilingRequests).as("profiling was attempted, just failed").hasSize(1);
         // Required: freyja's reason (here, the 400 for a wrapper output column
         // named "snapshot") must be surfaced in the WARN, not swallowed into a generic message.
-        assertWarned(events, "http://ex/Opaque", "wrapper output column named 'snapshot' is not allowed");
+        LogCapture.assertWarned(events, "http://ex/Opaque",
+                "wrapper output column named 'snapshot' is not allowed");
     }
 
     @Test

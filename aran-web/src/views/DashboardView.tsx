@@ -1,25 +1,36 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
-import useProjectsStore from '@/stores/projectsStore';
-import { api } from '@/services/api';
-import { orientation } from '@/lib/orientation';
+import React, { useEffect, useMemo } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
+import useProjectsStore, { preferredProjectId } from '@/stores/projectsStore';
+import { useJobsStore } from '@/stores/jobsStore';
+import { useDashboardSummary } from '@/hooks/queries';
+import { attentionRows } from '@/lib/attention';
+import { orientation, projectSchemaOf } from '@/lib/orientation';
+import { shownFromReadAt } from '@/lib/staleRead';
+import { Time } from '@/components/ui/Time';
 import { ErrorNotice } from '@/components/ErrorNotice';
 import { GettingStarted } from '@/components/GettingStarted';
+import { NeedsAttention } from '@/components/NeedsAttention';
+import { RecentActivity } from '@/components/activity/RecentActivity';
 import { DataTable, Column } from '@/components/DataTable';
-import { TerminalCard } from '@/components/TerminalCard';
 import { StatusDot } from '@/components/StatusDot';
-import { TailLog, LogRow } from '@/components/TailLog';
+import { projectStatus } from '@/lib/projectStatus';
+import { projectPath } from '@/lib/objectPaths';
+import { projectShownName, projectShownNames } from '@/lib/projectAccess';
 import { StatStrip, StatTile } from '@/components/StatStrip';
-import type { DashboardSummary } from '@/services/types';
 import { FolderGit, Database, CheckCircle2, Layers } from 'lucide-react';
 
 /**
- * DashboardView.
+ * DashboardView — Home.
  *
- * Every tile is a count the backend derived and every log line is an audit row
- * it wrote. There are deliberately no sparklines: Aran does not retain a time
- * series for any of these, and a trend line drawn from nothing is a lie about
- * what the system knows.
+ * Every tile is a count the backend derived, every "needs attention" row an object or job whose own
+ * state says so, and every activity line an audit row it wrote. There are deliberately no
+ * sparklines: Aran does not retain a time series for any of these, and a trend line drawn from
+ * nothing is a lie about what the system knows.
+ *
+ * Top to bottom, what a returning person asks (UI audit J1-P9): did anything break (Needs
+ * attention, linked to its fix), where am I in setting this up (the checklist, until a schema is
+ * promoted), which projects are mine, and what has happened lately (Recent activity, a window onto
+ * the Activity page).
  */
 export const DashboardView: React.FC = () => {
   const navigate = useNavigate();
@@ -31,28 +42,44 @@ export const DashboardView: React.FC = () => {
   const load = useProjectsStore((s) => s.load);
   const setActiveProject = useProjectsStore((s) => s.setActiveProject);
 
-  const [summary, setSummary] = useState<DashboardSummary | null>(null);
-  const [summaryError, setSummaryError] = useState<unknown>(null);
+  // The summary is server state in the query cache (UI Tier C7): a return to the dashboard paints
+  // the last counts while it re-reads them, and a write or job that moves a count re-reads it
+  // (lib/cacheInvalidation.ts). A failure is shown while nothing is re-reading — a Retry in
+  // flight takes the notice down, so the retry is seen to happen.
+  const summaryQuery = useDashboardSummary();
+  const summary = summaryQuery.data ?? null;
+  const summaryError = summaryQuery.isFetching ? null : summaryQuery.error;
+  // A re-read that failed keeps the last counts on screen (the cache does): the notice then says
+  // they are the last answer and when it was read, not that the summary could not be loaded
+  // over tiles that show it (review of C7).
+  const summaryStale = summaryError != null && summary !== null;
+  const loadSummary = () => void summaryQuery.refetch();
 
-  const loadSummary = useCallback(() => {
-    setSummaryError(null);
-    api
-      .getDashboardSummary()
-      .then((s) => setSummary(s))
-      .catch((err: unknown) => setSummaryError(err));
-  }, []);
+  // What waits on a person: the server's items, plus the jobs this tab knows failed (the top bar keeps
+  // that list fresh on every page). A failed dataset or product the server lists is that row, once.
+  const jobs = useJobsStore((s) => s.jobs);
+  const jobsState = useJobsStore((s) => s.loadState);
+  const jobsError = useJobsStore((s) => s.loadError);
+  const dismissedJobs = useJobsStore((s) => s.dismissed);
+  const activeProjectId = useProjectsStore((s) => s.activeProjectId);
 
   useEffect(() => {
     void load();
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    loadSummary();
-    // `load` is a zustand action and `loadSummary` a memoised callback — both stable — so
-    // this still runs exactly once on mount.
-  }, [load, loadSummary]);
+    // `load` is a zustand action — stable — so this still runs exactly once on mount.
+  }, [load]);
+
+  // Each project numbers its own versions: the schema tile and the checklist read the project the
+  // person works in. Until the project list is read, "no project chosen" would be a guess.
+  const projectsKnown = projectsStatus === 'ready' || projectsStatus === 'error';
+  const schema = summary ? projectSchemaOf(summary, activeProjectId) : null;
+  const activeProject = projects.find((p) => p.id === activeProjectId);
+  const activeProjectName = activeProject ? projectShownName(activeProject, projects) : null;
 
   const stats: StatTile[] = useMemo(() => {
     // A tile that could not load says so; it never reads as a zero (J1-F7).
     const failed = !summary && summaryError != null;
+    const unchosen = !!summary && summary.projects > 0 && activeProjectId === null;
+    const waiting = !!summary && summary.projects > 0 && activeProjectId === null && !projectsKnown;
     const val = (n: number | undefined) => (summary ? String(n ?? 0).padStart(2, '0') : '—');
     const delta = (text: string) => (failed ? "couldn't load" : summary ? text : 'loading');
 
@@ -62,7 +89,6 @@ export const DashboardView: React.FC = () => {
         label: 'projects',
         value: val(summary?.projects),
         delta: delta('visible to you'),
-        tone: 'var(--primary)',
         icon: <FolderGit size={14} className="text-primary" />,
       },
       {
@@ -70,110 +96,111 @@ export const DashboardView: React.FC = () => {
         label: 'repositories',
         value: val(summary?.repositories),
         delta: delta('registered sources'),
-        tone: 'var(--muted-foreground)',
         icon: <Database size={14} className="text-muted-foreground" />,
       },
       {
         key: 'datasets',
         label: 'datasets',
         value: val(summary?.datasets),
-        delta: delta(summary ? `${summary.readyDatasets} bootstrapped` : ''),
-        tone: 'var(--success)',
-        icon: <CheckCircle2 size={14} className="text-emerald-500" />,
+        delta: delta(summary ? `${summary.readyDatasets} ready` : ''),
+        icon: <CheckCircle2 size={14} className="text-success" />,
       },
       {
         key: 'schema',
         label: 'active schema',
-        value: summary ? (summary.activeSchemaVersion !== null ? `v${summary.activeSchemaVersion}` : 'none') : '—',
-        delta: delta(summary?.activeSchemaVersion != null ? 'promoted' : 'nothing promoted yet'),
-        tone: 'var(--warning)',
-        icon: <Layers size={14} className="text-amber-500" />,
+        value: !summary || unchosen ? '—' : schema?.activeSchemaVersion != null ? `v${schema.activeSchemaVersion}` : 'none',
+        delta: delta(waiting ? 'reading your projects' : unchosen ? 'choose a project'
+          : schema?.activeSchemaVersion != null ? `promoted${activeProjectName ? ` in ${activeProjectName}` : ''}`
+          : 'nothing promoted yet'),
+        icon: <Layers size={14} className="text-warning" />,
       },
     ];
-  }, [summary, summaryError]);
+  }, [summary, summaryError, schema, activeProjectId, activeProjectName, projectsKnown]);
 
   // No progress column (J1-F10): nothing ever wrote the field, so every project read 0 %
   // forever, a promoted one included.
   const projCols: Column[] = [
-    { key: 'idx', label: '', width: '28px', num: true, mono: true },
+    { key: 'idx', label: '', srLabel: 'Row', width: '28px', num: true, mono: true },
     { key: 'name', label: 'project', mono: true },
     { key: 'status', label: 'status', width: '110px' },
-    { key: 'updated', label: 'created', width: '150px', align: 'right', mono: true },
+    { key: 'createdAt', label: 'created', width: '150px', align: 'right', mono: true },
   ];
 
   const recentProjectsMapped = useMemo(() => {
-    const list = projects || [];
-    return list.slice(0, 5).map((p, index) => {
-      let updatedTime = '—';
-      if (p.createdAt) {
-        // Full date, not time-of-day: "14:32" under a column labeled "created" made a
-        // project from last month read as today's (redesign brief, dashboard MED).
-        const d = new Date(p.createdAt);
-        const pad = (n: number) => String(n).padStart(2, '0');
-        updatedTime = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-      }
+    return projects.slice(0, 5).map((p, index) => {
       return {
         id: p.id,
         idx: String(index + 1).padStart(2, '0'),
-        name: p.name,
+        name: projectShownName(p, projects),
         color: p.color,
-        status: (p.status || 'ACTIVE').toLowerCase(),
-        updated: updatedTime,
+        status: projectStatus(p),
+        createdAt: p.createdAt ?? null,
       };
     });
   }, [projects]);
 
-  /** Audit rows rendered as log lines. The level is INFO because that is what an audit row is. */
-  const auditRows: LogRow[] = useMemo(() => {
-    if (!summary) return [];
-    return summary.recentAudit.map((e) => {
-      const d = new Date(e.ts);
-      const time = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(
-        d.getSeconds(),
-      ).padStart(2, '0')}`;
-      return {
-        time,
-        lvl: 'INFO',
-        src: e.action,
-        msg: `${e.target}${e.actor ? `  by ${e.actor.slice(0, 8)}` : '  by system'}`,
-      };
-    });
-  }, [summary]);
-
-  const statusVar = (s: string): 'ok' | 'warn' | 'idle' => {
-    if (s === 'active') return 'ok';
-    if (s === 'review') return 'warn';
-    return 'idle';
-  };
+  const projectNames = useMemo(() => projectShownNames(projects), [projects]);
+  const attention = useMemo(
+    () => (summary
+      ? attentionRows({ items: summary.attention, jobs: Object.values(jobs), dismissed: dismissedJobs, projectNames })
+      : []),
+    [summary, jobs, dismissedJobs, projectNames],
+  );
+  // The project a setup step opens on: the one being worked in, else the first the person can see.
+  const setupProjectId = preferredProjectId(projects, activeProjectId) || null;
 
   // The row opens ITS project, not the list (J1-F10), and makes it the working project.
+  // The project's panel is addressable (`/projects?project=<id>`, C4), so a row opens it by URL.
   const openProject = (row: { id: string }) => {
     setActiveProject(row.id);
-    navigate('/projects', { state: { open: row.id } });
+    navigate(projectPath(row.id));
   };
 
   return (
-    <div className="flex-grow flex flex-col p-6 gap-6 overflow-hidden min-h-0 select-none">
+    // Two columns that each scroll inside themselves from 1024 px; below it one column, and the page
+    // scrolls as a whole (D1) — fixed to the window with each card clipped, a phone showed one row
+    // of the projects and the first line of the activity with no way to the rest.
+    <div className="flex-grow flex flex-col p-4 sm:p-6 gap-6 lg:overflow-hidden max-lg:overflow-y-auto min-h-0">
       {summaryError != null && (
         <ErrorNotice
           compact
           testId="dashboard-summary-error"
-          title="Couldn't load the workspace summary"
+          title={summaryStale ? "Couldn't refresh the workspace summary" : "Couldn't load the workspace summary"}
           error={summaryError}
           onRetry={loadSummary}
-        />
+        >
+          {summaryStale && (
+            <span className="text-[11px] text-muted-foreground">{shownFromReadAt(summaryQuery.dataUpdatedAt)}</span>
+          )}
+        </ErrorNotice>
       )}
 
       <div id="tour-dashboard-stats">
         <StatStrip tiles={stats} />
       </div>
 
-      {/* First-run orientation, from the server's own counts (J1-F2, J1-F3). */}
-      {summary && <GettingStarted guide={orientation(summary)} />}
+      {/* What is waiting on a person, each row linked to its fix (J1-F11, J1-P9). Above the setup
+          checklist: a failure is more urgent than a step not yet taken. */}
+      {summary && (
+        <NeedsAttention
+          rows={attention}
+          moreOnServer={Math.max(0, summary.attentionTotal - summary.attention.length)}
+          jobsState={jobsState}
+          jobsError={jobsError}
+          // The attention list covers every project the person reads, so its all-clear does too.
+          calm={summary.datasets > 0 || summary.repositories > 0 || summary.projectSchemas.some((p) => p.activeSchemaVersion !== null)}
+        />
+      )}
+
+      {/* First-run orientation, from the server's own counts (J1-F2, J1-F3); each step opens its
+          page with the person's project selected. */}
+      {summary && (projectsKnown || summary.projects === 0) && (
+        <GettingStarted guide={orientation(summary, activeProjectId)} projectId={setupProjectId} />
+      )}
 
       {/* Main grid: projects | audit feed */}
-      <div className="flex-grow grid grid-cols-1 lg:grid-cols-[1.5fr_1fr] gap-6 overflow-hidden min-h-0">
-        <div className="overflow-y-auto">
+      <div className="lg:flex-grow grid grid-cols-1 lg:grid-cols-[1.5fr_1fr] gap-6 lg:overflow-hidden lg:min-h-0">
+        <div className="lg:overflow-y-auto">
           <DataTable
             command="Projects"
             columns={projCols}
@@ -200,7 +227,7 @@ export const DashboardView: React.FC = () => {
                     onClick={() => navigate('/projects', { state: { create: true } })}
                     className="h-8 px-4 rounded-md border border-primary/50 bg-primary/10 text-primary text-[12.5px] font-semibold hover:bg-primary/20 transition-colors cursor-pointer"
                   >
-                    + Create your first project
+                    + Create project
                   </button>
                 </div>
               )
@@ -209,36 +236,36 @@ export const DashboardView: React.FC = () => {
               name: (row) => (
                 <span className="inline-flex items-center gap-2">
                   <span
+                    aria-hidden="true"
                     className="w-1.5 h-1.5 rounded-full shrink-0"
                     style={{ backgroundColor: row.color || 'var(--primary)' }}
                   />
-                  <span>{row.name}</span>
+                  {/* A link to the project's panel: the keyboard's way to what a row click does. */}
+                  <Link
+                    to={projectPath(row.id)}
+                    onClick={() => setActiveProject(row.id)}
+                    data-row-primary
+                    className="text-foreground hover:underline underline-offset-2 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm"
+                  >
+                    {row.name}
+                  </Link>
                 </span>
               ),
               status: (row) => (
-                <StatusDot variant={statusVar(row.status)} label={row.status} />
+                <StatusDot variant={row.status.variant} label={row.status.label} />
               ),
+              // The full date, not a time of day ("14:32" under "created" made a project from last
+              // month read as today's), with the exact instant in UTC on hover (D3).
+              createdAt: (row) => (row.createdAt ? <Time at={row.createdAt} precision="date" /> : '—'),
             }}
           />
         </div>
 
-        <div id="tour-dashboard-activity" className="overflow-y-auto">
-          <TerminalCard command="Recent activity">
-            {/* The other half of the summary payload the tiles read: while it loads, or after it
-                failed, "No log entries." would be a claim about the audit log (FRONTEND-6). */}
-            <TailLog
-              rows={auditRows}
-              emptyMessage={
-                summary ? 'No activity recorded yet.'
-                  : summaryError != null ? "Couldn't load recent activity — see the notice above."
-                    : 'loading activity…'
-              }
-            />
-          </TerminalCard>
+        <div id="tour-dashboard-activity" className="lg:overflow-y-auto">
+          {/* Its own read, so its own loading and failure: the summary's notice above does not speak for it. */}
+          <RecentActivity />
         </div>
       </div>
     </div>
   );
 };
-
-export default DashboardView;

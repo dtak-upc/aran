@@ -24,6 +24,11 @@ const PATTERNS = [
   [/\bintegrates? [^.,\n]{1,60}, and \w+ integrates?\b/i, 'closing slogan'],
 ];
 
+// The site turns on Docusaurus's v4 behaviour, which reads an admonition's title only in
+// brackets. `:::note Title` builds without an error and shows on the page as plain text,
+// `:::` marks included, so the build cannot be the gate for it.
+const ADMONITION_TITLE = /^:::[a-z]+[ \t]+\S/;
+
 function walk(dir, out = []) {
   for (const name of readdirSync(dir)) {
     if (name === 'node_modules' || name === 'build' || name.startsWith('.')) continue;
@@ -60,6 +65,9 @@ for (const file of files) {
   text.split('\n').forEach((line, i) => {
     for (const [re, label] of PATTERNS) {
       if (re.test(line)) problems.push(`line ${i + 1}: ${label}: ${line.trim().slice(0, 90)}`);
+    }
+    if (ADMONITION_TITLE.test(line)) {
+      problems.push(`line ${i + 1}: admonition title after a space; write :::kind[Title]`);
     }
   });
 

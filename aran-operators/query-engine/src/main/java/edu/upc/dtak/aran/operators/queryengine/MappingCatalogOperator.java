@@ -5,11 +5,15 @@ import edu.upc.dtak.aran.core.domain.DeclaredForeignKey;
 import edu.upc.dtak.aran.core.domain.DeclaredForeignKeyRepository;
 import edu.upc.dtak.aran.core.domain.GraphStore;
 import edu.upc.dtak.aran.core.domain.GraphVersion;
+import edu.upc.dtak.aran.core.domain.NxVocab;
+import edu.upc.dtak.aran.core.domain.SchemaGraphs;
+import edu.upc.dtak.aran.core.domain.WrapperSqlValidator;
 import edu.upc.dtak.aran.core.operator.OperationSpec;
 import edu.upc.dtak.aran.core.operator.Operator;
 import edu.upc.dtak.aran.core.operator.OperatorManifest;
 import edu.upc.dtak.aran.core.operator.OperatorRequest;
 import edu.upc.dtak.aran.core.operator.OperatorResult;
+import edu.upc.dtak.aran.core.operator.ParameterSpec;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
 import edu.upc.dtak.aran.core.domain.ColumnProfile;
 import edu.upc.dtak.aran.core.source.HarvestedColumnProfiles;
@@ -21,10 +25,13 @@ import org.apache.jena.query.ResultSet;
 import org.apache.jena.rdf.model.Model;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
+import java.util.UUID;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -37,6 +44,8 @@ import java.util.stream.Collectors;
 @NullMarked
 public class MappingCatalogOperator implements Operator, CatalogCacheInvalidator {
 
+    private static final Logger log = LoggerFactory.getLogger(MappingCatalogOperator.class);
+
     private final GraphStore graphStore;
     private final @Nullable ProfileStatsSource profileStats;
     /**
@@ -48,14 +57,15 @@ public class MappingCatalogOperator implements Operator, CatalogCacheInvalidator
      */
     private final @Nullable DeclaredForeignKeyRepository declaredForeignKeys;
     /**
-     * One entry per tenant, holding the catalog for that tenant's currently-active schema
-     * version.
+     * One entry per (tenant, project), holding the catalog for that project's currently-active
+     * schema version. Keyed by project because each project has its own live schema: a catalog
+     * served to another project would let it query classes it cannot read.
      *
      * <p>Previously keyed by {@code tenant:versionId}, which never evicted: every promotion
      * added a new entry and left the superseded catalog resident for the life of the process,
      * so memory grew without bound with promotion count × tenant count. Keying by tenant and
      * carrying the version id in the value keeps the invalidate-on-promote behaviour — a
-     * version change is a miss — while bounding the map at the number of tenants.
+     * version change is a miss — while bounding the map at the number of projects.
      */
     private record CachedCatalog(String versionId, MappingCatalog catalog) {}
 
@@ -101,15 +111,20 @@ public class MappingCatalogOperator implements Operator, CatalogCacheInvalidator
     @Override
     public OperatorManifest manifest() {
         return new OperatorManifest(getOperatorId(), getDisplayName(), List.of(
-                new OperationSpec("default", "Compute and return the full mapping catalog", false, List.of())
+                new OperationSpec("default", "Compute and return the full mapping catalog", false, List.of(
+                        ParameterSpec.required("projectId", "The project whose live schema is read")))
         ));
     }
 
     @Override
     public OperatorResult execute(OperatorRequest request) {
         TenantContext tenant = new TenantContext(request.tenantId());
+        UUID projectId = edu.upc.dtak.aran.core.util.Ids.parseOrNull(request.parameters().get("projectId"));
+        if (projectId == null) {
+            return OperatorResult.failure("MISSING_PARAMETER", QueryEngineOperator.PROJECT_REQUIRED);
+        }
         try {
-            MappingCatalog catalog = getCatalog(tenant);
+            MappingCatalog catalog = getCatalog(tenant, projectId);
             return OperatorResult.success(Map.of(
                     "status", "ok",
                     "classesCount", String.valueOf(catalog.classes().size()),
@@ -122,25 +137,25 @@ public class MappingCatalogOperator implements Operator, CatalogCacheInvalidator
         }
     }
 
-    public MappingCatalog getCatalog(TenantContext tenant) {
-        GraphVersion current = graphStore.currentVersion(tenant);
+    public MappingCatalog getCatalog(TenantContext tenant, UUID projectId) {
+        GraphVersion current = graphStore.currentVersion(tenant, projectId);
         if (current == null) {
             return new MappingCatalog(Map.of(), List.of(), List.of(), null);
         }
         String versionId = String.valueOf(current.id());
         // compute() rather than computeIfAbsent(): a promoted version must replace the
         // superseded entry rather than sit alongside it.
-        return cache.compute(tenant.value(), (k, cached) ->
+        return cache.compute(cacheKey(tenant, projectId), (k, cached) ->
                 cached != null && cached.versionId().equals(versionId)
                         ? cached
-                        : new CachedCatalog(versionId, buildCatalog(tenant, current))
+                        : new CachedCatalog(versionId, buildCatalog(tenant, projectId, current))
         ).catalog();
     }
 
     /**
      * {@inheritDoc}
      *
-     * <p>Evicts the tenant's entry so the next {@link #getCatalog} rebuilds even though the graph
+     * <p>Evicts every one of the tenant's project entries so the next {@link #getCatalog} rebuilds even though the graph
      * version is unchanged. The cache is keyed by version specifically so a promotion is a miss;
      * this is the one other thing that must force a rebuild — a relational catalog harvest writing
      * {@code declared_foreign_key} rows or HARVESTED profiles without promoting the graph, including
@@ -151,14 +166,36 @@ public class MappingCatalogOperator implements Operator, CatalogCacheInvalidator
      */
     @Override
     public void invalidate(TenantContext tenant) {
-        cache.remove(tenant.value());
+        // Every project of the tenant: a harvest is about a repository, and every project's
+        // catalog that reads one of its datasets must see the change. The others rebuild for
+        // nothing, which costs a graph read and nothing else.
+        String prefix = tenant.value() + "/";
+        cache.keySet().removeIf(key -> key.startsWith(prefix));
     }
 
-    private MappingCatalog buildCatalog(TenantContext tenant, GraphVersion version) {
-        // The promoted G_I lives in urn:aran:schema (promote COPYs the draft into it).
+    private static String cacheKey(TenantContext tenant, UUID projectId) {
+        return tenant.value() + "/" + projectId;
+    }
+
+    /**
+     * Refuses the whole catalog when a graph wrapper fails the screen. The text is spliced into a
+     * view and executed by every query over its class, and a graph can be written by more than
+     * the save path that validates wrappers. Dropping the class instead would answer queries
+     * with its rows silently missing; failing names the class so the wrapper can be saved again.
+     */
+    private static void requireScreenedWrapper(String srcClass, String wrapperSql) {
+        String refused = WrapperSqlValidator.findForbiddenConstruct(wrapperSql);
+        if (refused != null) {
+            throw new IllegalStateException("The active schema's wrapper for source class '"
+                    + srcClass + "' is refused (" + refused + "). No query runs until the class's"
+                    + " wrapper is saved again and a new schema version is promoted.");
+        }
+    }
+
+    private MappingCatalog buildCatalog(TenantContext tenant, UUID projectId, GraphVersion version) {
+        // The promoted G_I lives in the project's live graph (promote PUTs the draft into it).
         // Read it explicitly; cache remains keyed by version id so a new promotion invalidates.
-        Model model = graphStore.query(tenant,
-                "CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <urn:aran:schema> { ?s ?p ?o } }");
+        Model model = graphStore.query(tenant, SchemaGraphs.constructAll(SchemaGraphs.active(projectId)));
 
         Map<String, MappingCatalog.IntegratedClass> classesMap = new HashMap<>();
         List<MappingCatalog.JoinProperty> joinProperties = new ArrayList<>();
@@ -184,7 +221,7 @@ public class MappingCatalogOperator implements Operator, CatalogCacheInvalidator
             PREFIX rdf:  <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
             PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
             PREFIX xsd:  <http://www.w3.org/2001/XMLSchema#>
-            PREFIX nx:   <http://www.essi.upc.edu/DTIM/NextiaDI/>
+            PREFIX nx:   <%s>
 
             SELECT ?intClass ?srcClass ?datasetId ?wrapperSql ?srcProp ?targetProp ?range ?sourceRef ?expansion WHERE {
               ?intClass a nx:IntegratedResource ; a rdfs:Class .
@@ -211,8 +248,8 @@ public class MappingCatalogOperator implements Operator, CatalogCacheInvalidator
                   OPTIONAL { ?srcProp nx:sourceRef ?sourceRef . }
               }
             }
-            ORDER BY ?intClass ?srcClass
-            """;
+            ORDER BY ?intClass ?srcClass ?srcProp
+            """.formatted(NxVocab.NS);
 
         Map<String, Map<String, MappingCatalog.SourceView>> tempViews = new HashMap<>();
         // Per source class: raw physical column name (nx:sourceRef) → source property IRI.
@@ -243,7 +280,7 @@ public class MappingCatalogOperator implements Operator, CatalogCacheInvalidator
                 // Per srcClass, like datasetId/wrapperSql above — every row for this srcClass
                 // binds the same value (or none), so reading it here and using it only on the
                 // putIfAbsent below (first row wins) is correct.
-                String expansionStatus = "OPAQUE";
+                String expansionStatus = MappingCatalog.SourceView.OPAQUE;
                 if (qs.contains("expansion")) {
                     var expNode = qs.get("expansion");
                     if (expNode != null && expNode.isLiteral()) {
@@ -253,6 +290,9 @@ public class MappingCatalogOperator implements Operator, CatalogCacheInvalidator
 
                 tempViews.putIfAbsent(intClass, new HashMap<>());
                 Map<String, MappingCatalog.SourceView> viewsForInt = tempViews.get(intClass);
+                if (!viewsForInt.containsKey(srcClass)) {
+                    requireScreenedWrapper(srcClass, wrapperSql);
+                }
 
                 viewsForInt.putIfAbsent(srcClass, new MappingCatalog.SourceView(
                         datasetId, wrapperSql, new HashMap<>(), 0L, List.of(), srcClass,
@@ -265,6 +305,17 @@ public class MappingCatalogOperator implements Operator, CatalogCacheInvalidator
                 if (qs.contains("srcProp") && qs.contains("targetProp")) {
                     String srcProp = qs.getResource("srcProp").getURI();
                     String targetProp = qs.getResource("targetProp").getURI();
+                    String taken = view.columnMap().get(targetProp);
+                    if (taken != null && !taken.equals(srcProp)) {
+                        // Two columns of one source class under one integrated property: the
+                        // view has room for one. Alignment refuses the shape; a graph that
+                        // already holds it keeps the first column by IRI (the ORDER BY above),
+                        // so a recompile or a restart cannot swap which one is served.
+                        log.warn("Integrated property {} of class {} takes two columns of source"
+                                + " class {}: serving {}, leaving out {}",
+                                targetProp, intClass, srcClass, taken, srcProp);
+                        continue;
+                    }
                     view.columnMap().put(targetProp, srcProp);
                     if (qs.contains("range")) {
                         view.columnTypes().put(targetProp, qs.getResource("range").getURI());
@@ -305,7 +356,7 @@ public class MappingCatalogOperator implements Operator, CatalogCacheInvalidator
                     // WRAPPER_OUTPUT row for it exists — it already plans over its own src_
                     // relation (WrapperExpansion), which SrcTable (Phase 3A) must keep reading
                     // SNAPSHOT-subject evidence for.
-                    if ("OPAQUE".equals(sv.expansionStatus())) {
+                    if (MappingCatalog.SourceView.OPAQUE.equals(sv.expansionStatus())) {
                         ProfileStatsSource.DatasetStats wrapperOutput =
                                 ProfileStatsSource.wrapperOutputFor(stats.profiles(), sv.srcClass());
                         if (wrapperOutput.isEmpty()) {
@@ -318,26 +369,15 @@ public class MappingCatalogOperator implements Operator, CatalogCacheInvalidator
                                     .federatedLiveFor(stats.profiles(), sv.srcClass());
                         }
                         if (!wrapperOutput.isEmpty()) {
-                            e.setValue(new MappingCatalog.SourceView(
-                                    sv.datasetId(), sv.wrapperSql(), sv.columnMap(),
-                                    wrapperOutput.rowCount(), wrapperOutput.profiles(),
-                                    sv.srcClass(), sv.columnTypes(),
-                                    sv.sourceRefs(), sv.expansionStatus()));
+                            e.setValue(sv.withEvidence(
+                                    wrapperOutput.rowCount(), wrapperOutput.profiles()));
                             continue;
                         }
                     }
 
-                    // Rebuilds the view to carry the fresh row count/profiles, so it must
-                    // pass columnTypes/sourceRefs/expansionStatus through explicitly too —
-                    // the 7-arg constructor is a convenience that defaults the latter two
-                    // (and an even shorter one columnTypes too), which would silently discard
-                    // every range/raw-ref/verified-expansion fact already harvested for this
-                    // source (the exact phase-2 wipe bug — see
-                    // sourceMetadataSurvivesProfileStatsReconstruction).
-                    //
                     // Profiles arrive keyed by the RAW physical column name (freyja profiles
                     // the snapshot, not the wrapper view), but every plan-time lookup
-                    // (WrapperTable.profileAt and its three siblings) resolves ordinal →
+                    // (SourceView.profileOf, and the key checks' own scan) resolves ordinal →
                     // columnMap VALUE → profile by name equality — and columnMap values are
                     // source-property IRIs, the wrapper view's own column names. Without the
                     // rename below no profile ever matched on a real bootstrapped catalog,
@@ -355,11 +395,8 @@ public class MappingCatalogOperator implements Operator, CatalogCacheInvalidator
                     if (remapped.isEmpty()) {
                         continue;
                     }
-                    e.setValue(new MappingCatalog.SourceView(
-                            sv.datasetId(), sv.wrapperSql(), sv.columnMap(),
-                            ProfileStatsSource.estimateRowCount(remapped), remapped,
-                            sv.srcClass(), sv.columnTypes(),
-                            sv.sourceRefs(), sv.expansionStatus()));
+                    e.setValue(sv.withEvidence(
+                            ProfileStatsSource.estimateRowCount(remapped), remapped));
                 }
             }
         }
@@ -368,11 +405,7 @@ public class MappingCatalogOperator implements Operator, CatalogCacheInvalidator
             // Freeze each source view's columnMap/columnTypes/sourceRefs so the cached catalog
             // is fully immutable.
             List<MappingCatalog.SourceView> sources = entry.getValue().values().stream()
-                    .map(sv -> new MappingCatalog.SourceView(
-                            sv.datasetId(), sv.wrapperSql(), Map.copyOf(sv.columnMap()),
-                            sv.rowCount(), List.copyOf(sv.profiles()), sv.srcClass(),
-                            Map.copyOf(sv.columnTypes()), Map.copyOf(sv.sourceRefs()),
-                            sv.expansionStatus()))
+                    .map(MappingCatalog.SourceView::frozen)
                     .toList();
             classesMap.put(entry.getKey(), new MappingCatalog.IntegratedClass(entry.getKey(), sources));
         }
@@ -381,7 +414,7 @@ public class MappingCatalogOperator implements Operator, CatalogCacheInvalidator
         String query2 = """
             PREFIX rdf:  <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
             PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
-            PREFIX nx:   <http://www.essi.upc.edu/DTIM/NextiaDI/>
+            PREFIX nx:   <%s>
             
             # DISTINCT: one P_s accumulates an nx:joinOnLeft per contributing source (N sources
             # aligned onto the same join edge), which this pattern would cross-product into N×M
@@ -423,7 +456,7 @@ public class MappingCatalogOperator implements Operator, CatalogCacheInvalidator
               BIND(COALESCE(?ipLeft,  ?rawLeft)  AS ?leftCol)
               BIND(COALESCE(?ipRight, ?rawRight) AS ?rightCol)
             }
-            """;
+            """.formatted(NxVocab.NS);
 
         try (QueryExecution qexec = QueryExecutionFactory.create(query2, model)) {
             ResultSet rs = qexec.execSelect();
@@ -443,7 +476,7 @@ public class MappingCatalogOperator implements Operator, CatalogCacheInvalidator
         String query3 = """
             PREFIX rdf:  <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
             PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
-            PREFIX nx:   <http://www.essi.upc.edu/DTIM/NextiaDI/>
+            PREFIX nx:   <%s>
             
             SELECT ?objProp ?domainClass ?rangeClass WHERE {
               ?objProp a nx:IntegratedResource ; a rdf:Property ;
@@ -456,7 +489,7 @@ public class MappingCatalogOperator implements Operator, CatalogCacheInvalidator
               # otherwise every join is double-counted as an object property.
               FILTER NOT EXISTS { ?objProp a nx:JoinProperty }
             }
-            """;
+            """.formatted(NxVocab.NS);
 
         try (QueryExecution qexec = QueryExecutionFactory.create(query3, model)) {
             ResultSet rs = qexec.execSelect();
@@ -521,48 +554,30 @@ public class MappingCatalogOperator implements Operator, CatalogCacheInvalidator
         // catalog harvest's HARVESTED one for a column — the coexistence both writers' merge
         // routines were already written for, and which the schema alone forbade. It also makes the
         // pair reachable here for the first time, and every plan-time lookup below this line
-        // resolves a column to a profile by FIRST NAME MATCH (WrapperTable.profileAt,
-        // WrapperStatistic/AranStatistic.isSingleColumnKey). Leaving both in would make NDV — and
+        // resolves a column to a profile by FIRST NAME MATCH (SourceView.profileOf,
+        // WrapperStatistic.isSingleColumnKey). Leaving both in would make NDV — and
         // whether the column is reported as a verified key at all — depend on row order, which is
         // not something a plan may depend on. Dropping the estimate wherever an exact measurement
-        // of the same column exists makes the preference explicit, and it is the one AranStatistic
+        // of the same column exists makes the preference explicit, and it is the one WrapperStatistic
         // already encodes by refusing to derive a key from a HARVESTED row at all. A HARVESTED row
         // for a column freyja never profiled passes through untouched: a federated dataset with no
         // snapshot still costs off its harvest.
         Set<String> exactlyProfiled = profiles.stream()
-                .filter(p -> "SNAPSHOT".equals(p.subject()))
+                .filter(ColumnProfile::measuredOverSnapshotRows)
                 .map(ColumnProfile::columnName)
                 .collect(Collectors.toSet());
         return profiles.stream()
                 // Class-scoped, wrapper-shaped subjects are not evidence about the physical
                 // snapshot this path describes — FEDERATED_LIVE for the same reason as
                 // WRAPPER_OUTPUT (Gap 2 follow-up: its column names are property IRIs too).
-                .filter(p -> !"WRAPPER_OUTPUT".equals(p.subject())
+                .filter(p -> !ColumnProfile.SUBJECT_WRAPPER_OUTPUT.equals(p.subject())
                         && !ColumnProfile.SUBJECT_FEDERATED_LIVE.equals(p.subject()))
                 .filter(p -> !(HarvestedColumnProfiles.SUBJECT.equals(p.subject())
                         && exactlyProfiled.contains(p.columnName())))
                 .map(p -> {
                     String propIri = refToPropIri.get(p.columnName());
-                    return propIri == null ? p : withColumnName(p, propIri);
+                    return propIri == null ? p : p.withColumnName(propIri);
                 })
                 .toList();
-    }
-
-    /** Copies every component, subject/classIri included — a rename must never reset either. */
-    private static ColumnProfile withColumnName(ColumnProfile p, String columnName) {
-        return new ColumnProfile(
-                p.id(), p.datasetId(), columnName, p.columnIndex(), p.sourceType(),
-                p.cardinality(), p.entropy(), p.uniqueness(), p.incompleteness(),
-                p.frequencyAvg(), p.frequencyMin(), p.frequencyMax(), p.frequencySd(),
-                p.frequencyIqr(),
-                p.valPctMin(), p.valPctMax(), p.valPctStd(), p.constancy(),
-                p.lenMaxWord(), p.lenMinWord(), p.lenAvgWord(),
-                p.numberWords(), p.wordsCntMax(), p.wordsCntMin(), p.wordsCntAvg(),
-                p.wordsCntSd(),
-                p.firstWord(), p.lastWord(),
-                p.isEmpty(), p.isBinary(),
-                p.commonValues(), p.commonValuesSoundex(),
-                p.subject(), p.classIri(),
-                p.valueHashSample());
     }
 }

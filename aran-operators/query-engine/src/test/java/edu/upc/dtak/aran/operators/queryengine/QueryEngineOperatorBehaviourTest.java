@@ -1,24 +1,27 @@
 package edu.upc.dtak.aran.operators.queryengine;
 
+import edu.upc.dtak.aran.core.testing.TestProjects;
+
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import edu.upc.dtak.aran.core.domain.DataRepositoryRepository;
 import edu.upc.dtak.aran.core.domain.Dataset;
 import edu.upc.dtak.aran.core.domain.DatasetRepository;
 import edu.upc.dtak.aran.core.domain.GraphStore;
-import edu.upc.dtak.aran.core.domain.IntegrationModelRepository;
 import edu.upc.dtak.aran.core.domain.LakeClient;
 import edu.upc.dtak.aran.core.domain.ProductColumn;
 import edu.upc.dtak.aran.core.operator.OperatorRequest;
 import edu.upc.dtak.aran.core.operator.OperatorResult;
-import org.apache.jena.rdf.model.Model;
+import edu.upc.dtak.aran.core.service.DependencyUnavailableException;
+import edu.upc.dtak.aran.core.testing.ParquetFiles;
 import org.apache.jena.rdf.model.ModelFactory;
-import org.apache.jena.rdf.model.Resource;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
@@ -29,6 +32,10 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
+import static edu.upc.dtak.aran.operators.queryengine.QueryEngineFixtures.TENANT;
+import static edu.upc.dtak.aran.operators.queryengine.QueryEngineFixtures.pinSnapshot;
+import static edu.upc.dtak.aran.operators.queryengine.QueryEngineFixtures.stubLakeText;
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.joinCatalog;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -43,32 +50,23 @@ import static org.mockito.Mockito.when;
  */
 class QueryEngineOperatorBehaviourTest {
 
-    private static final String TENANT = "11111111-1111-1111-1111-111111111111";
-
     private final MappingCatalogOperator catalogOperator = mock(MappingCatalogOperator.class);
     // A field (not an inline mock() at the call site) so verify-wrapper's tests can stub the
     // (datasetId, snapshotId, format) triples snapshotResolver reads — see wireSnapshot below.
     private final GraphStore graphStore = mock(GraphStore.class);
     private final LakeClient lake = mock(LakeClient.class);
     private final ObjectMapper mapper = new ObjectMapper();
-    // Disabled cache: these tests exercise operator behaviour, not caching.
-    private final SnapshotCache snapshotCache = new SnapshotCache(lake, "", 0L);
     private final StubProductRepository products = new StubProductRepository();
     // A field so verify-wrapper's bind check can be told the dataset row's current snapshot.
     private final DatasetRepository datasets = mock(DatasetRepository.class);
 
     private QueryEngineOperator operator() {
-        return new QueryEngineOperator(
-                graphStore, catalogOperator, lake, mapper,
-                mock(IntegrationModelRepository.class),
-                datasets,
-                mock(DataRepositoryRepository.class),
-                snapshotCache,
-                products);
+        return QueryEngineFixtures.operator().graphStore(graphStore).catalogOperator(catalogOperator).lake(lake)
+                .mapper(mapper).datasets(datasets).products(products).build();
     }
 
     private static OperatorRequest request(String operation, Map<String, String> params) {
-        return new OperatorRequest(TENANT, null, operation, params);
+        return TestProjects.request(TENANT, null, operation, params);
     }
 
     // ── dispatch and guards ──────────────────────────────────────────────────
@@ -80,7 +78,33 @@ class QueryEngineOperatorBehaviourTest {
 
         assertThat(result.success()).isFalse();
         assertThat(result.errorCode()).isEqualTo("UNKNOWN_OPERATION");
-        assertThat(result.errorMessage()).contains("run-oql").contains("preview-parquet");
+        assertThat(result.errorMessage()).contains("run-oql").contains("preview-parquet")
+                .contains("constraint-impact");
+    }
+
+    @Test
+    @DisplayName("every operation the manifest advertises is one the dispatch serves")
+    void everyManifestOperationIsDispatched() {
+        QueryEngineOperator operator = operator();
+        for (var spec : operator.manifest().operations()) {
+            OperatorResult result = operator.execute(request(spec.name(), Map.of()));
+
+            assertThat(result.errorCode()).as(spec.name()).isNotEqualTo("UNKNOWN_OPERATION");
+        }
+    }
+
+    @Test
+    @DisplayName("every operation is refused without a project, before it reads any catalog")
+    void everyOperationRequiresAProject() {
+        QueryEngineOperator operator = operator();
+        for (var spec : operator.manifest().operations()) {
+            OperatorResult result = operator.execute(new edu.upc.dtak.aran.core.operator.OperatorRequest(
+                    TENANT, null, spec.name(), Map.of("oql", "SELECT Paper.title FROM Paper")));
+
+            assertThat(result.errorCode()).as(spec.name()).isEqualTo("MISSING_PARAMETER");
+            assertThat(result.errorMessage()).as(spec.name()).isEqualTo(QueryEngineOperator.PROJECT_REQUIRED);
+        }
+        org.mockito.Mockito.verifyNoInteractions(catalogOperator);
     }
 
     @Test
@@ -118,7 +142,7 @@ class QueryEngineOperatorBehaviourTest {
     @Test
     @DisplayName("an unparseable tenant id fails as a message, not a stack trace")
     void badTenantId() {
-        OperatorResult result = operator().execute(new OperatorRequest(
+        OperatorResult result = operator().execute(TestProjects.request(
                 "not-a-uuid", null, "preview-parquet",
                 Map.of("snapshotId", UUID.randomUUID().toString())));
 
@@ -134,7 +158,7 @@ class QueryEngineOperatorBehaviourTest {
         // Everything in this operator that touches DuckDB wraps failures in a RuntimeException
         // with a constant message ("Query execution failed"), and the catch-all used to report
         // e.getMessage(). A user who mistyped a column name was told nothing at all.
-        when(catalogOperator.getCatalog(any())).thenThrow(
+        when(catalogOperator.getCatalog(any(), any())).thenThrow(
                 new RuntimeException("Query execution failed",
                         new IllegalStateException("Binder Error: Referenced column \"titel\" not found")));
 
@@ -148,36 +172,47 @@ class QueryEngineOperatorBehaviourTest {
                 .contains("titel");
     }
 
-    // ── rewrite-oql / run-oql plan shape ───────────────────────────────────────
+    @Test
+    @DisplayName("a lake that cannot be reached is reported as the outage, naming the lake, with none of the adapter's text")
+    void unreachableLakeIsAnOutageNotAFailedQuery() {
+        when(lake.downloadSnapshotTo(any(), anyString(), any())).thenThrow(new RuntimeException("wrapped",
+                new DependencyUnavailableException(DependencyUnavailableException.Component.LAKE,
+                        "Lake request GET http://lake.internal:8085/api/snapshots failed", null)));
 
-    private static final String NS  = "http://www.essi.upc.edu/DTIM/NextiaDI/";
-    private static final String SRC = NS + "source/";
-    private static final String ARTWORKS   = NS + "integration/Artworks";
-    private static final String IARTIST    = NS + "integration/IArtist";
-    private static final String P_TITLE    = NS + "integration/title";
-    private static final String P_NAME     = NS + "integration/name";
-    private static final String P_AID      = SRC + "art/artist_id";
-    private static final String P_ID       = SRC + "artist/id";
-    private static final String HAS_ARTIST = NS + "integration/hasArtist";
+        OperatorResult result = operator().execute(request("preview-parquet",
+                Map.of("snapshotId", UUID.randomUUID().toString())));
 
-    /** Same two-class join catalog as {@code PlanShapeTest.joinCatalog()} — a fixture already
-     * proven to optimize into JOIN-over-two-SCANs shape. */
-    private static MappingCatalog joinCatalog() {
-        var artworks = new MappingCatalog.IntegratedClass(ARTWORKS, List.of(
-                new MappingCatalog.SourceView("art", "SELECT 1",
-                        Map.of(P_TITLE, "title", P_AID, "artist_id"), 100L)));
-        var iartist = new MappingCatalog.IntegratedClass(IARTIST, List.of(
-                new MappingCatalog.SourceView("artist", "SELECT 1",
-                        Map.of(P_ID, "id", P_NAME, "name"), 10_000L)));
-        var join = new MappingCatalog.JoinProperty(HAS_ARTIST, ARTWORKS, IARTIST, P_AID, P_ID);
-        return new MappingCatalog(Map.of(ARTWORKS, artworks, IARTIST, iartist),
-                List.of(join), List.of(), "v1");
+        assertThat(result.success()).isFalse();
+        assertThat(result.errorCode()).isEqualTo("DEPENDENCY_UNAVAILABLE");
+        assertThat(result.data()).containsEntry("component", "LAKE");
+        assertThat(result.errorMessage()).startsWith("The lake storage service is not reachable right now.")
+                .doesNotContain("lake.internal");
     }
+
+    @Test
+    @DisplayName("a target the outbound guard refused is reported as refused, in the guard's words, not as a failed engine")
+    void refusedTargetIsReportedAsRefused() {
+        String refusal = "The Iceberg catalog named a location for table 'db.people' with the scheme"
+                + " 'file', which Aran does not read. A table's files must be under s3://, s3a://,"
+                + " http:// or https://.";
+        when(lake.downloadSnapshotTo(any(), anyString(), any())).thenThrow(new RuntimeException(
+                "Failed to prepare DuckDB executor: x",
+                new edu.upc.dtak.aran.core.net.OutboundAddressGuard.BlockedHostException(refusal)));
+
+        OperatorResult result = operator().execute(request("preview-parquet",
+                Map.of("snapshotId", UUID.randomUUID().toString())));
+
+        assertThat(result.success()).isFalse();
+        assertThat(result.errorCode()).isEqualTo("OUTBOUND_TARGET_REFUSED");
+        assertThat(result.errorMessage()).isEqualTo(refusal);
+    }
+
+    // ── rewrite-oql / run-oql plan shape ───────────────────────────────────────
 
     @Test
     @DisplayName("rewrite-oql payload carries planShape + planShapeText alongside the plan strings")
     void rewriteOqlCarriesPlanShape() {
-        when(catalogOperator.getCatalog(any())).thenReturn(joinCatalog());
+        when(catalogOperator.getCatalog(any(), any())).thenReturn(joinCatalog());
 
         OperatorResult result = operator().execute(request("rewrite-oql", Map.of(
                 "oql", "SELECT Artworks.title, IArtist.name AS artist "
@@ -196,7 +231,7 @@ class QueryEngineOperatorBehaviourTest {
     @DisplayName("rewrite-oql payload carries the columns a VIRTUAL product records as its "
             + "output_schema — derived from the row type, no execution")
     void rewriteOqlCarriesColumns() throws Exception {
-        when(catalogOperator.getCatalog(any())).thenReturn(joinCatalog());
+        when(catalogOperator.getCatalog(any(), any())).thenReturn(joinCatalog());
 
         OperatorResult result = operator().execute(request("rewrite-oql", Map.of(
                 "oql", "SELECT Artworks.title, IArtist.name AS artist "
@@ -222,11 +257,9 @@ class QueryEngineOperatorBehaviourTest {
     @Test
     @DisplayName("preview keeps numeric and boolean columns typed, like run and run-oql")
     void previewPreservesTypes() throws Exception {
-        Path parquet = writeParquet("SELECT 42 AS n, 'text' AS s, true AS b, NULL::INTEGER AS z");
+        Path parquet = ParquetFiles.write("aran-preview-test-", "SELECT 42 AS n, 'text' AS s, true AS b, NULL::INTEGER AS z");
         try {
-            when(lake.downloadSnapshot(any(UUID.class), anyString()))
-                    .thenReturn(new LakeClient.SnapshotBytes(
-                            Files.readAllBytes(parquet), "application/octet-stream"));
+            stubLakeFileOnly(parquet);
 
             OperatorResult result = operator().execute(request("preview-parquet",
                     Map.of("snapshotId", UUID.randomUUID().toString())));
@@ -250,11 +283,9 @@ class QueryEngineOperatorBehaviourTest {
     @Test
     @DisplayName("preview clamps the limit into range and reports truncation")
     void previewClampsLimit() throws Exception {
-        Path parquet = writeParquet("SELECT * FROM range(10) t(n)");
+        Path parquet = ParquetFiles.write("aran-preview-test-", "SELECT * FROM range(10) t(n)");
         try {
-            when(lake.downloadSnapshot(any(UUID.class), anyString()))
-                    .thenReturn(new LakeClient.SnapshotBytes(
-                            Files.readAllBytes(parquet), "application/octet-stream"));
+            stubLakeFileOnly(parquet);
 
             Map<String, String> params = new LinkedHashMap<>();
             params.put("snapshotId", UUID.randomUUID().toString());
@@ -274,9 +305,21 @@ class QueryEngineOperatorBehaviourTest {
         }
     }
 
+    /**
+     * The lake answers only by streaming {@code fixture} to the target file. The byte-array
+     * download throws, so a preview that still held the whole snapshot in the heap fails here.
+     */
+    private void stubLakeFileOnly(Path fixture) {
+        when(lake.downloadSnapshot(any(UUID.class), anyString()))
+                .thenThrow(new AssertionError("preview must not hold the snapshot as an array"));
+        when(lake.downloadSnapshotTo(any(UUID.class), anyString(), any(Path.class))).thenAnswer(call -> {
+            Files.copy(fixture, call.<Path>getArgument(2), StandardCopyOption.REPLACE_EXISTING);
+            return "application/octet-stream";
+        });
+    }
+
     // ── verify-wrapper (compile-time round-trip check) ─────────────────────────
 
-    private static final String NX = "http://www.essi.upc.edu/DTIM/NextiaDI/";
     private static final String VW_DATASET = "ds1";
     private static final String VW_CLASS = "urn:IThing";
     private static final String VW_PROP_A = "http://ex/a";
@@ -300,24 +343,15 @@ class QueryEngineOperatorBehaviourTest {
      *  the resolver creates. Mirrors {@code SourceSqlMaterializeTest.wireCatalogAndSnapshot}. */
     private void wireSnapshot(String datasetId, String json) {
         String snapshotId = "snap-" + datasetId;
-        Model m = ModelFactory.createDefaultModel();
-        Resource c = m.createResource("urn:snap-subject:" + datasetId);
-        m.add(c, m.createProperty(NX + "datasetId"), datasetId);
-        m.add(c, m.createProperty(NX + "snapshotId"), snapshotId);
-        m.add(c, m.createProperty(NX + "format"), "json");
-        when(graphStore.query(any(), anyString())).thenReturn(m);
-
-        when(lake.downloadSnapshotTo(any(), eq(snapshotId), any(Path.class))).thenAnswer(inv -> {
-            Path target = inv.getArgument(2);
-            Files.writeString(target, json);
-            return target.toAbsolutePath().toString();
-        });
+        when(graphStore.query(any(), anyString()))
+                .thenReturn(pinSnapshot(ModelFactory.createDefaultModel(), datasetId, snapshotId, "json"));
+        stubLakeText(lake, snapshotId, json);
     }
 
     @Test
     @DisplayName("verify-wrapper: a pure projection over the raw snapshot columns verifies as EXPANDED")
     void verifyWrapperPureProjectionIsExpanded() {
-        when(catalogOperator.getCatalog(any()))
+        when(catalogOperator.getCatalog(any(), any()))
                 .thenReturn(catalogWithSourceView(sourceViewForVerify(), VW_CLASS));
         wireSnapshot(VW_DATASET, "[{\"a\":\"x1\",\"b\":\"y1\"},{\"a\":\"x2\",\"b\":\"y2\"}]");
 
@@ -343,7 +377,7 @@ class QueryEngineOperatorBehaviourTest {
         var member = new MappingCatalog.SourceView(
                 VW_DATASET, "SELECT * FROM ${SNAPSHOT}", Map.of(), 0L, List.of(), sourceIri,
                 Map.of(), Map.of("a", VW_PROP_A, "b", VW_PROP_B), "OPAQUE");
-        when(catalogOperator.getCatalog(any()))
+        when(catalogOperator.getCatalog(any(), any()))
                 .thenReturn(catalogWithSourceView(member, integratedIri));
         wireSnapshot(VW_DATASET, "[{\"a\":\"x1\",\"b\":\"y1\"},{\"a\":\"x2\",\"b\":\"y2\"}]");
 
@@ -367,7 +401,7 @@ class QueryEngineOperatorBehaviourTest {
         // rootMessage is the one funnel every
         // client-facing failure string passes through — it must scrub key=value credential
         // tokens, whatever path the exception took.
-        when(catalogOperator.getCatalog(any())).thenThrow(new RuntimeException(
+        when(catalogOperator.getCatalog(any(), any())).thenThrow(new RuntimeException(
                 "IO Error: Unable to connect to Postgres at dbname=sales user=app"
                         + " password=hunter2 host=10.0.0.5 port=5432: connection refused"));
 
@@ -387,7 +421,7 @@ class QueryEngineOperatorBehaviourTest {
     void failureMessagesScrubAQuotedPasswordWhole() {
         // DuckDB's own spelling of the refusal: the DSN as PostgresEngine.dsn wrote it, libpq
         // quotes and \' escape included.
-        when(catalogOperator.getCatalog(any())).thenThrow(new RuntimeException(
+        when(catalogOperator.getCatalog(any(), any())).thenThrow(new RuntimeException(
                 "IO Error: Unable to connect to Postgres at \"dbname='sales' user='app'"
                         + " password='hunter2 tail\\'s' host='10.0.0.5' port=5432\":"
                         + " connection refused"));
@@ -410,7 +444,7 @@ class QueryEngineOperatorBehaviourTest {
         // gate (unrebuildablePart) refuses anything beyond Project/Filter/Sort over the scan,
         // forever. A verdict the planner will never honor is a lie on the badge
         // (audit WRAPPER_VERIFY-9, structural half; reachable since the V41 lookup fix).
-        when(catalogOperator.getCatalog(any()))
+        when(catalogOperator.getCatalog(any(), any()))
                 .thenReturn(catalogWithSourceView(sourceViewForVerify(), VW_CLASS));
         wireSnapshot(VW_DATASET, "[{\"a\":\"x1\",\"b\":\"y1\"},{\"a\":\"x2\",\"b\":\"y2\"}]");
 
@@ -427,7 +461,7 @@ class QueryEngineOperatorBehaviourTest {
     @DisplayName("verify-wrapper: a wrapper that does not plan over its raw columns is OPAQUE with a"
             + " reason, without ever touching the snapshot resolver or DuckDB")
     void verifyWrapperUnparseableIsOpaqueWithReason() {
-        when(catalogOperator.getCatalog(any()))
+        when(catalogOperator.getCatalog(any(), any()))
                 .thenReturn(catalogWithSourceView(sourceViewForVerify(), VW_CLASS));
         // Deliberately NOT calling wireSnapshot: graphStore/lake stay unstubbed. A resolver that
         // ran anyway would either NPE on graphStore.query()'s unstubbed null (caught by the
@@ -449,7 +483,7 @@ class QueryEngineOperatorBehaviourTest {
     @DisplayName("verify-wrapper: a dataset with no recorded snapshot is OPAQUE ('verify unavailable'),"
             + " not an operator failure")
     void verifyWrapperMissingSnapshotIsOpaqueVerifyUnavailable() {
-        when(catalogOperator.getCatalog(any()))
+        when(catalogOperator.getCatalog(any(), any()))
                 .thenReturn(catalogWithSourceView(sourceViewForVerify(), VW_CLASS));
         // A real (empty) model, not null: snapshotMap must find no entry for VW_DATASET, and
         // resolveReadExpression must throw "No snapshot recorded" rather than NPE-ing on a null
@@ -489,7 +523,7 @@ class QueryEngineOperatorBehaviourTest {
     @Test
     @DisplayName("verify-wrapper: a wrapper that renames a column its class reads reports it missing")
     void verifyWrapperReportsARenamedMappedColumn() {
-        when(catalogOperator.getCatalog(any()))
+        when(catalogOperator.getCatalog(any(), any()))
                 .thenReturn(catalogWithSourceView(mappedSourceView(), VW_CLASS));
         wireSnapshot(VW_DATASET, "[{\"a\":\"x1\",\"b\":\"y1\"}]");
 
@@ -506,7 +540,7 @@ class QueryEngineOperatorBehaviourTest {
     @DisplayName("verify-wrapper: each missing column comes with its raw source column, so the save"
             + " can tell a dropped alias from a column the source itself lost")
     void verifyWrapperNamesTheRawSourceColumnOfEachMissingOne() throws Exception {
-        when(catalogOperator.getCatalog(any()))
+        when(catalogOperator.getCatalog(any(), any()))
                 .thenReturn(catalogWithSourceView(mappedSourceView(), VW_CLASS));
         wireSnapshot(VW_DATASET, "[{\"a\":\"x1\"}]");
 
@@ -521,7 +555,7 @@ class QueryEngineOperatorBehaviourTest {
     @Test
     @DisplayName("verify-wrapper: a wrapper Calcite cannot plan is still checked for the columns it drops")
     void verifyWrapperChecksColumnsOfAnUnplannableWrapper() {
-        when(catalogOperator.getCatalog(any()))
+        when(catalogOperator.getCatalog(any(), any()))
                 .thenReturn(catalogWithSourceView(mappedSourceView(), VW_CLASS));
         wireSnapshot(VW_DATASET, "[{\"a\":\"x1\",\"b\":\"y1\"}]");
 
@@ -535,7 +569,7 @@ class QueryEngineOperatorBehaviourTest {
     @Test
     @DisplayName("verify-wrapper: a wrapper ending in a line comment is still checked for the columns it drops")
     void verifyWrapperEndingInALineCommentReportsTheDroppedColumn() {
-        when(catalogOperator.getCatalog(any()))
+        when(catalogOperator.getCatalog(any(), any()))
                 .thenReturn(catalogWithSourceView(mappedSourceView(), VW_CLASS));
         wireSnapshot(VW_DATASET, "[{\"a\":\"x1\",\"b\":\"y1\"}]");
 
@@ -549,7 +583,7 @@ class QueryEngineOperatorBehaviourTest {
     @DisplayName("verify-wrapper: a wrapper keeping every mapped alias reports nothing missing,"
             + " matched as DuckDB binds — case-insensitively")
     void verifyWrapperKeepingItsAliasesReportsNothingMissing() {
-        when(catalogOperator.getCatalog(any()))
+        when(catalogOperator.getCatalog(any(), any()))
                 .thenReturn(catalogWithSourceView(mappedSourceView(), VW_CLASS));
         wireSnapshot(VW_DATASET, "[{\"a\":\"x1\",\"b\":\"y1\"}]");
 
@@ -564,7 +598,7 @@ class QueryEngineOperatorBehaviourTest {
     @DisplayName("verify-wrapper: SELECT DISTINCT over every mapped alias keeps its columns and is"
             + " refused as an aggregate — the shape the v32 browser spec saves")
     void verifyWrapperDistinctKeepsItsColumnsAndIsAnAggregate() {
-        when(catalogOperator.getCatalog(any()))
+        when(catalogOperator.getCatalog(any(), any()))
                 .thenReturn(catalogWithSourceView(mappedSourceView(), VW_CLASS));
         wireSnapshot(VW_DATASET, "[{\"a\":\"x1\",\"b\":\"y1\"},{\"a\":\"x1\",\"b\":\"y1\"}]");
 
@@ -589,7 +623,7 @@ class QueryEngineOperatorBehaviourTest {
         var view = new MappingCatalog.SourceView(
                 BIND_DATASET, "SELECT * FROM ${SNAPSHOT}", Map.of(VW_PROP_A, VW_SRC_A, VW_PROP_B, VW_SRC_B),
                 0L, List.of(), "", Map.of(), Map.of("a", VW_SRC_A, "b", VW_SRC_B), "OPAQUE");
-        when(catalogOperator.getCatalog(any())).thenReturn(catalogWithSourceView(view, VW_CLASS));
+        when(catalogOperator.getCatalog(any(), any())).thenReturn(catalogWithSourceView(view, VW_CLASS));
         wireSnapshot(BIND_DATASET, "[{\"a\":\"x1\",\"b\":\"y1\"}]");
         UUID id = UUID.fromString(BIND_DATASET);
         when(datasets.findById(any(), eq(id))).thenReturn(Optional.of(
@@ -664,30 +698,30 @@ class QueryEngineOperatorBehaviourTest {
             st.execute("CREATE VIEW src_drifted AS SELECT a FROM t");
 
             // The text's own binding, over a relation that binds: reported.
-            assertThat(QueryEngineOperator.checkColumns(conn, "src_live",
+            assertThat(WrapperVerifier.checkColumns(conn, "src_live",
                     "SELECT \"titel\" AS \"http://x/a\" FROM src_live", mapped, true).bindError())
                     .startsWith("Binder Error:");
-            assertThat(QueryEngineOperator.checkColumns(conn, "src_live",
+            assertThat(WrapperVerifier.checkColumns(conn, "src_live",
                     "SELECT nofn(a) AS \"http://x/a\" FROM src_live", mapped, true).bindError())
                     .startsWith("Catalog Error:");
             // The same text, but the relation is not the data queries read: not reported.
-            assertThat(QueryEngineOperator.checkColumns(conn, "src_live",
+            assertThat(WrapperVerifier.checkColumns(conn, "src_live",
                     "SELECT \"titel\" AS \"http://x/a\" FROM src_live", mapped, false))
-                    .isEqualTo(QueryEngineOperator.ColumnCheck.UNKNOWN);
+                    .isEqualTo(WrapperVerifier.ColumnCheck.UNKNOWN);
 
             // A binder error raised by the relation itself, not the text: not reported.
             st.execute("DROP TABLE t");
             st.execute("CREATE TABLE t (b INTEGER)");
-            assertThat(QueryEngineOperator.checkColumns(conn, "src_drifted",
+            assertThat(WrapperVerifier.checkColumns(conn, "src_drifted",
                     "SELECT a AS \"http://x/a\" FROM src_drifted", mapped, true))
-                    .isEqualTo(QueryEngineOperator.ColumnCheck.UNKNOWN);
+                    .isEqualTo(WrapperVerifier.ColumnCheck.UNKNOWN);
 
             // The source went away (an IO error, as a federated source that drops reports): not
             // reported, whatever the text says.
             Files.delete(file);
-            assertThat(QueryEngineOperator.checkColumns(conn, "src_live",
+            assertThat(WrapperVerifier.checkColumns(conn, "src_live",
                     "SELECT \"titel\" AS \"http://x/a\" FROM src_live", mapped, true))
-                    .isEqualTo(QueryEngineOperator.ColumnCheck.UNKNOWN);
+                    .isEqualTo(WrapperVerifier.ColumnCheck.UNKNOWN);
         } finally {
             Files.deleteIfExists(file);
         }
@@ -696,27 +730,27 @@ class QueryEngineOperatorBehaviourTest {
     @Test
     @DisplayName("column check: DuckDB's wrapped error is unwrapped and trimmed; IO and HTTP errors are not the text's")
     void textBindErrorClassifiesDuckDbMessages() {
-        assertThat(QueryEngineOperator.textBindError("Invalid Input Error: Attempting to execute an"
+        assertThat(WrapperVerifier.textBindError("Invalid Input Error: Attempting to execute an"
                 + " unsuccessful or closed pending query result\nError: Binder Error: Referenced column"
                 + " \"x\" not found in FROM clause!\nCandidate bindings: \"a\"\n\nLINE 1: SELECT *"))
                 .isEqualTo("Binder Error: Referenced column \"x\" not found in FROM clause!\n"
                         + "Candidate bindings: \"a\"");
-        assertThat(QueryEngineOperator.textBindError("Catalog Error: Scalar Function with name nofn"
+        assertThat(WrapperVerifier.textBindError("Catalog Error: Scalar Function with name nofn"
                 + " does not exist!")).startsWith("Catalog Error:");
-        assertThat(QueryEngineOperator.textBindError("Invalid Input Error: Attempting to execute an"
+        assertThat(WrapperVerifier.textBindError("Invalid Input Error: Attempting to execute an"
                 + " unsuccessful or closed pending query result\nError: IO Error: Unable to connect to"
                 + " Postgres at \"host=db\"")).isNull();
-        assertThat(QueryEngineOperator.textBindError("HTTP Error: 503")).isNull();
-        assertThat(QueryEngineOperator.textBindError("Parser Error: syntax error at or near \")\""))
+        assertThat(WrapperVerifier.textBindError("HTTP Error: 503")).isNull();
+        assertThat(WrapperVerifier.textBindError("Parser Error: syntax error at or near \")\""))
                 .isNull();
-        assertThat(QueryEngineOperator.textBindError(null)).isNull();
+        assertThat(WrapperVerifier.textBindError(null)).isNull();
     }
 
     @Test
     @DisplayName("verify-wrapper: when the snapshot is unavailable an unplannable wrapper keeps its"
             + " content-determined verdict instead of turning 'verify unavailable'")
     void verifyWrapperUnplannableWithoutSnapshotKeepsItsVerdict() {
-        when(catalogOperator.getCatalog(any()))
+        when(catalogOperator.getCatalog(any(), any()))
                 .thenReturn(catalogWithSourceView(mappedSourceView(), VW_CLASS));
         when(graphStore.query(any(), anyString())).thenReturn(ModelFactory.createDefaultModel());
 
@@ -738,6 +772,7 @@ class QueryEngineOperatorBehaviourTest {
     // persisted "verify unavailable: no source view found …" (V41, reproduced in a
     // browser). These two pin the resolution, and its limit.
 
+    private static final String NS = "http://www.essi.upc.edu/DTIM/NextiaDI/";
     private static final String VW_SRC_CLASS = NS + "source/" + VW_DATASET + "/acm";
     private static final String VW_INT_CLASS = NS + "integration/Int_acm";
     private static final String OTHER_DATASET = "ds2";
@@ -769,7 +804,7 @@ class QueryEngineOperatorBehaviourTest {
     @DisplayName("verify-wrapper: a SOURCE class IRI — what every production caller passes —"
             + " resolves to the integrated class owning that (dataset, source class) membership")
     void verifyWrapperResolvesTheIntegratedClassForASourceIri() {
-        when(catalogOperator.getCatalog(any())).thenReturn(promotedCatalog());
+        when(catalogOperator.getCatalog(any(), any())).thenReturn(promotedCatalog());
         wireSnapshot(VW_DATASET, "[{\"a\":\"x1\",\"b\":\"y1\"},{\"a\":\"x2\",\"b\":\"y2\"}]");
 
         OperatorResult result = operator().execute(request("verify-wrapper", Map.of(
@@ -787,7 +822,7 @@ class QueryEngineOperatorBehaviourTest {
     @DisplayName("verify-wrapper: a source class belonging to a DIFFERENT dataset is still a miss —"
             + " the resolution is per (dataset, source class), not per class name")
     void verifyWrapperDoesNotResolveASourceClassFromAnotherDataset() {
-        when(catalogOperator.getCatalog(any())).thenReturn(promotedCatalog());
+        when(catalogOperator.getCatalog(any(), any())).thenReturn(promotedCatalog());
         // Unstubbed graphStore/lake: a match would have to resolve a snapshot to get a verdict,
         // so verifyNoInteractions below is what proves the miss happened at the lookup.
 
@@ -842,17 +877,41 @@ class QueryEngineOperatorBehaviourTest {
         verifyNoInteractions(catalogOperator, graphStore, lake);
     }
 
-    /** Materialise {@code query} to a temp parquet file via DuckDB, and return its path. */
-    private static Path writeParquet(String query) throws Exception {
-        Path target = Files.createTempFile("aran-preview-test-", ".parquet");
-        Files.deleteIfExists(target);
-        Class.forName("org.duckdb.DuckDBDriver");
-        try (Connection c = DriverManager.getConnection("jdbc:duckdb:");
-             Statement s = c.createStatement()) {
-            s.execute("COPY (" + query + ") TO '"
-                    + target.toAbsolutePath().toString().replace("'", "''")
-                    + "' (FORMAT PARQUET)");
-        }
-        return target;
+    @ParameterizedTest
+    @DisplayName("verify-wrapper: text that is not one SELECT over ${SNAPSHOT} never reaches the"
+            + " catalog or DuckDB — ATTACH, COPY … TO, SET and // pass the token screen")
+    @ValueSource(strings = {
+            "SELECT a FROM ${SNAPSHOT} WHERE a > 1 // 2",
+            "COPY int_x TO '/tmp/aran-verify-escape.csv'",
+            "ATTACH '/tmp/aran-verify-escape.db' AS y",
+            "SET enable_external_access = true",
+            "INSTALL httpfs",
+    })
+    void verifyWrapperRefusesTextThatIsNotAWrapper(String sql) {
+        OperatorResult result = operator().execute(request("verify-wrapper", Map.of(
+                "datasetId", VW_DATASET, "classIri", VW_CLASS, "sql", sql)));
+
+        assertThat(result.success()).as(String.valueOf(result.errorMessage())).isTrue();
+        assertThat(result.data().get("status")).isEqualTo("OPAQUE");
+        assertThat(result.data().get("reason")).as(sql).startsWith("not a valid wrapper: ");
+        verifyNoInteractions(catalogOperator, graphStore, lake);
+    }
+
+    @ParameterizedTest
+    @DisplayName("verify-wrapper: a second statement is refused by the token screen, // or not, before the"
+            + " catalog or DuckDB")
+    @ValueSource(strings = {
+            "SELECT * FROM ${SNAPSHOT} WHERE true; ATTACH 'x' AS y",
+            "SELECT 1; ATTACH 'x' AS y",
+            "SELECT a FROM ${SNAPSHOT} WHERE 1 = 1 // 1 ; COPY ${SNAPSHOT} TO '/tmp/aran-verify-escape.csv' (FORMAT CSV) ; SELECT 1\n",
+    })
+    void verifyWrapperRefusesASecondStatement(String sql) {
+        OperatorResult result = operator().execute(request("verify-wrapper", Map.of(
+                "datasetId", VW_DATASET, "classIri", VW_CLASS, "sql", sql)));
+
+        assertThat(result.success()).as(String.valueOf(result.errorMessage())).isTrue();
+        assertThat(result.data().get("status")).isEqualTo("OPAQUE");
+        assertThat(result.data().get("reason")).as(sql).contains("one statement only");
+        verifyNoInteractions(catalogOperator, graphStore, lake);
     }
 }

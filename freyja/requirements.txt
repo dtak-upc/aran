@@ -11,12 +11,19 @@ fastapi>=0.115.0,<1.0.0
 uvicorn[standard]>=0.32.0,<1.0.0
 pydantic>=2.9.0,<3.0.0
 httpx>=0.27.0,<1.0.0
-duckdb>=1.1.0,<2.0.0
+# The floor is aran-lake's, which matches the Java side's duckdbJdbcVersion: one DuckDB engine
+# across the services that read the same parquet.
+duckdb>=1.5.5,<2.0.0
 pyarrow>=17.0.0,<21.0.0
 pandas>=2.2.0,<3.0.0
 numpy>=2.0.0,<3.0.0
+# jellyfish (MIT): profiling's string metrics. Join scoring computes its own code-point
+# Levenshtein distance; the GPL-licensed `Levenshtein` package must not ship in the
+# Apache-2.0 image.
 jellyfish>=1.2.0,<2.0.0
-Levenshtein>=0.25.0,<1.0.0
+# scipy: the exact join ranker's priors are scipy.stats.truncnorm. scikit-learn pulls it in
+# too, but freyja imports it directly; the floor is scikit-learn 1.9's own.
+scipy>=1.10.0,<2.0.0
 # scikit-learn + joblib: the join-discovery model is a joblib-pickled sklearn
 # estimator, so sklearn must be importable at unpickle time.
 #

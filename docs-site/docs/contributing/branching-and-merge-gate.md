@@ -1,7 +1,6 @@
 ---
 title: 'Branching and the merge gate'
 sidebar_label: 'Branching & merge gate'
-sidebar_position: 4
 description: 'Branch naming, what must be green before a merge, and how to get there.'
 # Diátaxis mode: how-to
 ---
@@ -55,8 +54,9 @@ expected.
 
 `--offline` deliberately prints what it did not cover:
 
-- the `@Tag("docker")` Java tests: the `aran-application` integration tests
-  and the Garage- or PostgreSQL-backed operator tests
+- the `@Tag("docker")` Java tests: the `aran-application` integration tests,
+  the Garage- or PostgreSQL-backed operator tests, and the Fuseki-backed
+  graph store adapter test
 - the `aran-lake` pytest suite (Testcontainers)
 - `freyja`'s `docker`-marked live-scan tests
 - the Playwright browser suite
@@ -78,14 +78,14 @@ integrate-and-query path. See [the e2e suite](./e2e-suite.md).
 
 ## CI
 
-The `CI` workflow runs on every pull request against `main` and on every
-push to `main` or `develop`. Its test jobs call `validate.sh` itself, one
-part each, so CI and your machine run the same commands:
+The `CI` workflow runs on every push to any branch and on every pull
+request. Its test jobs call `validate.sh` itself, one part each, so CI and
+your machine run the same commands:
 
 | Job | What it runs |
 | --- | --- |
-| Java | `./scripts/validate.sh --java`: the Gradle build and every Java suite, Docker-tagged tests included. The tests start their own PostgreSQL and Garage through Testcontainers |
-| Web | `./scripts/validate.sh --web`: build (with type-check), lint and Vitest |
+| Java | `./scripts/validate.sh --java`: the Gradle build and every Java suite, Docker-tagged tests included. The tests start their own PostgreSQL and Garage through Testcontainers. The job then checks that the committed OpenAPI snapshot matches the one the suite has just generated |
+| Web | `./scripts/validate.sh --web`: build (with type-check), lint, Vitest and the demo-mode browser checks. The job installs a Chromium for them, and under CI the script fails when there is none instead of skipping the checks |
 | Python | `./scripts/validate.sh --python`: `ruff check .`, then every Python suite the gate lists |
 | Supply chain | gitleaks over the full git history (development sentinels are allowlisted by value, not by path, so a real secret in the same file is still caught), and picklescan over `freyja/models/model.pkl` |
 | Images | Only on a push to `main`: builds and pushes the `aran` (with `WITH_UI=true`), `aran-lake` and `aran-freyja` images to `ghcr.io` |
@@ -101,14 +101,14 @@ The browser e2e suite has its own workflow. It runs on every push to
 `main`, on a nightly schedule, and on manual dispatch. A regression the
 local opt-in missed is therefore still caught and attributed to a day's merges.
 
-Docs changes additionally run the documentation gate: a type-check of the
-site config, the site build, a link check, a Mermaid render check in a real
-browser, the prose-pattern check, and a check that the
-committed OpenAPI snapshot still matches the service. Backend changes run it
-too, because the snapshot is generated from the backend: a pull request that
-moves a controller or a wire DTO regenerates and commits
-`docs-site/openapi/aran-api.json` in the same pull request (see
-[REST API reference](../api/index.md#regenerating-it)).
+The `Docs site` workflow also runs on every push and every pull request:
+a type-check of the site config, the site build, a link check, a search
+index check, an external link check, a Mermaid render check in a real browser
+and the prose-pattern check. It then builds
+the site again as it is published, under its base path, and checks that
+build's links and search index. A change that moves a controller or a wire DTO regenerates
+and commits `docs-site/openapi/aran-api.json` in the same change, or the
+Java job fails (see [REST API reference](../tools/rest-api.md#regenerating-it)).
 
 ## Writing tests
 

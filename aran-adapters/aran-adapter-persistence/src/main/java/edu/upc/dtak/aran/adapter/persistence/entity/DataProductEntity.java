@@ -15,23 +15,18 @@ import lombok.AllArgsConstructor;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
-import org.hibernate.annotations.Filter;
 
 /**
  * JPA entity for a data product — counterpart of
  * {@code edu.upc.dtak.aran.core.domain.DataProduct} (V18 migration).
- *
- * <p>Tenant-filtered: the {@code tenantFilter} definition lives on
- * {@code ProjectEntity}; this entity carries the {@link Filter} referencing it.
  */
 @Entity
 @Table(name = "data_product")
-@Filter(name = "tenantFilter", condition = "tenant_id = :tenantId")
 @Getter
 @Setter
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
 @AllArgsConstructor
-public class DataProductEntity {
+public class DataProductEntity implements TenantOwned {
 
     @Id
     @Column(nullable = false, updatable = false)
@@ -89,4 +84,25 @@ public class DataProductEntity {
     /** The schema version the last successful build was planned against (UI-OD12, V47). */
     @Column(name = "built_against_version_id")
     private UUID builtAgainstVersionId;
+
+    /**
+     * The worksheet the product was created from (W-B10, V48). Insert-only: lineage is written at
+     * creation and never again (no update path, D12), and only the database's
+     * {@code ON DELETE SET NULL} ever changes it — which an updatable column would undo on the
+     * product's next save by writing back the id it had loaded.
+     */
+    @Column(name = "origin_worksheet_id", updatable = false)
+    private UUID originWorksheetId;
+
+    /** The tab of that worksheet; insert-only like it. */
+    @Column(name = "origin_tab_id", updatable = false)
+    private String originTabId;
+
+    /**
+     * What the last successful build read, as a JSON document (V52, UI Tier D6): written whole by
+     * {@code DataProductService.runMaterialization} and read whole by the products API, so it is
+     * stored as the text it is rather than shredded into columns nothing queries.
+     */
+    @Column(name = "build_provenance")
+    private String buildProvenance;
 }

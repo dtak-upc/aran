@@ -31,9 +31,4 @@ public record DriftImpact(
      *             results rather than raising an error
      */
     public record AffectedMapping(UUID mappingId, String kind, String status, String matchedIri) {}
-
-    /** Whether a one-click repair could fix this — true only for renames with a known replacement. */
-    public boolean repairable() {
-        return change.replacementIri() != null && !affected.isEmpty();
-    }
 }

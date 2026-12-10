@@ -1,5 +1,6 @@
 package edu.upc.dtak.aran.operators.bootstrapping;
 
+import edu.upc.dtak.aran.core.identity.ProjectAccess;
 import edu.upc.dtak.aran.core.domain.DataRepository;
 import edu.upc.dtak.aran.core.domain.DataRepositoryRepository;
 import edu.upc.dtak.aran.core.domain.Dataset;
@@ -7,7 +8,9 @@ import edu.upc.dtak.aran.core.domain.DatasetStatus;
 import edu.upc.dtak.aran.core.domain.DatasetRepository;
 import edu.upc.dtak.aran.core.domain.GraphStore;
 import edu.upc.dtak.aran.core.domain.IntegrationModelRepository;
+import edu.upc.dtak.aran.core.domain.PendingDatasetVersionRepository;
 import edu.upc.dtak.aran.core.domain.RelationalDatabaseRepository;
+import edu.upc.dtak.aran.core.operator.BootstrapResultKeys;
 import edu.upc.dtak.aran.core.operator.OperationSpec;
 import edu.upc.dtak.aran.core.operator.Operator;
 import edu.upc.dtak.aran.core.operator.OperatorManifest;
@@ -43,9 +46,12 @@ import edu.upc.dtak.aran.core.domain.drift.FederatedSchemaProbe;
 import edu.upc.dtak.aran.core.domain.drift.SchemaFingerprint;
 import edu.upc.dtak.aran.core.domain.drift.SourceGraphFingerprinter;
 import edu.upc.dtak.aran.core.domain.drift.StoredSchemaFingerprint;
+import edu.upc.dtak.aran.core.service.DatasetVersionService;
 import edu.upc.dtak.aran.core.service.SchemaDriftService;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -67,6 +73,10 @@ import java.util.UUID;
  *       own catalog over JDBC. Which one is not a parameter: it follows from
  *       whether the dataset has a snapshot and what
  *       {@code SourceAccess.resolve} says about its repository.</li>
+ *   <li>{@code drift-check} — report what re-bootstrapping would change without applying it;
+ *       a breaking verdict marks the dataset {@code DRIFTED}.</li>
+ *   <li>{@code drift-probe} — compare a live federated table's current schema with its recorded
+ *       baseline.</li>
  * </ul>
  *
  * <p>Parameters for {@code bootstrap}:
@@ -87,14 +97,6 @@ public final class BootstrappingOperator implements Operator {
 
     private static final Logger log = LoggerFactory.getLogger(BootstrappingOperator.class);
 
-    /**
-     * Set on a result when the candidate schema was <em>not</em> written because applying it would
-     * break something compiled into the active schema. {@code DatasetService} reads this to mark
-     * the dataset {@code DRIFTED} rather than {@code READY} — nothing failed, so a failure result
-     * would be a lie, but nothing was applied either.
-     */
-    public static final String APPLIED_KEY = "applied";
-
     private final LakeClient lakeClient;
     private final GraphStore graphStore;
     private final DatasetRepository datasetRepository;
@@ -103,6 +105,7 @@ public final class BootstrappingOperator implements Operator {
     private final SchemaDriftService driftService;
     private final IntegrationModelRepository integrationModels;
     private final ObjectMapper objectMapper;
+    private final PendingDatasetVersionRepository pendingVersions;
 
     private final edu.upc.dtak.aran.core.net.OutboundAddressGuard addressGuard;
 
@@ -114,7 +117,8 @@ public final class BootstrappingOperator implements Operator {
                                  SchemaDriftService driftService,
                                  IntegrationModelRepository integrationModels,
                                  ObjectMapper objectMapper,
-                                 edu.upc.dtak.aran.core.net.OutboundAddressGuard addressGuard) {
+                                 edu.upc.dtak.aran.core.net.OutboundAddressGuard addressGuard,
+                                 PendingDatasetVersionRepository pendingVersions) {
         this.lakeClient = lakeClient;
         this.graphStore = graphStore;
         this.datasetRepository = datasetRepository;
@@ -124,6 +128,7 @@ public final class BootstrappingOperator implements Operator {
         this.integrationModels = integrationModels;
         this.objectMapper = objectMapper;
         this.addressGuard = addressGuard;
+        this.pendingVersions = pendingVersions;
     }
 
     @Override
@@ -182,6 +187,39 @@ public final class BootstrappingOperator implements Operator {
         }
     }
 
+    /** The dataset a request names and the tenant it was read in, or why it could not be read. */
+    private record DatasetOrFailure(@Nullable TenantContext tenant, @Nullable UUID datasetId,
+                                    @Nullable Dataset dataset, @Nullable OperatorResult failure) {
+        static DatasetOrFailure failed(OperatorResult f) {
+            return new DatasetOrFailure(null, null, null, f);
+        }
+    }
+
+    /** Parse the request's {@code datasetId} and read that dataset in the request's tenant. */
+    private DatasetOrFailure loadDataset(OperatorRequest request) {
+        String datasetIdParam = request.parameters().get("datasetId");
+        if (datasetIdParam == null || datasetIdParam.isBlank()) {
+            return DatasetOrFailure.failed(
+                    OperatorResult.failure("MISSING_PARAMETER", "datasetId is required"));
+        }
+
+        UUID datasetId;
+        try {
+            datasetId = UUID.fromString(datasetIdParam);
+        } catch (IllegalArgumentException e) {
+            return DatasetOrFailure.failed(
+                    OperatorResult.failure("INVALID_PARAMETER", "datasetId must be a UUID"));
+        }
+
+        TenantContext tenant = new TenantContext(request.tenantId());
+        Optional<Dataset> dsOpt = datasetRepository.findById(tenant, datasetId);
+        if (dsOpt.isEmpty()) {
+            return DatasetOrFailure.failed(OperatorResult.failure(
+                    "DATASET_NOT_FOUND", "Dataset " + datasetId + " not found in this organization"));
+        }
+        return new DatasetOrFailure(tenant, datasetId, dsOpt.get(), null);
+    }
+
     /**
      * Introspect the dataset's source into a schema graph, in memory — its lake snapshot, or the
      * live catalog when there is no snapshot to have (see {@link #liveDescriptor}).
@@ -191,30 +229,31 @@ public final class BootstrappingOperator implements Operator {
      * compared against the stored baseline before {@code clearGraph} destroys the evidence.
      */
     private CandidateOrFailure prepareCandidate(OperatorRequest request, ProgressReporter progress) {
-        String datasetIdParam = request.parameters().get("datasetId");
-        if (datasetIdParam == null || datasetIdParam.isBlank()) {
-            return CandidateOrFailure.failed(
-                    OperatorResult.failure("MISSING_PARAMETER", "datasetId is required"));
-        }
+        return prepareCandidate(request, progress, null);
+    }
 
-        UUID datasetId;
-        try {
-            datasetId = UUID.fromString(datasetIdParam);
-        } catch (IllegalArgumentException e) {
-            return CandidateOrFailure.failed(
-                    OperatorResult.failure("INVALID_PARAMETER", "datasetId must be a UUID"));
+    /**
+     * @param candidateSnapshotId bytes to introspect instead of the dataset's attached snapshot —
+     *                            a new version held for review ({@code drift-check} only, V50). The
+     *                            candidate still describes the dataset as it stands, so whatever
+     *                            the check writes ({@code markDrifted}) keeps its attached copy.
+     */
+    private CandidateOrFailure prepareCandidate(OperatorRequest request, ProgressReporter progress,
+                                                @Nullable String candidateSnapshotId) {
+        DatasetOrFailure loaded = loadDataset(request);
+        if (loaded.failure() != null) {
+            return CandidateOrFailure.failed(loaded.failure());
         }
-
-        TenantContext tenant = new TenantContext(request.tenantId());
-        Optional<Dataset> dsOpt = datasetRepository.findById(tenant, datasetId);
-        if (dsOpt.isEmpty()) {
-            return CandidateOrFailure.failed(OperatorResult.failure(
-                    "DATASET_NOT_FOUND", "Dataset " + datasetId + " not found for tenant"));
-        }
-        Dataset dataset = dsOpt.get();
+        TenantContext tenant = loaded.tenant();
+        UUID datasetId = loaded.datasetId();
+        Dataset dataset = loaded.dataset();
 
         SourceDescriptor descriptor;
-        if (dataset.snapshotId() == null) {
+        // The downloaded snapshot, deleted once introspection has returned: the descriptor is read
+        // by nothing after it, and the drift checks compare the graph it produced, not the file.
+        java.nio.file.@Nullable Path scratch = null;
+        String snapshotToRead = candidateSnapshotId != null ? candidateSnapshotId : dataset.snapshotId();
+        if (snapshotToRead == null) {
             // No bytes in the lake. That is a dead end for a file source and the normal state of a
             // live one, so the question is not "where are the bytes" but "can this source be
             // introspected where it stands" — V45.
@@ -227,12 +266,16 @@ public final class BootstrappingOperator implements Operator {
             progress.stage("reading the live schema");
             descriptor = live;
         } else {
-            // Pull bytes from the lake (presigned-URL roundtrip handled inside the client).
+            // Stream the snapshot from the lake to disk (presigned-URL roundtrip handled inside
+            // the client). Never into an array: a lake import's parquet can reach 10 GiB, past
+            // both the heap and the 2 GiB an array can hold.
             progress.stage("downloading snapshot");
-            LakeClient.SnapshotBytes blob;
+            String contentType;
             try {
-                blob = lakeClient.downloadSnapshot(UUID.fromString(tenant.value()), dataset.snapshotId());
-            } catch (RuntimeException e) {
+                scratch = Files.createTempFile("aran-bootstrap-snapshot-", ".data");
+                contentType = lakeClient.downloadSnapshotTo(tenant.uuid(), snapshotToRead, scratch);
+            } catch (IOException | RuntimeException e) {
+                deleteScratch(scratch);
                 return CandidateOrFailure.failed(
                         OperatorResult.failure("LAKE_DOWNLOAD_FAILED", e.getMessage()));
             }
@@ -251,45 +294,66 @@ public final class BootstrappingOperator implements Operator {
             String requestedHint = request.parameters().get("filenameHint");
             String filenameHint = (requestedHint == null || requestedHint.isBlank())
                     ? dataset.name() : requestedHint;
-            descriptor = SourceDescriptor.ofFile(
-                    datasetId.toString(), dataset.name(), dataset.snapshotId(),
-                    blob.contentType(), filenameHint, request.parameters().get("format"),
-                    blob.bytes());
+            descriptor = SourceDescriptor.ofSnapshotFile(
+                    datasetId.toString(), dataset.name(), snapshotToRead,
+                    contentType, filenameHint, request.parameters().get("format"),
+                    scratch);
         }
 
         SourceConnector connector;
-        try {
-            connector = sourceConnectors.forSource(descriptor);
-        } catch (UnsupportedSourceException | IllegalStateException e) {
-            return CandidateOrFailure.failed(OperatorResult.failure(
-                    "UNKNOWN_FORMAT",
-                    "Could not determine source format. Pass 'format' parameter (JSON, CSV or PARQUET)."));
-        }
-        String format = connector.sourceKind();
-
-        progress.stage("extracting schema");
+        String format;
         Model schema;
         try {
-            SourceSchema result = connector.introspect(descriptor);
-            schema = result.rdfs();
-        } catch (Exception e) {
-            log.error("Bootstrapping failed for dataset {}", datasetId, e);
-            return CandidateOrFailure.failed(
-                    OperatorResult.failure("BOOTSTRAP_FAILED", e.getMessage()));
+            try {
+                connector = sourceConnectors.forSource(descriptor);
+            } catch (UnsupportedSourceException | IllegalStateException e) {
+                return CandidateOrFailure.failed(OperatorResult.failure(
+                        "UNKNOWN_FORMAT",
+                        "Could not determine source format. Pass 'format' parameter (JSON, CSV or PARQUET)."));
+            }
+            format = connector.sourceKind();
+
+            progress.stage("extracting schema");
+            try {
+                SourceSchema result = connector.introspect(descriptor);
+                schema = result.rdfs();
+            } catch (Exception e) {
+                log.error("Bootstrapping failed for dataset {}", datasetId, e);
+                return CandidateOrFailure.failed(
+                        OperatorResult.failure("BOOTSTRAP_FAILED", e.getMessage()));
+            }
+        } finally {
+            deleteScratch(scratch);
         }
 
         // Attach one wrapper-SQL triple per rdfs:Class so the schema graph is
         // self-describing and carries wrappers through the integration union.
         progress.stage("generating wrappers");
-        int wrappersAttached = 0;
+        int wrappersAttached;
         try {
             wrappersAttached = WrapperGenerator.attachPerClassWrappers(schema);
-        } catch (Exception ex) {
-            log.warn("Failed to attach per-class wrappers for dataset {}", datasetId, ex);
+        } catch (RuntimeException e) {
+            // Not a warning: a dataset that turned READY with a class no query can read is a
+            // silent loss of rows after the next compile.
+            log.error("Wrapper generation failed for dataset {}", datasetId, e);
+            return CandidateOrFailure.failed(
+                    OperatorResult.failure("BOOTSTRAP_FAILED", e.getMessage()));
         }
 
         return CandidateOrFailure.of(new Candidate(dataset, datasetId, schema, format, wrappersAttached,
                 SourceGraphFingerprinter.of(schema, datasetId.toString())));
+    }
+
+    /** Best-effort removal of a downloaded snapshot; a leftover is swept at the next start. */
+    private static void deleteScratch(java.nio.file.@Nullable Path scratch) {
+        if (scratch == null) {
+            return;
+        }
+        try {
+            Files.deleteIfExists(scratch);
+        } catch (IOException e) {
+            log.warn("Could not delete downloaded snapshot {}: {}", scratch, e.toString());
+        }
     }
 
     /**
@@ -323,7 +387,7 @@ public final class BootstrappingOperator implements Operator {
             addressGuard.checkUri(iceberg.catalogUri());
             // dataset.name() IS the namespace.table identifier — the same value the resolver hands
             // to loadTable at query time, so introspection and execution cannot read different
-            // tables (the invariant the relational branch pins for postgres_scan).
+            // tables (the invariant the relational branch pins for the attached catalog's table).
             return SourceDescriptor.ofIceberg(
                     datasetId.toString(), dataset.name(), null,
                     new SourceDescriptor.Iceberg(
@@ -335,10 +399,8 @@ public final class BootstrappingOperator implements Operator {
                 || SourceAccess.resolve(repo, dataset.name()) != AccessMode.FEDERATED) {
             return null;
         }
-        // The URL template, not a hand-rolled string: the connection test, the table extract and
-        // the catalog harvest all build theirs from JdbcDriverRegistry, and a fourth spelling here
-        // is the kind of copy that drifts into introspecting a different database from the one
-        // queries reach.
+        // The registry's URL, not a hand-rolled string: a spelling of its own is the kind of copy
+        // that drifts into introspecting a different database from the one queries reach.
         Optional<JdbcDriverRegistry.DriverMetadata> meta = JdbcDriverRegistry.get(relational.engine());
         if (meta.isEmpty()) {
             // No driver coordinates for this engine, so nothing could open the connection anyway.
@@ -348,12 +410,9 @@ public final class BootstrappingOperator implements Operator {
         }
         // Screen the target before a federated descriptor is built for it, so bootstrap refuses
         // an internal/metadata host the same way the registration path does (sec-audit F-S1-1).
-        addressGuard.checkHost(relational.host());
+        addressGuard.checkHost(relational.host(), relational.port());
 
-        String url = meta.get().urlTemplate()
-                .replace("{host}", relational.host())
-                .replace("{port}", String.valueOf(relational.port()))
-                .replace("{database}", relational.database());
+        String url = meta.get().url(relational.host(), relational.port(), relational.database());
 
         // dataset.name() IS the remote relation — the same value FederatedScanExpression
         // interpolates into the attached catalog's table reference at query time, so introspection and execution cannot
@@ -416,17 +475,7 @@ public final class BootstrappingOperator implements Operator {
             String graphJson = edu.upc.dtak.aran.core.service.SourceGraphSerializer.serialize(
                     datasetId.toString(), candidate.schema());
             Dataset dataset = candidate.dataset();
-            Dataset datasetWithGraph = new Dataset(
-                    dataset.id(),
-                    dataset.repositoryId(),
-                    dataset.name(),
-                    dataset.description(),
-                    dataset.snapshotId(),
-                    dataset.columns(),
-                    graphJson,
-                    DatasetStatus.READY
-            );
-            datasetRepository.save(tenant, datasetWithGraph);
+            datasetRepository.save(tenant, dataset.withGraph(graphJson, statusOnceWritten(tenant, dataset)));
         } catch (Exception e) {
             log.error("Failed to cache source graph JSON on dataset {}", datasetId, e);
         }
@@ -465,7 +514,9 @@ public final class BootstrappingOperator implements Operator {
      * {@code DRIFTED}, so the badge is there for everyone, not only for whoever ran the check.
      */
     private OperatorResult driftCheck(OperatorRequest request, ProgressReporter progress) {
-        CandidateOrFailure prepared = prepareCandidate(request, progress);
+        String candidateSnapshotId = request.parameters().get(DatasetVersionService.CANDIDATE_SNAPSHOT_ID);
+        CandidateOrFailure prepared = prepareCandidate(request, progress,
+                candidateSnapshotId == null || candidateSnapshotId.isBlank() ? null : candidateSnapshotId);
         if (prepared.failure() != null) {
             return prepared.failure();
         }
@@ -485,10 +536,10 @@ public final class BootstrappingOperator implements Operator {
     /**
      * Check a <em>live</em> federated table for drift.
      *
-     * <p>The case with no ingest to hook: a {@code postgres_scan} or an attached MySQL catalog
-     * reads the remote at query time, so nothing re-bootstraps and no snapshot is taken. A column
-     * that changes type there gives silently wrong aggregates with no error anywhere; the only way
-     * to notice is to look, which is what this does.
+     * <p>The case with no ingest to hook: an attached Postgres or MySQL catalog reads the remote at
+     * query time, so nothing re-bootstraps and no snapshot is taken. A column that changes type
+     * there gives silently wrong aggregates with no error anywhere; the only way to notice is to
+     * look, which is what this does.
      *
      * <p>Unlike the snapshot gate there is nothing to withhold — the change is <em>already</em>
      * live. So a breaking result is recorded as a dataset status and deliberately <b>not</b>
@@ -496,24 +547,13 @@ public final class BootstrappingOperator implements Operator {
      * still there. A clean result advances the baseline as normal.
      */
     private OperatorResult driftProbe(OperatorRequest request, ProgressReporter progress) {
-        String datasetIdParam = request.parameters().get("datasetId");
-        if (datasetIdParam == null || datasetIdParam.isBlank()) {
-            return OperatorResult.failure("MISSING_PARAMETER", "datasetId is required");
+        DatasetOrFailure loaded = loadDataset(request);
+        if (loaded.failure() != null) {
+            return loaded.failure();
         }
-        UUID datasetId;
-        try {
-            datasetId = UUID.fromString(datasetIdParam);
-        } catch (IllegalArgumentException e) {
-            return OperatorResult.failure("INVALID_PARAMETER", "datasetId must be a UUID");
-        }
-
-        TenantContext tenant = new TenantContext(request.tenantId());
-        Optional<Dataset> dsOpt = datasetRepository.findById(tenant, datasetId);
-        if (dsOpt.isEmpty()) {
-            return OperatorResult.failure("DATASET_NOT_FOUND",
-                    "Dataset " + datasetId + " not found for tenant");
-        }
-        Dataset dataset = dsOpt.get();
+        TenantContext tenant = loaded.tenant();
+        UUID datasetId = loaded.datasetId();
+        Dataset dataset = loaded.dataset();
 
         Optional<DataRepository> repoOpt =
                 dataRepositoryRepository.findById(tenant, dataset.repositoryId());
@@ -532,6 +572,13 @@ public final class BootstrappingOperator implements Operator {
 
         progress.stage("reading the live schema");
         List<FederatedSchemaProbe.ProbedColumn> columns;
+        try {
+            // The stored host may have resolved to nothing when it was saved; screen it where it
+            // is dialled. A refused target is no more "drifted" than an unreachable one.
+            addressGuard.checkHost(repo.host(), repo.port());
+        } catch (edu.upc.dtak.aran.core.net.OutboundAddressGuard.BlockedHostException e) {
+            return OperatorResult.failure("PROBE_UNAVAILABLE", e.getMessage());
+        }
         try {
             columns = LiveSchemaProbe.describe(scan);
         } catch (FederatedSchemaProbe.ProbeUnavailableException e) {
@@ -573,16 +620,13 @@ public final class BootstrappingOperator implements Operator {
      * that happen to run through {@code DatasetService.runBootstrapPipeline}.
      *
      * <p><b>Why this is not redundant with that call.</b> V47 re-seeded from the pipeline, which
-     * upload, import and refresh all pass through. A <em>federated</em> dataset passes through none
-     * of them: it is created by {@code registerDataset} (no job, no pipeline) and its only bootstrap
-     * is the raw operator invoke, which is what {@code AlignmentsView}'s "Run Bootstrapping
-     * Operator" submits. Without this call, a re-bootstrap over a changed remote schema regenerated
-     * the graph correctly and the next compile pushed the enrolment-time copy straight back over it
-     * ({@code SchemaIntegrationOperator.applyWrapperOverrides}) — V47's binder error for a renamed
-     * column, and a silently missing column for an added one, on a source kind V47 could not have
-     * seen because none could exist. The same gap existed for a <em>file</em> dataset
-     * re-bootstrapped from that button; this closes both, because the graph write is the one event
-     * every bootstrap has.
+     * upload, import, refresh and live enrolment pass through. A bootstrap invoked on the operator
+     * directly — a re-bootstrap through the operator API, of a federated table whose remote schema
+     * changed or of a file dataset — does not pass through it. Without this call, such a
+     * re-bootstrap regenerated the graph correctly and the next compile pushed the enrolment-time
+     * copy straight back over it ({@code SchemaIntegrationOperator.applyWrapperOverrides}) — V47's
+     * binder error for a renamed column, and a silently missing column for an added one. The graph
+     * write is the one event every bootstrap has, whoever started it.
      *
      * <p>The re-seed goes through {@link IntegrationModelRepository} rather than
      * {@code IntegrationModelService}: that service is constructed with the
@@ -619,13 +663,32 @@ public final class BootstrappingOperator implements Operator {
         }
     }
 
+    /**
+     * The status a dataset reads once its graph is written: {@code READY} — unless a new version
+     * is held for review (V50, J2-F23) whose bytes are not the ones just bootstrapped. Then a
+     * decision still waits, so it stays {@code DRIFTED}: a plain re-bootstrap of the copy it
+     * serves (this operator's own API, or a client acting on a drift check that read the held
+     * version) used to turn it READY, and a READY row offered no way to apply or discard the held
+     * version (C3 review). Applying the held version bootstraps its own bytes, which reads READY;
+     * {@code DatasetVersionService} releases the held row as soon as this operator has written.
+     */
+    private DatasetStatus statusOnceWritten(TenantContext tenant, Dataset dataset) {
+        try {
+            return pendingVersions.find(tenant, dataset.id())
+                    .filter(held -> !held.snapshotId().equals(dataset.snapshotId()))
+                    .isPresent() ? DatasetStatus.DRIFTED : DatasetStatus.READY;
+        } catch (RuntimeException e) {
+            // Unknown is not "nothing held": DRIFTED keeps "Review changes" on the row, and its
+            // review answers whether anything waits; READY would hide a held version.
+            log.error("Could not read the held version of dataset {}; leaving it DRIFTED", dataset.id(), e);
+            return DatasetStatus.DRIFTED;
+        }
+    }
+
     /** Move the dataset to {@code DRIFTED}, preserving everything else about it. */
     private void markDrifted(TenantContext tenant, Dataset dataset) {
         try {
-            datasetRepository.save(tenant, new Dataset(
-                    dataset.id(), dataset.repositoryId(), dataset.name(), dataset.description(),
-                    dataset.snapshotId(), dataset.columns(), dataset.graphJson(),
-                    DatasetStatus.DRIFTED));
+            datasetRepository.save(tenant, dataset.withBootstrapStatus(DatasetStatus.DRIFTED));
         } catch (RuntimeException e) {
             log.error("Failed to mark dataset {} DRIFTED", dataset.id(), e);
         }
@@ -639,12 +702,12 @@ public final class BootstrappingOperator implements Operator {
     private Map<String, String> driftPayload(UUID datasetId, DriftReport report, boolean applied) {
         Map<String, String> payload = new LinkedHashMap<>();
         payload.put("datasetId", datasetId.toString());
-        payload.put(APPLIED_KEY, String.valueOf(applied));
-        payload.put("driftVerdict", report.verdict().name());
+        payload.put(BootstrapResultKeys.APPLIED, String.valueOf(applied));
+        payload.put(BootstrapResultKeys.DRIFT_VERDICT, report.verdict().name());
         payload.put("driftBaseline", report.isBaseline() ? "true" : "false");
         payload.put("driftUnchanged", String.valueOf(report.unchanged()));
         payload.put("driftChangeCount", String.valueOf(report.impacts().size()));
-        payload.put("driftSummary", summarize(report));
+        payload.put(BootstrapResultKeys.DRIFT_SUMMARY, summarize(report));
         try {
             payload.put("driftReport", objectMapper.writeValueAsString(report));
         } catch (Exception e) {
@@ -669,6 +732,33 @@ public final class BootstrappingOperator implements Operator {
         return sb.toString().trim();
     }
 
+    /**
+     * {@code candidateSnapshotId} on {@code drift-check}: the bytes to check instead of the attached
+     * copy, set only by {@code DatasetVersionService} (a new version before it is attached) and the
+     * drift route (the version held). From the public operator API it would let any member check a
+     * dataset against any snapshot of the tenant — and mark it DRIFTED from unrelated bytes.
+     */
+    @Override
+    public java.util.Set<String> internalParameters(String operation) {
+        return "drift-check".equals(operation)
+                ? java.util.Set.of(DatasetVersionService.CANDIDATE_SNAPSHOT_ID)
+                : java.util.Set.of();
+    }
+
+    /**
+     * {@code bootstrap}: the datasets page re-reads a schema with it, forced or not.
+     * {@code drift-probe}: the only way to check a live table for drift, since no route runs it;
+     * it reads the source a query on the same dataset reads, and the API checks its
+     * {@code datasetId} against the caller's projects. The drift check has its own project-scoped
+     * route, which is how a client reaches it.
+     */
+    @Override
+    public java.util.Map<String, ProjectAccess.Need> publicOperations() {
+        // Both change: bootstrap rewrites the dataset's source graph, drift-probe its drift state.
+        return java.util.Map.of("bootstrap", ProjectAccess.Need.CHANGE,
+                "drift-probe", ProjectAccess.Need.CHANGE);
+    }
+
     @Override
     public OperatorManifest manifest() {
         return new OperatorManifest(getOperatorId(), getDisplayName(), List.of(
@@ -683,7 +773,7 @@ public final class BootstrappingOperator implements Operator {
                                 null),
                         ParameterSpec.optional("filenameHint", "Filename hint for format detection", null),
                         ParameterSpec.optional("force",
-                                "Apply the new schema even when it breaks mappings compiled into the "
+                                "Apply the new schema even when it breaks alignments compiled into the "
                                         + "active schema", "false")
                 )),
                 new OperationSpec("drift-check",
@@ -691,6 +781,7 @@ public final class BootstrappingOperator implements Operator {
                         ParameterSpec.required("datasetId", "UUID of the dataset to check"),
                         ParameterSpec.optional("format", "Force a source format (JSON, CSV, PARQUET)", null),
                         ParameterSpec.optional("filenameHint", "Filename hint for format detection", null)
+                        // candidateSnapshotId is not published: see internalParameters.
                 )),
                 new OperationSpec("drift-probe",
                         "Check a live federated table's current schema against its recorded baseline",

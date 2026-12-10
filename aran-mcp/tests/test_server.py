@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 
+import pytest
 from aran_mcp import DEFAULT_LIMIT, MAX_LIMIT
 from mcp import Client
 
@@ -24,6 +25,25 @@ async def call(server, tool: str, **arguments) -> dict:
     async with Client(server) as client:
         result = await client.call_tool(tool, arguments or {})
     return json.loads(result.content[0].text)
+
+
+async def call_failing(server, tool: str, **arguments) -> dict:
+    """Invoke a tool that must fail: the call is marked as an error and its text is one object."""
+    async with Client(server) as client:
+        result = await client.call_tool(tool, arguments or {})
+    assert result.is_error is True
+    assert len(result.content) == 1
+    return json.loads(result.content[0].text)
+
+
+def remedy_of(code: str) -> str:
+    """The remedy the server's register gives a code."""
+    from pathlib import Path
+
+    register = Path(__file__).resolve().parents[2] / "aran-core" / "src" / "main" / "resources" \
+        / "aran" / "error-codes.json"
+    codes = json.loads(register.read_text(encoding="utf-8"))["codes"]
+    return next(entry["remedy"] for entry in codes if entry["code"] == code)
 
 
 class TestToolSurface:
@@ -78,11 +98,29 @@ class TestToolSurface:
 
 class TestListProducts:
     async def test_only_readable_products_are_listed(self, server):
-        """§3 — DRAFT and MATERIALIZING are not exposed; they have no snapshot."""
+        """§3 — a product is listed when a read returns rows: it has a snapshot, or it is a
+        virtual product that resolves. A first build, a draft and a broken virtual product
+        have nothing to read."""
         payload = await call(server, "list_products")
         names = {p["name"] for p in payload["products"]}
-        assert names == {"papers", "stale_papers"}
-        assert payload["count"] == 2
+        assert names == {"papers", "stale_papers", "refreshing_papers",
+                         "failed_refresh_papers", "virtual_papers"}
+        assert payload["count"] == 5
+
+    async def test_a_refresh_does_not_hide_the_previous_build(self, server):
+        """The server serves the previous snapshot while a refresh runs and after one fails;
+        an agent must keep seeing the product, with the status that says why it is old."""
+        payload = await call(server, "list_products")
+        by_name = {p["name"]: p for p in payload["products"]}
+        assert by_name["refreshing_papers"]["status"] == "MATERIALIZING"
+        assert by_name["refreshing_papers"]["materializedAt"] == "2026-07-20T10:00:00Z"
+        assert by_name["failed_refresh_papers"]["status"] == "FAILED"
+
+        read = await call(server, "read_product", product="failed_refresh_papers")
+        assert "code" not in read
+        assert read["rows"]
+        assert read["status"] == "FAILED"
+        assert read["rows"]
 
     async def test_stale_is_reported_not_hidden(self, server):
         """§3 — an agent reading an old snapshot should be told, not protected from it."""
@@ -112,9 +150,9 @@ class TestListProducts:
         aran.products_by_project[OTHER_PROJECT_ID] = [product("prod-other", "courses")]
 
         payload = await call(server, "list_products")
-        assert {p["name"] for p in payload["products"]} == {
-            "papers", "stale_papers", "courses",
-        }
+        names = {p["name"] for p in payload["products"]}
+        assert "courses" in names, "the second project's product"
+        assert "papers" in names, "the first project's product"
 
     async def test_project_filter_narrows_noise(self, aran):
         """--project is ergonomics, not access control. It must still actually filter."""
@@ -133,6 +171,66 @@ class TestListProducts:
         )
         payload = await call(scoped, "list_products")
         assert {p["name"] for p in payload["products"]} == {"courses"}
+
+
+    async def test_project_filter_takes_a_handle(self, aran):
+        """ARAN_PROJECT is shared with the SDK, which takes a handle; the sidecar must too."""
+        from aran_mcp import ProductCatalog, build_server
+
+        from aran_client import Connection
+
+        from .conftest import TOKEN
+
+        aran.projects.append({"id": OTHER_PROJECT_ID, "name": "Sales 2024",
+                              "handle": "sales_2024", "tenantId": "t", "description": ""})
+        aran.products_by_project[OTHER_PROJECT_ID] = [product("prod-other", "courses")]
+
+        scoped = build_server(
+            ProductCatalog(Connection(aran.base_url, TOKEN), project_filter="sales_2024")
+        )
+        payload = await call(scoped, "list_products")
+        assert {p["name"] for p in payload["products"]} == {"courses"}
+
+    async def test_project_filter_reads_a_handle_before_a_name(self, aran):
+        """Two projects may share a name, and the earlier one's handle is that name."""
+        from aran_mcp import ProductCatalog, build_server
+
+        from aran_client import Connection
+
+        from .conftest import TOKEN
+
+        aran.projects[0].update({"name": "sales", "handle": "sales"})
+        aran.projects.append({"id": OTHER_PROJECT_ID, "name": "sales",
+                              "handle": "sales_2", "tenantId": "t", "description": ""})
+        aran.products_by_project[OTHER_PROJECT_ID] = [product("prod-other", "courses")]
+
+        def names(project_filter):
+            return ProductCatalog(Connection(aran.base_url, TOKEN), project_filter=project_filter)
+
+        # The handle of the earlier project is one project, as it is for the SDK.
+        first = await call(build_server(names("sales")), "list_products")
+        assert "courses" not in {p["name"] for p in first["products"]}
+        second = await call(build_server(names("sales_2")), "list_products")
+        assert {p["name"] for p in second["products"]} == {"courses"}
+
+    async def test_project_filter_by_a_shared_name_lists_every_project_of_it(self, aran):
+        """A name that is no project's handle is a label: it selects each project that has it."""
+        from aran_mcp import ProductCatalog, build_server
+
+        from aran_client import Connection
+
+        from .conftest import TOKEN
+
+        aran.projects[0].update({"name": "Sales 2024", "handle": "sales_2024"})
+        aran.projects.append({"id": OTHER_PROJECT_ID, "name": "Sales 2024",
+                              "handle": "sales_2024_2", "tenantId": "t", "description": ""})
+        aran.products_by_project[OTHER_PROJECT_ID] = [product("prod-other", "courses")]
+
+        scoped = build_server(
+            ProductCatalog(Connection(aran.base_url, TOKEN), project_filter="Sales 2024")
+        )
+        payload = await call(scoped, "list_products")
+        assert {"courses", "papers"} <= {p["name"] for p in payload["products"]}
 
 
 class TestReadProduct:
@@ -176,22 +274,108 @@ class TestReadProduct:
 
     async def test_unknown_product_names_what_is_available(self, server):
         """The agent can correct itself from this; a protocol error is opaque to it."""
-        payload = await call(server, "read_product", product="nope")
-        assert "error" in payload
-        assert "papers" in payload["error"]
+        payload = await call_failing(server, "read_product", product="nope")
+        assert payload["code"] == "PRODUCT_NOT_FOUND"
+        assert "papers" in payload["message"]
+        assert "list_products" in payload["remedy"]
 
     async def test_ambiguous_name_errors_rather_than_guessing(self, server, aran):
         """§6 Q4 — picking one would silently return a different product's rows."""
         aran.products_by_project[PROJECT_ID].append(product("prod-dup", "papers"))
 
-        payload = await call(server, "read_product", product="papers")
-        assert "error" in payload
-        assert "prod-ready" in payload["error"]
-        assert "prod-dup" in payload["error"]
+        payload = await call_failing(server, "read_product", product="papers")
+        assert payload["code"] == "PRODUCT_NAME_AMBIGUOUS"
+        assert "prod-ready" in payload["message"]
+        assert "prod-dup" in payload["message"]
+        assert payload["remedy"]
+
+    async def test_a_query_the_engine_refuses_is_returned_with_its_reason(self, server, aran):
+        """A VIRTUAL product whose query no longer plans: the agent reads why, and what to do."""
+        aran.preview_refusal = {
+            "status": 422,
+            "title": "Query failed",
+            "detail": "Unknown class 'Paper'. Available: IVenue",
+            "errorCode": "INVALID_OQL",
+        }
+        payload = await call_failing(server, "read_product", product="papers")
+        assert payload == {
+            "code": "INVALID_OQL",
+            "message": "Unknown class 'Paper'. Available: IVenue",
+            "remedy": remedy_of("INVALID_OQL"),
+        }
+
+    async def test_any_refusal_from_aran_is_a_coded_failure_not_a_protocol_error(self, server, aran):
+        aran.preview_refusal = {
+            "status": 503,
+            "title": "Service unavailable",
+            "detail": "The lake storage service is not reachable right now.",
+            "errorCode": "DEPENDENCY_UNAVAILABLE",
+        }
+        payload = await call_failing(server, "read_product", product="papers")
+        assert payload == {
+            "code": "DEPENDENCY_UNAVAILABLE",
+            "message": "The lake storage service is not reachable right now.",
+            "remedy": remedy_of("DEPENDENCY_UNAVAILABLE"),
+        }
+
+    async def test_a_refusal_without_a_code_gets_one_from_its_status(self, server, aran):
+        aran.preview_refusal = {"status": 401, "title": "Unauthorized", "detail": "Unauthorized"}
+        payload = await call_failing(server, "read_product", product="papers")
+        assert payload["code"] == "TOKEN_REFUSED"
+        assert "ARAN_TOKEN" in payload["remedy"]
+
+    async def test_an_unreachable_aran_is_a_coded_failure(self):
+        from aran_mcp import ProductCatalog, build_server
+
+        from aran_client import Connection
+
+        unreachable = build_server(ProductCatalog(Connection("http://127.0.0.1:1", "aran_pat_x")))
+        payload = await call_failing(unreachable, "list_products")
+        assert payload["code"] == "ARAN_UNREACHABLE"
+        assert payload["message"].startswith("could not reach Aran at http://127.0.0.1:1")
+        assert payload["remedy"]
+
+    async def test_an_aran_that_does_not_answer_in_time_is_not_called_unreachable(self):
+        import socket
+
+        from aran_mcp import ProductCatalog, build_server
+
+        from aran_client import Connection
+
+        # The kernel completes the connection from the backlog; nothing ever answers it.
+        with socket.socket() as silent:
+            silent.bind(("127.0.0.1", 0))
+            silent.listen(1)
+            url = f"http://127.0.0.1:{silent.getsockname()[1]}"
+            slow = build_server(ProductCatalog(Connection(url, "aran_pat_x", timeout=0.3)))
+            payload = await call_failing(slow, "list_products")
+        assert payload["code"] == "ARAN_TIMED_OUT"
+        assert "ARAN_URL" not in payload["remedy"]
+        assert "could not reach" not in payload["message"]
+
+    async def test_a_fault_in_this_server_is_coded_and_keeps_its_text_to_the_log(self, aran):
+        from aran_mcp import ProductCatalog, build_server
+
+        from aran_client import Connection
+
+        class BrokenCatalog(ProductCatalog):
+            def list_products(self):
+                raise RuntimeError("internal detail /srv/secret")
+
+        broken = build_server(BrokenCatalog(Connection(aran.base_url, "aran_pat_x")))
+        payload = await call_failing(broken, "list_products")
+        assert payload["code"] == "TOOL_FAILED"
+        assert "secret" not in json.dumps(payload)
 
     async def test_draft_products_are_not_readable(self, server):
-        payload = await call(server, "read_product", product="draft_papers")
-        assert "error" in payload
+        payload = await call_failing(server, "read_product", product="draft_papers")
+        assert payload["code"] == "PRODUCT_NOT_FOUND"
+
+    @pytest.mark.parametrize("name", ["materializing_papers", "never_built_papers",
+                                      "broken_virtual_papers"])
+    async def test_products_with_nothing_to_read_are_not_readable(self, server, name):
+        payload = await call_failing(server, "read_product", product=name)
+        assert payload["code"] == "PRODUCT_NOT_FOUND"
 
 
 class TestResource:

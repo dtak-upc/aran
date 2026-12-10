@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.catchThrowable;
 
 import edu.upc.dtak.aran.core.domain.ObjectStorageExtractor;
 import edu.upc.dtak.aran.core.domain.ObjectStorageRepository;
+import edu.upc.dtak.aran.core.domain.ParquetExtract;
 import edu.upc.dtak.aran.core.source.GarageContainer;
 import io.minio.MinioClient;
 import io.minio.UploadObjectArgs;
@@ -45,7 +46,8 @@ class DuckDbObjectStorageExtractorGarageTest {
     private static final GarageContainer GARAGE = new GarageContainer().withBucket(BUCKET);
     private static final String SECRET_KEY = GARAGE.secretKey();   // must never surface
 
-    private final ObjectStorageExtractor extractor = new DuckDbObjectStorageExtractor();
+    private final ObjectStorageExtractor extractor = new DuckDbObjectStorageExtractor(
+            new edu.upc.dtak.aran.core.net.OutboundAddressGuard(false));
 
     @BeforeAll
     static void up() throws Exception {
@@ -84,7 +86,7 @@ class DuckDbObjectStorageExtractorGarageTest {
     @Test
     @DisplayName("the copy carries the object's real rows into parquet bytes")
     void copiesTheObjectsRows() throws Exception {
-        ObjectStorageExtractor.Extracted extracted =
+        ParquetExtract extracted =
                 extractor.extract(repo(), OBJECT_KEY, "PARQUET", 100L * 1024 * 1024);
 
         assertThat(extracted.rowCount()).isEqualTo(2L);

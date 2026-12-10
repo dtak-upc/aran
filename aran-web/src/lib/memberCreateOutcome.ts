@@ -1,6 +1,7 @@
 import type { TenantMember } from '@/services/types'
-import { errorMessage } from './errors'
+import { errorKind, errorMessage, mayStillBeRunning } from './errors'
 
+import { formatDateTime } from './format'
 /**
  * What a member create that did not answer "created" amounts to (UI audit J7-F7; second and third
  * reviews of UA2).
@@ -40,13 +41,12 @@ export function normaliseEmail(email: string): string {
 
 /** Whether the member list must be re-read before a failed create can be described. */
 export function memberCreateNeedsRelist(err: unknown): boolean {
-  const e = err as { kind?: string; mayStillBeRunning?: boolean } | null
-  return e?.mayStillBeRunning === true || e?.kind === 'conflict'
+  return mayStillBeRunning(err) || errorKind(err) === 'conflict'
 }
 
 /** Whether this failure is the page having stopped waiting — the attempt may still land. */
 export function stoppedWaiting(err: unknown): boolean {
-  return (err as { mayStillBeRunning?: boolean } | null)?.mayStillBeRunning === true
+  return mayStillBeRunning(err)
 }
 
 export function describeMemberCreateFailure(
@@ -106,5 +106,5 @@ export function resetAfterLostPasswordCopy(member: TenantMember): {
 function joinedLabel(iso: string): string {
   const at = new Date(iso)
   if (Number.isNaN(at.getTime())) return iso
-  return at.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+  return formatDateTime(at)
 }

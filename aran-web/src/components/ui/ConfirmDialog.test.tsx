@@ -121,7 +121,7 @@ describe('ConfirmDialog as an alertdialog (A8 admin surfaces)', () => {
   })
 
   it('shows the action’s failure inside the dialog', () => {
-    expect(render({ error: 'this is the tenant’s only owner' })).toContain('role="alert"')
+    expect(render({ error: 'this is the organization’s only owner' })).toContain('role="alert"')
   })
 
   it('keeps the confirm disabled until the typed confirmation matches', () => {

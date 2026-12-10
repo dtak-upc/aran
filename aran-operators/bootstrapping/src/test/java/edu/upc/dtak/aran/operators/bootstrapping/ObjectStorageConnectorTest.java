@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import edu.upc.dtak.aran.core.net.OutboundAddressGuard;
+import edu.upc.dtak.aran.core.source.SnapshotFormats;
 import edu.upc.dtak.aran.core.source.SourceDescriptor;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -48,7 +49,7 @@ class ObjectStorageConnectorTest {
     @Test
     @DisplayName("a parquet object is read with read_parquet over its s3:// URL")
     void readerForParquet() {
-        assertThat(ObjectStorageBootstrap.readExpression(
+        assertThat(SnapshotFormats.readExpression(
                 ObjectStorageBootstrap.normalizeFormat("parquet"), objectLocation()))
                 .isEqualTo("read_parquet('s3://bucket/path/to/object')");
     }
@@ -56,9 +57,9 @@ class ObjectStorageConnectorTest {
     @Test
     @DisplayName("a csv object is read with read_csv_auto over its s3:// URL")
     void readerForCsv() {
-        assertThat(ObjectStorageBootstrap.readExpression(
+        assertThat(SnapshotFormats.readExpression(
                 ObjectStorageBootstrap.normalizeFormat("CSV"), objectLocation()))
-                .isEqualTo("read_csv_auto('s3://bucket/path/to/object')");
+                .isEqualTo("read_csv_auto('s3://bucket/path/to/object', header=true, sample_size=-1)");
     }
 
     @Test

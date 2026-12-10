@@ -103,7 +103,7 @@ public class StorageService {
      */
     public StorageReport read(AuthenticatedUser actor) {
         if (!actor.canAdministerTenant()) {
-            throw new AccessDeniedException("only a tenant owner can view storage");
+            throw new AccessDeniedException("only an organization owner can view storage");
         }
         UUID tenantId = actor.tenantId();
         LakeClient.StorageUsage now = lake.storageUsage(tenantId, DATASET_LIMIT);
@@ -147,7 +147,7 @@ public class StorageService {
     private Orphans unreferenced(UUID tenantId) {
         try {
             Set<String> referenced = references.referencedSnapshotIds(
-                    new TenantContext(tenantId.toString()));
+                    TenantContext.of(tenantId));
 
             long bytes = 0;
             long count = 0;

@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { alignmentStanding, compileBacklog, joinPropertyName, joinTier, standingContext } from './alignmentStanding';
-import type { CubeEvidenceEdge, MappingApplicationInfo } from '@/services/types';
+import {
+  alignmentStanding, compileBacklog, datasetsAwaitingCompile, joinPropertyName, joinTier, standingContext, waitingSentences,
+} from './alignmentStanding';
+import type { CubeEvidenceEdge, DatasetReach, MappingApplicationInfo } from '@/services/types';
 
 const active = { id: 'v3', versionNumber: 3 };
 const draft = { draftVersionId: 'v4', draftVersionNumber: 4 };
@@ -80,6 +82,13 @@ describe('alignmentStanding (J4-F5) — live, in a draft, pending or deferred, f
     expect(s.detail).toContain('no join key');
   });
 
+  it('a reason that ends its own sentence is not given a second full stop', () => {
+    const s = alignmentStanding({ application: { state: 'DEFERRED', versionId: null,
+      reason: 'Its classes are not in one integrated class yet: align them, then compile again.' } }, ctx);
+    expect(s.detail).toContain('then compile again. It is not in the schema');
+    expect(s.detail).not.toContain('..');
+  });
+
   it('reads its context off the bundle', () => {
     expect(standingContext({
       activeVersion: active,
@@ -108,6 +117,76 @@ describe('compileBacklog (J4-F5) — what the stepper calls "changes to compile"
     expect(compileBacklog([applied('v2'), { application: null }], live, false).changesToCompile).toBe(true);
     expect(compileBacklog([applied('v1')], { ...live, baselineVersionId: 'v1' }, false).changesToCompile).toBe(true);
     expect(compileBacklog([applied('v2')], live, true).changesToCompile).toBe(true);
+  });
+
+  it('a dataset that waits for a compile is a change to compile, with every alignment live', () => {
+    expect(compileBacklog([applied('v2')], live, false, 1).changesToCompile).toBe(true);
+    expect(compileBacklog([applied('v2')], live, false, 0).changesToCompile).toBe(false);
+  });
+});
+
+describe('datasetsAwaitingCompile — enrolled datasets a compile would change, with the alignments all live', () => {
+  const reach = (state: DatasetReach['state'], draftVersionNumber: number | null = null): DatasetReach =>
+    ({ state, versionNumber: 2, draftVersionNumber, classes: [] });
+  const ds = (id: string, r?: DatasetReach) => ({ id, name: `${id}.csv`, reach: r });
+
+  it('names a dataset whose newest copy queries do not read, as the page names its datasets', () => {
+    const labeled = { ...ds('d1', reach('LIVE_OLDER_COPY')), displayLabel: 'orders' };
+    expect(datasetsAwaitingCompile([labeled], ['d1'], [], true))
+      .toEqual([{ datasetId: 'd1', name: 'd1.csv', reason: 'newer-copy' }]);
+  });
+
+  it('names an enrolled dataset that is not in the active schema', () => {
+    expect(datasetsAwaitingCompile([ds('d2', reach('NOT_COMPILED'))], ['d2'], ['d2'], true))
+      .toEqual([{ datasetId: 'd2', name: 'd2.csv', reason: 'not-in-active' }]);
+    // The list read carries no reach: the bundle's fact still holds.
+    expect(datasetsAwaitingCompile([ds('d2')], ['d2'], ['d2'], true)).toHaveLength(1);
+  });
+
+  it('leaves out what already waits for a promote, what is read, and what it cannot tell', () => {
+    const list = [
+      ds('a', reach('LIVE_OLDER_COPY', 3)), // a draft already pins the newest copy
+      ds('b', reach('IN_DRAFT', 3)),
+      ds('c', reach('LIVE')),
+      ds('d'), // no reach: unknown
+      ds('e', reach('LIVE_OLDER_COPY')), // not enrolled
+    ];
+    expect(datasetsAwaitingCompile(list, ['a', 'b', 'c', 'd'], ['b'], true)).toEqual([]);
+  });
+
+  it('says nothing before the first promote, or while the datasets are unread', () => {
+    expect(datasetsAwaitingCompile([ds('d1', reach('LIVE_OLDER_COPY'))], ['d1'], ['d1'], false)).toEqual([]);
+    expect(datasetsAwaitingCompile(null, ['d1'], ['d1'], true)).toEqual([]);
+  });
+});
+
+describe('waitingSentences — what the Compile stage says waits', () => {
+  const w = (name: string, reason: 'newer-copy' | 'not-in-active') => ({ datasetId: name, name, reason });
+
+  it('one sentence per reason, naming the datasets', () => {
+    expect(waitingSentences([w('orders', 'newer-copy'), w('suppliers', 'not-in-active')])).toEqual([
+      'orders has a newer copy that queries do not read yet: rebuild and promote to read it.',
+      'suppliers is enrolled but not in the active schema: add it incrementally or rebuild, then promote.',
+    ]);
+    expect(waitingSentences([w('a', 'newer-copy'), w('b', 'newer-copy'), w('c', 'not-in-active'), w('d', 'not-in-active')])).toEqual([
+      'a and b have newer copies that queries do not read yet: rebuild and promote to read them.',
+      'c and d are enrolled but not in the active schema: add them incrementally or rebuild, then promote.',
+    ]);
+    expect(waitingSentences([])).toEqual([]);
+  });
+
+  it('offers the incremental add only when the page allows one', () => {
+    expect(waitingSentences([w('suppliers', 'not-in-active')], false))
+      .toEqual(['suppliers is enrolled but not in the active schema: rebuild, then promote.']);
+    expect(waitingSentences(['a', 'b', 'c', 'd'].map((n) => w(n, 'not-in-active')), false))
+      .toEqual(['4 enrolled datasets are not in the active schema: rebuild, then promote.']);
+  });
+
+  it('three names are listed, more are counted', () => {
+    expect(waitingSentences(['a', 'b', 'c'].map((n) => w(n, 'not-in-active')))[0])
+      .toBe('a, b and c are enrolled but not in the active schema: add them incrementally or rebuild, then promote.');
+    expect(waitingSentences(['a', 'b', 'c', 'd'].map((n) => w(n, 'newer-copy')))[0])
+      .toBe('4 datasets have newer copies that queries do not read yet: rebuild and promote to read them.');
   });
 });
 

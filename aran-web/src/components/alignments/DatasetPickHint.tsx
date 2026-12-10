@@ -8,8 +8,8 @@ export type DatasetPickState = 'pick' | EmptyListClaim;
 /**
  * The schema pane's hint when no dataset is selected. It names the real control and the missing
  * prerequisite (J1-F15) — the selector is this pane's header, not "the top bar" — and it says "no
- * datasets yet" only when the project's dataset list loaded completely (review of UA2): after a
- * partial failure the missing datasets may be exactly the unread ones.
+ * datasets yet" only for a load that answered empty, never for a failed or unfinished one (review
+ * of UA2).
  */
 export const DatasetPickHint: React.FC<{ state: DatasetPickState }> = ({ state }) => {
   const text = 'text-[10.5px] text-muted-foreground font-mono';
@@ -18,14 +18,7 @@ export const DatasetPickHint: React.FC<{ state: DatasetPickState }> = ({ state }
       return (
         <div className={text}>
           This project has no datasets yet.{' '}
-          <Link to="/datasets" className="text-primary underline underline-offset-2">Register a dataset</Link>
-        </div>
-      );
-    case 'incomplete':
-      return (
-        <div className={text} data-testid="align-datasets-incomplete">
-          No datasets loaded — some of this project&apos;s repositories could not be read (named
-          above), so this is not the whole list.
+          <Link to="/datasets" className="text-primary underline underline-offset-2">Add datasets</Link>
         </div>
       );
     case 'error':
@@ -36,5 +29,3 @@ export const DatasetPickHint: React.FC<{ state: DatasetPickState }> = ({ state }
       return <div className={text}>Pick one in this panel&apos;s dataset selector above to inspect its schema.</div>;
   }
 };
-
-export default DatasetPickHint;

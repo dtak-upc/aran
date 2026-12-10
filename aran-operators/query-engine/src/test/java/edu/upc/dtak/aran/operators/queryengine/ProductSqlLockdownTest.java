@@ -39,12 +39,13 @@ class ProductSqlLockdownTest {
 
         try (ProductSqlExecutor exec = executor()) {
             exec.registerReferencedBy("SELECT 1");
-            exec.lockDownUnlessFederated(List.of(QueryTempDir.get()));
+            exec.lockDown(List.of(QueryTempDir.get()));
 
             Path target = QueryTempDir.createFile("lockdown-test-", ".parquet");
             try {
                 assertThatThrownBy(() -> exec.copyToParquet(
-                        "SELECT * FROM read_csv_auto('" + hostile + "')", target))
+                        "SELECT * FROM read_csv_auto('" + hostile + "')", target,
+                        java.time.Duration.ofMinutes(1)))
                         .as("the connection, not the screen, must refuse the read")
                         .hasMessageContaining("Cannot access file")
                         .hasMessageContaining("disabled by configuration");
@@ -70,12 +71,13 @@ class ProductSqlLockdownTest {
         try (ProductSqlExecutor exec = executor()) {
             exec.withVirtualContext(graphDdl, p -> null, null);
             exec.registerReferencedBy("SELECT 1");
-            exec.lockDownUnlessFederated(List.of(QueryTempDir.get()));
+            exec.lockDown(List.of(QueryTempDir.get()));
 
             Path target = QueryTempDir.createFile("lockdown-test-", ".parquet");
             try {
                 assertThatThrownBy(() -> exec.copyToParquet(
-                        "SELECT * FROM read_csv_auto('" + hostile + "')", target))
+                        "SELECT * FROM read_csv_auto('" + hostile + "')", target,
+                        java.time.Duration.ofMinutes(1)))
                         .hasMessageContaining("disabled by configuration");
             } finally {
                 Files.deleteIfExists(target);
@@ -98,12 +100,44 @@ class ProductSqlLockdownTest {
         try (ProductSqlExecutor exec = executor()) {
             exec.withVirtualContext(localOnlyDdl, p -> null, new ConnectionSetup());
             exec.registerReferencedBy("SELECT 1");
-            exec.lockDownUnlessFederated(List.of(QueryTempDir.get()));
+            exec.lockDown(List.of(QueryTempDir.get()));
 
             Path target = QueryTempDir.createFile("lockdown-test-", ".parquet");
             try {
                 assertThatThrownBy(() -> exec.copyToParquet(
-                        "SELECT * FROM read_csv_auto('" + hostile + "')", target))
+                        "SELECT * FROM read_csv_auto('" + hostile + "')", target,
+                        java.time.Duration.ofMinutes(1)))
+                        .hasMessageContaining("disabled by configuration");
+            } finally {
+                Files.deleteIfExists(target);
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("a virtual context over a live source is locked down too, to its sources' remote prefixes")
+    void liveVirtualContextIsLockedDown(@TempDir Path outside) throws Exception {
+        Path hostile = outside.resolve("hostile.csv");
+        Files.writeString(hostile, "a\n1\n");
+        List<String> liveDdl = List.of("CREATE OR REPLACE VIEW src_ds AS SELECT * FROM "
+                + "iceberg_scan('https://files.example/db/t/metadata/v1.metadata.json')");
+        ConnectionSetup setup = new ConnectionSetup();
+        setup.addReadPrefixes(List.of("https://files.example/db/t/"));
+
+        try (ProductSqlExecutor exec = executor()) {
+            exec.withVirtualContext(liveDdl, p -> null, setup);
+            exec.registerReferencedBy("SELECT 1");
+            exec.lockDown(List.of(QueryTempDir.get()));
+
+            Path target = QueryTempDir.createFile("lockdown-test-", ".parquet");
+            try {
+                assertThatThrownBy(() -> exec.copyToParquet(
+                        "SELECT * FROM read_csv_auto('" + hostile + "')", target,
+                        java.time.Duration.ofMinutes(1)))
+                        .hasMessageContaining("disabled by configuration");
+                assertThatThrownBy(() -> exec.copyToParquet(
+                        "SELECT * FROM read_csv_auto('https://elsewhere.example/x.csv')", target,
+                        java.time.Duration.ofMinutes(1)))
                         .hasMessageContaining("disabled by configuration");
             } finally {
                 Files.deleteIfExists(target);
@@ -116,11 +150,12 @@ class ProductSqlLockdownTest {
     void registryStillWorksAfterLockdown() throws Exception {
         try (ProductSqlExecutor exec = executor()) {
             exec.registerReferencedBy("SELECT * FROM _products");
-            exec.lockDownUnlessFederated(List.of(QueryTempDir.get()));
+            exec.lockDown(List.of(QueryTempDir.get()));
 
             Path target = QueryTempDir.createFile("lockdown-test-", ".parquet");
             try {
-                exec.copyToParquet("SELECT count(*) AS n FROM aran.products._products", target);
+                exec.copyToParquet("SELECT count(*) AS n FROM aran.products._products", target,
+                        java.time.Duration.ofMinutes(1));
                 assertThat(exec.rowCountOf(target)).isEqualTo(1L);
             } finally {
                 Files.deleteIfExists(target);

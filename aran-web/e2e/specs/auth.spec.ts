@@ -53,3 +53,23 @@ test('without a saved session, the app shows the login screen, not the shell', a
   await expect(page.getByTestId('login-submit')).toBeVisible();
   await context.close();
 });
+
+test('once a member of an organization has signed in, the install no longer awaits its first sign-in: the policy says so, as a bare flag, and the page shows no first-run card (J1-F20)', async ({ browser }) => {
+  // globalSetup's authenticateAll() has already signed every spec user in, so this stack's flag has
+  // cleared — the real database's `last_seen_at`, not a stub. The card itself, raised by the flag,
+  // is src/views/LoginView.dom.test.tsx's, and AuthPolicyFirstRunIT proves the flag's other edge.
+  const context = await browser.newContext({ storageState: undefined });
+  const page = await context.newPage();
+  const login = new LoginPage(page);
+  await login.expectSignInPage();
+
+  const policy = await login.authPolicy();
+  expect(policy.firstRunPending).toBe(false);
+  // Nothing about a tenant, a user or a count rides on it.
+  expect(Object.keys(policy).sort()).toEqual(['firstRunPending', 'methods', 'requireTls']);
+
+  await expect(login.firstRunCard()).toHaveCount(0);
+  // The way back in for someone locked out is always one click away.
+  await expect(login.help()).toBeVisible();
+  await context.close();
+});

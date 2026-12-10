@@ -50,6 +50,32 @@ export const SPEC_IDS = Object.freeze([
   // t1 — the docs walkthrough performed as written (specs/t1-walkthrough.spec.ts). Promotes
   // its own schema, so it needs its own tenant like every other scenario.
   't1',
+  // q1–q4 — the query-first worksheet (UI Tier B1b, audit §4.5): q1 the result bound to the run
+  // that produced it (R3), q2 errors and the no-schema guide, q3 Sources read over a federated
+  // Postgres table with an Every refresh policy, q4 the SQL tier's own buffer. Each promotes its
+  // own schema (q2 first queries before any promote), so each needs its own tenant.
+  'q1',
+  'q2',
+  'q3',
+  'q4',
+  // q5 — saved worksheets (UI Tier B3, audit §4.3 S9, W-B9): save to a project, reload, open from
+  // the list, and a save from a second browser answered with "Save mine as a copy". It creates its
+  // own project and needs no promote, but saves to the store, so it needs its own tenant.
+  'q5',
+  // pb1 — the project boundary inside one organisation (specs/pb1-project-boundary.spec.ts):
+  // projects, their members and roles, and two projects' schemas side by side. It promotes in two
+  // projects, so it needs its own tenant like every other scenario.
+  'pb1',
+]);
+
+/**
+ * Specs that need a second person in their organisation: a MEMBER, not an owner, because an owner
+ * reads every project and so could never be shown a project's boundary. Each is a spec id above;
+ * its person is `e2e-<id>-member`, in that spec's tenant. Append only, for the same reason as
+ * SPEC_IDS: the user id is derived from the spec's position there.
+ */
+export const SECOND_PEOPLE = Object.freeze([
+  'pb1',
 ]);
 
 export const SPEC_PASSWORD = 'e2e';

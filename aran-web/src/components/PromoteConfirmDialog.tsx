@@ -3,28 +3,35 @@ import { api } from '@/services/api';
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
 import { SchemaDiffList } from '@/components/SchemaDiffList';
 import { loadPromoteComparison, type PromoteComparison } from '@/lib/promoteComparison';
+import { PromoteImpactList, type PromoteImpactState } from '@/components/PromoteImpactList';
+import { errorMessage } from '@/lib/errors';
 import type { VersionRef } from '@/services/types';
 
 /**
- * The confirmation every promote goes through (J4-F1, UI-OD2).
+ * The confirmation every promote goes through (J4-F1).
  *
- * The ACTIVE schema is one per tenant, and a promote replaces it — for every project, query,
- * product and constraint, not only the project that compiled the draft. Before this a promote was
- * one unconfirmed click. The dialog says "tenant-wide" in its title and its button, and shows what
- * changes against ACTIVE: added, removed (with what losing them costs) and changed classes — the
- * same diff the Versions page draws and the same removed-class rule the server's guard refuses on.
+ * Each project has a live schema of its own, and a promote replaces it — for the project's
+ * queries, products and constraints, and nothing outside it. Before this a promote was one
+ * unconfirmed click. The dialog says "this project" in its title and its button, and shows what
+ * changes against the project's ACTIVE version: added, removed (with what losing them costs) and
+ * changed classes — the same diff the Versions page draws.
  *
- * ACTIVE is read when the dialog opens, never taken from the page (review UA5): another project
- * may have promoted since the page loaded, and the diff must be against what this replaces.
- *
- * The server stays the authority: a promote that would remove another project's classes comes back
- * 409 naming them, and that refusal is rendered here, inside the dialog, never behind it.
+ * ACTIVE is read when the dialog opens, never taken from the page (review UA5): someone else in
+ * the project may have promoted since the page loaded, and the diff must be against what this
+ * replaces. A refusal from the server is rendered here, inside the dialog, never behind it.
  *
  * Confirm waits for the diff (nobody should be asked to approve a list they cannot see yet); if
  * the diff cannot be computed the dialog says so and lets the user decide.
+ *
+ * Under the diff, "What this takes with it": the project's products and enforced rules the promote
+ * reaches, read from the server when the dialog opens, like ACTIVE. A failed read is said and does
+ * not block; a promote the server would refuse (a draft a newer compile replaced, a version already
+ * promoted) is not offered, and the refusal is shown instead.
  */
 interface PromoteConfirmDialogProps {
   open: boolean;
+  /** The project the draft belongs to: the one whose live schema it replaces. */
+  projectId: string;
   draft: VersionRef;
   busy: boolean;
   error: string | null;
@@ -38,22 +45,28 @@ interface PromoteConfirmDialogProps {
 type DiffState = { kind: 'loading' } | PromoteComparison;
 
 export const PromoteConfirmDialog: React.FC<PromoteConfirmDialogProps> = ({
-  open, draft, busy, error, onConfirm, onCancel, notes, onNotesChange,
+  open, projectId, draft, busy, error, onConfirm, onCancel, notes, onNotesChange,
 }) => {
   const [state, setState] = useState<DiffState>({ kind: 'loading' });
+  const [impact, setImpact] = useState<PromoteImpactState>({ kind: 'loading' });
 
   useEffect(() => {
     if (!open) return;
     let cancelled = false;
-    // A fresh open computes a fresh diff; the network call has no render-time equivalent.
+    // A fresh open computes a fresh diff and impact; the network calls have no render-time equivalent.
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setState({ kind: 'loading' });
-    void loadPromoteComparison(draft.id, api).then((next) => { if (!cancelled) setState(next); });
+    setImpact({ kind: 'loading' });
+    void loadPromoteComparison(draft.id, projectId, api).then((next) => { if (!cancelled) setState(next); });
+    api.getPromoteImpact(draft.id)
+      .then((read) => { if (!cancelled) setImpact({ kind: 'ready', impact: read }); })
+      .catch((err: unknown) => { if (!cancelled) setImpact({ kind: 'failed', message: errorMessage(err, 'unknown error') }); });
     return () => { cancelled = true; };
-  }, [open, draft.id]);
+  }, [open, draft.id, projectId]);
 
   const removes = state.kind === 'ready' && state.diff.removedClasses.length > 0;
-  const title = `Promote v${draft.versionNumber} (tenant-wide)`;
+  const refusal = impact.kind === 'ready' && !impact.impact.canPromote ? impact.impact.promoteRefusal : null;
+  const title = `Promote v${draft.versionNumber} (this project)`;
 
   return (
     <ConfirmDialog
@@ -63,16 +76,18 @@ export const PromoteConfirmDialog: React.FC<PromoteConfirmDialogProps> = ({
       tone={removes ? 'danger' : 'default'}
       testId="promote-confirm"
       busy={busy}
-      confirmDisabled={state.kind === 'loading'}
+      confirmDisabled={state.kind === 'loading' || state.kind === 'already-active' || impact.kind === 'loading' || refusal !== null}
       error={error}
       onConfirm={onConfirm}
       onCancel={onCancel}
       body={
-        state.kind === 'first'
-          ? `No schema is active yet. v${draft.versionNumber} becomes the tenant's active schema — what every project's queries, products and constraints read.`
+        state.kind === 'already-active'
+          ? `v${draft.versionNumber} is already what this project's queries, products and constraints read.`
+          : state.kind === 'first'
+          ? `No schema is active in this project yet. v${draft.versionNumber} becomes its active schema — what the project's queries, products and constraints read.`
           : state.kind === 'ready'
-            ? `This replaces the active schema v${state.active.versionNumber} for the whole tenant — every project's queries, products and constraints, not only this project's. Materialized products go stale.`
-            : 'This replaces the tenant’s active schema — every project’s queries, products and constraints, not only this project’s. Materialized products go stale.'
+            ? `This replaces this project's active schema v${state.active.versionNumber} — what its queries, products and constraints read. Its materialized products go stale. Other projects are not affected.`
+            : 'This replaces this project’s active schema — what its queries, products and constraints read. Its materialized products go stale. Other projects are not affected.'
       }
     >
       <div className="max-h-[40vh] overflow-y-auto rounded border border-border bg-muted/10 p-3">
@@ -83,6 +98,11 @@ export const PromoteConfirmDialog: React.FC<PromoteConfirmDialogProps> = ({
           <div data-testid="promote-confirm-diff-failed" className="text-[11.5px] text-warning leading-relaxed">
             The comparison with the active schema could not be computed ({state.message}), so what
             this promote adds or removes is not shown. Nothing has been promoted.
+          </div>
+        )}
+        {state.kind === 'already-active' && (
+          <div data-testid="promote-confirm-already-active" className="text-[11.5px] text-foreground leading-relaxed">
+            v{draft.versionNumber} is already this project’s active schema: there is nothing to promote.
           </div>
         )}
         {state.kind === 'first' && (
@@ -96,6 +116,12 @@ export const PromoteConfirmDialog: React.FC<PromoteConfirmDialogProps> = ({
           />
         )}
       </div>
+      {refusal !== null && (
+        <p data-testid="promote-confirm-refusal" className="text-[11.5px] leading-relaxed text-warning">
+          {refusal}
+        </p>
+      )}
+      <PromoteImpactList state={impact} />
       {onNotesChange && (
         <label className="flex flex-col gap-1 text-[11px] text-muted-foreground">
           Notes (optional, recorded on the version)
@@ -110,5 +136,3 @@ export const PromoteConfirmDialog: React.FC<PromoteConfirmDialogProps> = ({
     </ConfirmDialog>
   );
 };
-
-export default PromoteConfirmDialog;

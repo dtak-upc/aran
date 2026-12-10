@@ -1,5 +1,7 @@
 package edu.upc.dtak.aran.app.web;
 
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.tags.Tag;
 import edu.upc.dtak.aran.app.identity.CurrentUserResolver;
 import edu.upc.dtak.aran.app.web.dto.JobDtos.JobDto;
 import edu.upc.dtak.aran.app.web.dto.JobDtos.JobSubjectDto;
@@ -24,14 +26,16 @@ import tools.jackson.databind.ObjectMapper;
  * written before every event is published, so nothing is only ever available as
  * an event.
  *
- * <p>Reads are tenant-scoped by the repository's Hibernate filter, so another
- * tenant's job id is indistinguishable from one that does not exist: both 404.
+ * <p>Reads are tenant-scoped by the repository's own {@code tenant_id} predicate,
+ * so another tenant's job id is indistinguishable from one that does not exist:
+ * both 404.
  * Within the tenant, a project-scoped job is readable only by that project's
  * members ({@link JobVisibility}).
  *
  * <p>Both routes name each job's {@code subject} ({@link JobSubjects}) — what the web UI's jobs
  * drawer lists a job by (UI audit J8-F7).
  */
+@Tag(name = "Jobs")
 @RestController
 @RequestMapping("/api/jobs")
 @NullMarked
@@ -53,6 +57,7 @@ public class JobController {
         this.objectMapper = objectMapper;
     }
 
+    @Operation(operationId = "getJob")
     @GetMapping("/{jobId}")
     public JobDto get(@PathVariable UUID jobId) {
         AuthenticatedUser caller = currentUser.require();
@@ -60,6 +65,7 @@ public class JobController {
         return JobDto.from(job, objectMapper, subjects.subjectsOf(caller, List.of(job)).get(job.id()));
     }
 
+    @Operation(operationId = "listJobs")
     @GetMapping
     public List<JobDto> list(@RequestParam(required = false) @Nullable UUID projectId,
                              @RequestParam(required = false) @Nullable Integer limit) {

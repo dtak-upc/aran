@@ -1,17 +1,28 @@
 /**
  * What the rollback confirmation says a rollback does — and what it does not undo (audit J4-F18).
  *
- * One line is about the promote guard (review UA5): a promote that would remove another project's
- * classes is refused (UI-OD2), but a rollback is not — it is a typed, tenant-wide recovery action,
- * and whether it should be guarded too is an owner question still open. Until it is ruled, the
- * dialog says so, so the typed confirmation is given knowing it.
+ * Each project has a schema of its own, so a rollback reaches the project whose version it is and
+ * no other; the dialog says so, so the typed confirmation is given knowing its reach.
  */
-export function rollbackConsequences(targetVersion: number, activeVersion: number | null): string[] {
+export function rollbackConsequences(targetVersion: number, activeVersion: number | null, restore = false): string[] {
+  const becomes = `v${targetVersion}'s schema becomes this project's new active version${activeVersion !== null ? `; v${activeVersion} becomes historical` : ''}. This project's queries read it at once; other projects are not affected.`;
+  if (restore) {
+    // A restore moves forward to a version a rollback left behind: "rolled back" words would
+    // describe the opposite move. A restore of the model's last promote makes that promote the
+    // baseline again, so the incremental add is refused only for an earlier one.
+    return [
+      becomes,
+      `Queries read the data copies v${targetVersion} recorded. A dataset refreshed since then reads that copy, not its newest, until the next rebuild and promote.`,
+      `The integration model is not changed: the next rebuild compiles its alignments as they are now, whatever v${targetVersion} holds.`,
+      `Unless v${targetVersion} is this project's last promote, its "Add without re-reading the others" is refused until the project rebuilds and promotes.`,
+      "This project's materialized products go stale.",
+    ];
+  }
   return [
-    `v${targetVersion}'s schema becomes a new active version${activeVersion !== null ? `; v${activeVersion} becomes historical` : ''}. Every project's queries read it at once.`,
-    `Unlike a promote, a rollback is not refused when it removes classes another project promoted after v${targetVersion}: every class it removes is in the list below, whichever project it belongs to.`,
-    'Integration models are not rolled back: their alignments are unchanged, so the next rebuild brings back what the rollback removed.',
-    'Until a project rebuilds and promotes, its "Add without re-reading the others" is refused — its baseline is no longer the active schema.',
-    'Materialized products go stale.',
+    becomes,
+    `Queries go back to the data copies v${targetVersion} recorded. A dataset refreshed since then reads its older copy until the next rebuild and promote.`,
+    'The integration model is not rolled back: its alignments are unchanged, so the next rebuild brings back what the rollback removed.',
+    'Until the project rebuilds and promotes, its "Add without re-reading the others" is refused — its baseline is no longer the active schema.',
+    "This project's materialized products go stale.",
   ];
 }

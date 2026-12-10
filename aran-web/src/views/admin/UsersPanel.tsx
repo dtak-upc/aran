@@ -1,24 +1,29 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { Check, Copy, KeyRound, Trash2 } from 'lucide-react'
 import { api } from '@/services/api'
 import { errorMessage } from '@/lib/errors'
-import { memberCreateNeedsRelist } from '@/lib/memberCreateOutcome'
-import { relativeTime } from '@/lib/adminFormat'
+import {
+  describeMemberCreateFailure, memberCreateNeedsRelist, normaliseEmail, resetAfterLostPasswordCopy, stoppedWaiting,
+  type MemberCreateOutcome,
+} from '@/lib/memberCreateOutcome'
+import { formatDate, formatInstantTitle, formatRelative } from '@/lib/format'
 import { useAuthStore } from '@/stores/authStore'
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog'
+import { Table, type TableColumn } from '@/components/ui/Table'
+import { LiveStatus } from '@/components/LiveStatus'
 import type { CreatedTenantMember, RemovedTenantMember, TenantMember } from '@/services/types'
-import { SortHeader, TableToolbar } from './adminTable'
-import { byRecency, byText, useAdminTable } from './useAdminTable'
+import { TableToolbar } from './adminTable'
+import { ADMIN_TABLE_WIDTH, byRecency, byText, tableSortProps, useAdminTable } from './useAdminTable'
 import { type ResourceState, useAdminResource } from './useAdminResource'
-import { SectionState } from './SectionState'
+import { SectionHead, SectionState } from './SectionState'
 import {
-  type ConfirmCopy, type MemberRole, invitationText, isOnlyOwner, removalSummary, removeMemberCopy,
+  RECORDED, type ConfirmCopy, type MemberRole, invitationText, isOnlyOwner, removalSummary, removeMemberCopy,
   resetPasswordCopy, roleChangeCopy,
 } from './memberActions'
 
 /**
- * The people who can sign into this Aran instance.
+ * The people who can sign in to this organization.
  *
  * **The one section of the admin area that writes members.** Usage, Storage and Activity are
  * read-only by construction — a screen that can edit the history it displays has lost the property
@@ -40,13 +45,15 @@ import {
  */
 
 const ROLE_HINTS: Record<MemberRole, string> = {
-  MEMBER: 'Can work in the tenant. Cannot manage users.',
-  OWNER: 'Everything a member can, plus managing users and seeing this area.',
+  MEMBER: 'Can work in the organization. Cannot manage members.',
+  OWNER: 'Everything a member can, plus managing members and seeing this area.',
 }
 
 export type Pending =
   | { kind: 'role'; user: TenantMember; next: MemberRole }
   | { kind: 'reset'; user: TenantMember }
+  /** The Reset password a create-that-landed-late notice offers: the same act, said for its reason. */
+  | { kind: 'reset-lost'; user: TenantMember }
   | { kind: 'remove'; user: TenantMember }
 
 /** What the panel above the table shows after a create, a reinstatement or a reset. */
@@ -67,6 +74,17 @@ const ROLE_FILTERS = [
   { value: 'MEMBER', label: 'Members' },
 ] as const
 
+// At 1024 px the section's box is 724 px: kept on one line, a name, an email and the two dates
+// pushed every row's actions out of it.
+const MEMBER_COLUMNS: TableColumn<TenantMember>[] = [
+  { key: 'displayName', label: 'Name', sortValue: true, wrap: true },
+  { key: 'email', label: 'Email', sortValue: true, wrap: true },
+  { key: 'role', label: 'Role', sortValue: true },
+  { key: 'lastSeenAt', label: 'Last active', sortValue: true, wrap: true },
+  { key: 'joinedAt', label: 'Joined', sortValue: true, wrap: true },
+  { key: 'actions', label: '', srLabel: 'Actions', align: 'right' },
+]
+
 export function UsersPanel() {
   const me = useAuthStore((s) => s.me)
   const tenant = useAuthStore((s) => s.activeTenant)
@@ -79,6 +97,13 @@ export function UsersPanel() {
   // refresh that fails keeps the table and says it is from the earlier read.
   const members = useAdminResource(() => api.listTenantMembers(), [])
   const [formError, setFormError] = useState('')
+  // A create that did not answer "created" for a person who is in the list (J7-F7, V86 — A3's
+  // notice, re-ported onto this panel).
+  const [memberNotice, setMemberNotice] = useState<Exclude<MemberCreateOutcome, { kind: 'failed' }> | null>(null)
+  // Emails whose create this page stopped waiting for, and when the earliest such attempt began.
+  // Only these may be described as "finished after the page stopped waiting": any other conflict
+  // is a person who is simply a member already.
+  const timedOutAttempts = useRef(new Map<string, number>())
   const [handover, setHandover] = useState<Handover | null>(null)
   const [removal, setRemoval] = useState<Removal | null>(null)
 
@@ -93,8 +118,12 @@ export function UsersPanel() {
   const create = async (e: React.FormEvent) => {
     e.preventDefault()
     setCreating(true)
+    setMemberNotice(null)
+    const startedAt = Date.now()
+    const wanted = normaliseEmail(email)
     try {
       setHandover({ created: await api.createTenantMember({ email, displayName, role }), reset: false })
+      timedOutAttempts.current.delete(wanted)
       setRemoval(null)
       setEmail('')
       setDisplayName('')
@@ -102,8 +131,22 @@ export function UsersPanel() {
       setFormError('')
       members.reload()
     } catch (err) {
-      if (memberCreateNeedsRelist(err)) members.reload()
-      setFormError(errorMessage(err))
+      if (stoppedWaiting(err) && !timedOutAttempts.current.has(wanted)) {
+        timedOutAttempts.current.set(wanted, startedAt)
+      }
+      // With Keycloak cold a create can outlive the page's deadline having provisioned the account:
+      // re-read the members and say whether this person is one now. Whether the page may say its
+      // own attempt added them is decided from what it knows timed out, not from the conflict
+      // alone. A failed re-read claims nothing.
+      const membersNow = memberCreateNeedsRelist(err) ? await api.listTenantMembers().catch(() => null) : null
+      if (membersNow) members.replace(membersNow)
+      const outcome = describeMemberCreateFailure(err, email, membersNow, timedOutAttempts.current, startedAt)
+      if (outcome.kind === 'failed') {
+        setFormError(outcome.message)
+      } else {
+        setMemberNotice(outcome)
+        setFormError('')
+      }
     } finally {
       setCreating(false)
     }
@@ -124,8 +167,14 @@ export function UsersPanel() {
           navigate('/dashboard', { replace: true })
           return
         }
-      } else if (pending.kind === 'reset') {
+      } else if (pending.kind === 'reset' || pending.kind === 'reset-lost') {
         setHandover({ created: await api.resetTenantMemberPassword(pending.user.userId), reset: true })
+        if (pending.kind === 'reset-lost') {
+          // The lost one-time password has been replaced: a later conflict for this email is no
+          // longer about a password that never arrived.
+          timedOutAttempts.current.delete(normaliseEmail(pending.user.email))
+        }
+        setMemberNotice(null)
       } else {
         const result = await api.removeTenantMember(pending.user.userId)
         setRemoval({ name: pending.user.displayName, result })
@@ -142,7 +191,8 @@ export function UsersPanel() {
   const copy: ConfirmCopy | null = pending === null ? null
     : pending.kind === 'role' ? roleChangeCopy(pending.user, pending.next, pending.user.userId === me?.userId)
       : pending.kind === 'reset' ? resetPasswordCopy(pending.user)
-        : removeMemberCopy(pending.user, tenant?.name ?? null)
+        : pending.kind === 'reset-lost' ? lostPasswordResetCopy(pending.user)
+          : removeMemberCopy(pending.user, tenant?.name ?? null)
 
   const propose = (next: Pending) => {
     setActionError(null)
@@ -151,13 +201,12 @@ export function UsersPanel() {
 
   return (
     <>
-      <header className="admin-section-head">
-        <h1>Users</h1>
+      <SectionHead title="Members">
         <p>
-          Everyone who can sign into this Aran instance. Accounts are created, reset and removed
+          Everyone who can sign in to this organization. Accounts are created, reset and removed
           here — there is no separate identity console to open.
         </p>
-      </header>
+      </SectionHead>
 
       {formError && <p className="admin-error" role="alert">{formError}</p>}
 
@@ -170,6 +219,12 @@ export function UsersPanel() {
       )}
 
       {removal && <RemovalPanel removal={removal} onDismiss={() => setRemoval(null)} />}
+
+      <MemberCreateNotice
+        outcome={memberNotice}
+        onReset={(member) => propose({ kind: 'reset-lost', user: member })}
+        onDismiss={() => setMemberNotice(null)}
+      />
 
       <form className="admin-form" onSubmit={create}>
         <span className="admin-form-label">Add someone</span>
@@ -234,8 +289,10 @@ export function UsersPanel() {
 }
 
 /**
- * The member list, in the state its read is in. Exported for the render test: a failed read is a
- * card with Retry, like every other admin section's, never an error line with no way back.
+ * The member list, in the state its read is in. Exported for the render tests: a failed read is a
+ * card with Retry, like every other admin section's, never an error line with no way back; and the
+ * "(you)" mark, the disabled self-removal and the only-owner lock are what stops an owner locking
+ * themselves or the tenant out.
  */
 export function UsersSection({
   resource, onRetry, meId, roleFilter, onRoleFilter, onPropose,
@@ -297,111 +354,81 @@ function MembersTable({
         </select>
       </TableToolbar>
 
-      <div className="admin-scroll">
-        <table className="admin-table">
-          <thead>
-            <tr>
-              <SortHeader label="Name" column="displayName" state={table} />
-              <SortHeader label="Email" column="email" state={table} />
-              <SortHeader label="Role" column="role" state={table} />
-              <SortHeader label="Last active" column="lastSeenAt" state={table} />
-              <SortHeader label="Joined" column="joinedAt" state={table} />
-              <th scope="col"><span className="sr-only">Actions</span></th>
-            </tr>
-          </thead>
-          <tbody>
-            {table.rows.map((u) => (
-              <MemberRow
-                key={u.userId}
-                user={u}
-                isSelf={u.userId === meId}
-                onlyOwner={isOnlyOwner(u, users)}
-                onPropose={onPropose}
-              />
-            ))}
-            {table.rows.length === 0 && (
-              <tr>
-                <td colSpan={6} className="admin-empty">
-                  {table.query ? `Nobody matches "${table.query}".`
-                    : roleFilter ? 'Nobody has that role.' : 'Nobody yet — add someone above.'}
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
-      </div>
-
+      <Table
+        caption="The organization’s members"
+        className={ADMIN_TABLE_WIDTH}
+        columns={MEMBER_COLUMNS}
+        rows={table.rows}
+        rowKey={(u) => u.userId}
+        {...tableSortProps(table)}
+        getRowTestId={(u) => `admin-member-${u.email}`}
+        empty={table.query ? `Nobody matches "${table.query}".`
+          : roleFilter ? 'Nobody has that role.' : 'Nobody yet — add someone above.'}
+        renderCell={{
+          displayName: (u) => (
+            <>
+              <span className="admin-name">{u.displayName}</span>
+              {u.userId === meId && <span className="admin-you"> (you)</span>}
+            </>
+          ),
+          email: (u) => <span className="admin-sub">{u.email}</span>,
+          role: (u) => {
+            const onlyOwner = isOnlyOwner(u, users)
+            // The select proposes; the confirmation commits (J7-F4). Its value stays the stored role
+            // until then, so cancelling puts it back by itself.
+            return (
+              <select
+                className="admin-inline-select"
+                value={u.role}
+                disabled={onlyOwner}
+                onChange={(e) => onPropose({ kind: 'role', user: u, next: e.target.value as MemberRole })}
+                aria-label={`Role for ${u.displayName}`}
+                title={onlyOwner ? 'The only owner cannot be demoted — make someone else an owner first.' : ROLE_HINTS[u.role]}
+              >
+                <option value="MEMBER">Member</option>
+                <option value="OWNER">Owner</option>
+              </select>
+            )
+          },
+          lastSeenAt: (u) => (
+            <span title={u.lastSeenAt ? formatInstantTitle(u.lastSeenAt) : undefined}>
+              {formatRelative(u.lastSeenAt ?? null)}
+            </span>
+          ),
+          // An absolute date, not "9 d ago". formatRelative falls back to a date past a month, which
+          // mixes both forms in one column and makes it impossible to scan — and joining is an event
+          // you reference by date anyway, unlike "last active", where recency is the whole question.
+          // Exact timestamp on hover.
+          joinedAt: (u) => <span title={formatInstantTitle(u.joinedAt)}>{formatDate(u.joinedAt)}</span>,
+          actions: (u) => {
+            const isSelf = u.userId === meId
+            return (
+              <div className="admin-row-actions">
+                <button
+                  type="button"
+                  onClick={() => onPropose({ kind: 'reset', user: u })}
+                  disabled={isSelf}
+                  title={isSelf ? 'Change your own password from the account menu' : 'Reset password'}
+                  aria-label={`Reset password for ${u.displayName}`}
+                >
+                  <KeyRound className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  className="is-destructive"
+                  onClick={() => onPropose({ kind: 'remove', user: u })}
+                  disabled={isSelf}
+                  title={isSelf ? 'You cannot remove yourself — ask another owner' : 'Remove from organization'}
+                  aria-label={`Remove ${u.displayName}`}
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              </div>
+            )
+          },
+        }}
+      />
     </>
-  )
-}
-
-/**
- * One member. Exported for the render test: the "(you)" mark, the disabled self-removal and the
- * only-owner lock are properties of a row, and they are what stops an owner locking themselves or
- * the tenant out.
- */
-export function MemberRow({
-  user, isSelf, onlyOwner, onPropose,
-}: {
-  user: TenantMember
-  isSelf: boolean
-  onlyOwner: boolean
-  onPropose: (p: Pending) => void
-}) {
-  return (
-    <tr data-testid={`admin-member-${user.email}`}>
-      <td>
-        <span className="admin-name">{user.displayName}</span>
-        {isSelf && <span className="admin-you"> (you)</span>}
-      </td>
-      <td><span className="admin-sub">{user.email}</span></td>
-      <td>
-        {/* The select proposes; the confirmation commits (J7-F4). Its value stays the stored role
-            until then, so cancelling puts it back by itself. */}
-        <select
-          className="admin-inline-select"
-          value={user.role}
-          disabled={onlyOwner}
-          onChange={(e) => onPropose({ kind: 'role', user, next: e.target.value as MemberRole })}
-          aria-label={`Role for ${user.displayName}`}
-          title={onlyOwner ? 'The only owner cannot be demoted — make someone else an owner first.' : ROLE_HINTS[user.role]}
-        >
-          <option value="MEMBER">Member</option>
-          <option value="OWNER">Owner</option>
-        </select>
-      </td>
-      <td title={user.lastSeenAt ? new Date(user.lastSeenAt).toLocaleString() : undefined}>
-        {relativeTime(user.lastSeenAt ?? null)}
-      </td>
-      {/* An absolute date, not "9 d ago". relativeTime falls back to a date past a month, which
-          mixes both forms in one column and makes it impossible to scan — and joining is an event
-          you reference by date anyway, unlike "last active", where recency is the whole question.
-          Exact timestamp on hover. */}
-      <td title={new Date(user.joinedAt).toLocaleString()}>{joined(user.joinedAt)}</td>
-      <td>
-        <div className="admin-row-actions">
-          <button
-            type="button"
-            onClick={() => onPropose({ kind: 'reset', user })}
-            disabled={isSelf}
-            title={isSelf ? 'Change your own password from the account menu' : 'Reset password'}
-            aria-label={`Reset password for ${user.displayName}`}
-          >
-            <KeyRound className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            className="is-destructive"
-            onClick={() => onPropose({ kind: 'remove', user })}
-            disabled={isSelf}
-            title={isSelf ? 'You cannot remove yourself — ask another owner' : 'Remove from organization'}
-            aria-label={`Remove ${user.displayName}`}
-          >
-            <Trash2 className="w-4 h-4" />
-          </button>
-        </div>
-      </td>
-    </tr>
   )
 }
 
@@ -491,11 +518,46 @@ export function RemovalPanel({ removal, onDismiss }: { removal: Removal; onDismi
   )
 }
 
-/** Short, unambiguous, and the same shape for every row however old. */
-function joined(iso: string): string {
-  return new Date(iso).toLocaleDateString(undefined, {
-    year: 'numeric', month: 'short', day: 'numeric',
-  })
+/** The confirmation in front of the Reset password a landed-late notice offers (lib/memberCreateOutcome). */
+function lostPasswordResetCopy(member: TenantMember): ConfirmCopy {
+  const copy = resetAfterLostPasswordCopy(member)
+  return { ...copy, consequences: [...copy.consequences, RECORDED], tone: 'danger' }
 }
 
-export default UsersPanel
+/**
+ * A create that did not answer "created", for a person who is in the list (J7-F7). Two kinds, and
+ * only one offers a way on: a create this page stopped waiting for that has since landed gets
+ * Reset password — the way to the one-time password the page never received, and still a
+ * confirmed action, because it replaces a password. Someone who was already a member gets their
+ * name and join date and nothing that would replace a password they are using. Laid out as the
+ * one-time-password panel is, because it is that panel's missing half.
+ *
+ * Always mounted, visually hidden while there is nothing to say, so the sentence is announced when
+ * it appears (LiveStatus); the buttons sit outside the live region.
+ */
+export function MemberCreateNotice({ outcome, onReset, onDismiss }: {
+  outcome: Exclude<MemberCreateOutcome, { kind: 'failed' }> | null
+  onReset: (member: TenantMember) => void
+  onDismiss: () => void
+}) {
+  return (
+    <div
+      className={outcome ? 'admin-secret' : 'sr-only'}
+      data-testid={outcome ? 'users-member-now' : undefined}
+      data-kind={outcome?.kind}
+    >
+      <LiveStatus testId="users-member-status" className="admin-secret-note">{outcome?.message ?? null}</LiveStatus>
+      {outcome && (
+        <div className="admin-secret-actions">
+          {outcome.kind === 'landed-late' && (
+            <button type="button" onClick={() => onReset(outcome.member)}>
+              <KeyRound className="w-3.5 h-3.5" />
+              <span>Reset password for {outcome.member.displayName}…</span>
+            </button>
+          )}
+          <button type="button" className="is-quiet" onClick={onDismiss}>Dismiss</button>
+        </div>
+      )}
+    </div>
+  )
+}

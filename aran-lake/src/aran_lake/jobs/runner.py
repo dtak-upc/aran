@@ -10,7 +10,9 @@ workers correct by construction.
 
 For v0.1 we host one worker inside the API container. Switching to N
 worker containers later is a deployment change, not a refactor — that's
-the point of the SKIP LOCKED pattern.
+the point of the SKIP LOCKED pattern — except for the startup sweep in
+:meth:`JobWorker.start`, which fails every RUNNING job and is right only
+while one process runs them.
 """
 from __future__ import annotations
 
@@ -31,6 +33,9 @@ from aran_lake.jobs.redaction import redacted
 
 log = structlog.get_logger(__name__)
 
+INTERRUPTED_BY_RESTART = "interrupted: the lake restarted while this job was running"
+INTERRUPTED_BY_SHUTDOWN = "interrupted: the lake stopped while this job was running"
+
 
 class _ClaimedJob:
     """
@@ -40,7 +45,8 @@ class _ClaimedJob:
     A wrapper rather than a write onto the ORM instance, because that write would be
     flushed straight back into ``job.payload`` when the runner's session commits, and the
     claim-time redaction below would undo itself. The handler reads ``payload`` from here
-    and everything else (``id``, ``tenant_id``, ``created_by_caller``) from the real row.
+    and everything else (``id``, ``tenant_id``, ``created_by``, ``created_by_caller``) from the
+    real row.
     """
 
     def __init__(self, job: Job, payload: dict[str, Any]) -> None:
@@ -89,6 +95,13 @@ class JobWorker:
     async def start(self) -> None:
         if self._task is not None:
             raise RuntimeError("worker already started")
+        # The lake runs its jobs in this one process, so a RUNNING row at start
+        # is a job the previous process never finished (killed, or stopped
+        # before it could record the failure). Nothing will ever finish it.
+        async with session_scope() as session:
+            swept = await repo.fail_running_jobs(session, error_message=INTERRUPTED_BY_RESTART)
+        if swept:
+            log.warning("failed jobs a previous run left RUNNING", count=swept)
         self._task = asyncio.create_task(self._loop(), name="aran-lake-worker")
 
     async def stop(self) -> None:
@@ -156,13 +169,21 @@ class JobWorker:
                               job_id=str(job_id))
                     return True
                 # cast: handlers are typed against the ORM row and read `payload`,
-                # `id`, `tenant_id` and `created_by_caller` off it — all of which
-                # _ClaimedJob serves, the first from memory instead of the row.
+                # `id`, `tenant_id`, `created_by` and `created_by_caller` off it — all
+                # of which _ClaimedJob serves, the first from memory instead of the row.
                 job_for_handler = cast(Job, _ClaimedJob(job_live, payload))
                 result = await handler(job_for_handler, self._settings)
                 await repo.mark_job_succeeded(s, job=job_live, result=result)
                 log.info("job succeeded",
                          job_id=str(job_id), job_type=job_type)
+        except asyncio.CancelledError:
+            # Shutdown cancels the worker mid-job. Left RUNNING, the row would
+            # keep its caller waiting until its own timeout.
+            log.warning("job interrupted by shutdown", job_id=str(job_id), job_type=job_type)
+            await self._mark_failed(
+                job_id=job_id, tenant_id=tenant_id, error=INTERRUPTED_BY_SHUTDOWN,
+            )
+            raise
         except Exception as e:
             tb = traceback.format_exc()
             log.error("job failed",

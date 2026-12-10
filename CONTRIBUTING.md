@@ -12,7 +12,7 @@ has the user guides and the contributor guide.
 |------|---------|-------|
 | JDK | 25 | IntelliJ can download it via Project Structure → SDK |
 | Docker | 24+ with Compose v2 | For the runtime dependencies and the Testcontainers suites |
-| Node.js | 20+ | For the React frontend and the documentation site |
+| Node.js | 22+ | For the React frontend and the documentation site |
 | Python | 3.12 | For `aran-lake`, freyja, the Python SDK and the MCP sidecar |
 
 Run `make bootstrap` once after cloning. It creates the Python virtual environments and
@@ -102,11 +102,11 @@ of the project. You keep the copyright in what you write.
 ```
 
 `--offline` skips the Java tests tagged `docker` (the `aran-application` integration
-tests and a few Garage- and Postgres-backed operator tests), the `aran-lake` suite and
-freyja's Docker-marked tests. The Playwright e2e suite is never part of the default gate;
-`RUN_E2E=1` adds it to the full one. If you have no Docker, run the
-offline subset and say so in the pull request. Do not claim a green full gate you did
-not run.
+tests and a few Garage/Postgres/Keycloak-backed adapter and operator tests), the
+`aran-lake` suite and freyja's Docker-marked tests. The Playwright e2e suite is never
+part of the default gate; `RUN_E2E=1` adds it to the full one. If you have no Docker,
+run the offline subset and say so in the pull request. Do not claim a green full gate
+you did not run.
 
 ### If you built something you could not verify
 
@@ -156,18 +156,22 @@ aran/
 
 ## CI expectations
 
-Every pull request against `main` runs these jobs (see `.github/workflows/ci.yml`):
+Every push and every pull request runs these jobs (see `.github/workflows/ci.yml`):
 
 | Job | What it runs |
 |---|---|
-| Java | `./scripts/validate.sh --java`: the Gradle build and every Java test, Testcontainers included |
-| Web | `./scripts/validate.sh --web`: `npm run build` (tsc + vite), `npm run lint`, `npm test` |
+| Java | `./scripts/validate.sh --java`: the Gradle build and every Java test, Testcontainers included; then a check that the committed OpenAPI snapshot is current |
+| Web | `./scripts/validate.sh --web`: `npm run build` (tsc + vite), `npm run lint`, `npm test`, and the demo-mode browser checks in Chromium |
 | Python | `./scripts/validate.sh --python`: ruff, then aran-lake, freyja, aran-client, aran-mcp and the sidecar contract |
 | Supply Chain | gitleaks over history, picklescan over `freyja/models/model.pkl` |
+| Standalone install | On merges to `main`, or started by hand on any branch: builds the images from the checkout, starts `compose.standalone.yml` and runs `scripts/standalone-smoke.sh` |
 | Images | On merges to `main` only: builds and pushes `aran`, `aran-lake` and `aran-freyja` to GHCR |
 
 A dependency review also runs on pull requests. It fails on a new dependency with a
 vulnerability of high severity or above, or with a GPL-2.0, GPL-3.0 or AGPL-3.0 licence.
+
+The `Docs site` workflow (`.github/workflows/docs.yml`) builds the documentation site on
+every push and every pull request, and checks its links, diagrams and prose.
 
 The first three jobs are `./scripts/validate.sh`, one part each. Run the script
 before you push (run `make bootstrap` once first). Without a Docker daemon, use

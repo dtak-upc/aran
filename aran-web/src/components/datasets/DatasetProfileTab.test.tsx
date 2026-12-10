@@ -21,7 +21,7 @@ function column(name: string, overrides: Partial<StoredColumnProfile> = {}): Sto
 const SNAPSHOT: ProfileGroup = { subject: 'SNAPSHOT', classIri: null, keyEvidence: true, columns: [column('paper_id'), column('year')] }
 const HARVESTED: ProfileGroup = { subject: 'HARVESTED', classIri: null, keyEvidence: false, columns: [column('paper_id', { entropy: null })] }
 
-function render(load: ProfileLoad | null, extra: { running?: boolean; runErrors?: Record<string, string> | null; hasSnapshot?: boolean; activity?: React.ReactNode } = {}) {
+function render(load: ProfileLoad | null, extra: { running?: boolean; runErrors?: Record<string, string> | null; hasSnapshot?: boolean; readsLive?: boolean; activity?: React.ReactNode; profilingSkipped?: string | null } = {}) {
   return renderToStaticMarkup(
     <DatasetProfileTab
       datasetId="ds-1"
@@ -29,9 +29,11 @@ function render(load: ProfileLoad | null, extra: { running?: boolean; runErrors?
       running={extra.running ?? false}
       runErrors={extra.runErrors ?? null}
       hasSnapshot={extra.hasSnapshot ?? true}
+      readsLive={extra.readsLive}
       onRunProfiling={() => {}}
       onRetry={() => {}}
       activity={extra.activity}
+      profilingSkipped={extra.profilingSkipped}
     />,
   )
 }
@@ -55,7 +57,7 @@ describe('DatasetProfileTab — stored evidence (J3-F1)', () => {
   })
 
   it('draws the key-evidence chip in the success token, legible on the light theme too', () => {
-    // emerald-400 on white is ~2.5:1 at 9px; the token's light value (#1F8A5B) passes AA.
+    // emerald-400 on white is ~2.5:1 at 9px; the token's light value passes AA (tokenContrast.test.ts).
     const html = render({ datasetId: 'ds-1', status: 'ready', groups: [SNAPSHOT] })
     expect(html).toMatch(/class="[^"]*\btext-success\b[^"]*"[^>]*>key evidence</)
     expect(html).not.toMatch(/text-emerald-400[^"]*"[^>]*>key evidence</)
@@ -90,6 +92,83 @@ describe('DatasetProfileTab — stored evidence (J3-F1)', () => {
     expect(html).toContain('Retry')
     expect(html).not.toContain('data-testid="dataset-run-profiling"')
     expect(html).not.toContain('No stored profile')
+  })
+})
+
+describe('DatasetProfileTab — the overview grid comes first (J3-F10)', () => {
+  const year = column('year', { columnIndex: 1, cardinality: 5, uniqueness: 0.125, incompleteness: 0.6 })
+  const WITH_RUN: ProfileGroup = {
+    ...SNAPSHOT,
+    run: {
+      rowCount: 40, elapsedMs: 1380, profiledAt: '2026-10-01T10:05:00Z',
+      excluded: [{ column: 'fax', reason: 'every value is NULL, so there is nothing to measure' }],
+      errors: [{ column: 'notes', reason: 'out of memory' }],
+    },
+    columns: [column('paper_id'), year],
+  }
+
+  it('lists every column in a grid above the detail, so the key candidate is found by reading', () => {
+    const html = render({ datasetId: 'ds-1', status: 'ready', groups: [WITH_RUN] })
+    expect(html).toContain('data-testid="dataset-profile-overview"')
+    expect(html.indexOf('dataset-profile-overview')).toBeLessThan(html.indexOf('dataset-profile-detail'))
+    expect(html).toContain('data-testid="dataset-profile-row-paper_id"')
+    expect(html).toContain('data-testid="dataset-profile-row-year"')
+    expect(html).toContain('data-testid="dataset-profile-key-paper_id"')
+    expect(html).not.toContain('data-testid="dataset-profile-key-year"')
+  })
+
+  it('opens on the first column, so the detail is never blank and the metric labels stay on screen', () => {
+    const html = render({ datasetId: 'ds-1', status: 'ready', groups: [WITH_RUN] })
+    expect(html).toContain('data-testid="dataset-profile-metrics"')
+    expect(html).toMatch(/data-testid="dataset-profile-column-paper_id" aria-pressed="true"/)
+    expect(html).toMatch(/data-testid="dataset-profile-column-year" aria-pressed="false"/)
+    // e2e/pages/DatasetsPage.runProfiling waits for this label.
+    expect(html).toContain('Cardinality count')
+  })
+
+  it('says how many rows the numbers are over, when they were taken and how long it took', () => {
+    const html = render({ datasetId: 'ds-1', status: 'ready', groups: [WITH_RUN] })
+    expect(html).toMatch(/data-testid="dataset-profile-run"[^>]*>40 rows · profiled .* UTC · took 1\.4 s</)
+  })
+
+  it('lists the columns with no profile apart: nothing to measure is information, a failure is a warning', () => {
+    const html = render({ datasetId: 'ds-1', status: 'ready', groups: [WITH_RUN] })
+    expect(html).toContain('data-testid="dataset-profile-excluded"')
+    expect(html).toContain('every value is NULL, so there is nothing to measure')
+    expect(html).toContain('data-testid="dataset-profile-run-errors"')
+    expect(html).toContain('out of memory')
+    // A standing fact on every open of the tab is not news: no alert unless a run just reported it.
+    expect(html).not.toContain('role="alert"')
+  })
+
+  it('announces failures a run in this tab just reported', () => {
+    const html = render({ datasetId: 'ds-1', status: 'ready', groups: [WITH_RUN] }, { runErrors: { title: 'cannot cast' } })
+    expect(html).toMatch(/role="alert"[^>]*data-testid="dataset-profile-run-errors"/)
+    expect(html).toContain('cannot cast')
+  })
+
+  it('drops the "Empty column" row: a stored profile is never of an empty column', () => {
+    const html = render({ datasetId: 'ds-1', status: 'ready', groups: [WITH_RUN] })
+    expect(html).not.toContain('Empty column')
+    expect(html).not.toContain('The column is empty')
+  })
+
+  it('says an empty snapshot has no rows instead of looking unprofiled', () => {
+    const html = render({
+      datasetId: 'ds-1', status: 'ready',
+      groups: [{ ...SNAPSHOT, columns: [], run: { rowCount: 0, elapsedMs: 3, profiledAt: '2026-10-01T10:05:00Z', excluded: [], errors: [] } }],
+    })
+    expect(html).toContain('The snapshot has 0 rows')
+    expect(html).toContain('data-testid="dataset-profile-empty-generation"')
+    expect(html).not.toContain('data-testid="dataset-profile-metrics"')
+    expect(html).not.toContain('data-testid="dataset-run-profiling"')
+  })
+
+  it('shows catalog estimates as estimates: ~ on the distinct count and no example or length', () => {
+    const html = render({ datasetId: 'ds-1', status: 'ready', groups: [HARVESTED] })
+    expect(html).toContain('Distinct (est.)')
+    expect(html).toMatch(/~40/)
+    expect(html).not.toContain('data-testid="dataset-profile-key-paper_id"')
   })
 })
 
@@ -129,5 +208,45 @@ describe('DatasetProfileTab plain language (J3-F19 — carried from the A1 truth
     const html = render({ datasetId: 'ds-1', status: 'ready', groups: [SNAPSHOT] }, { activity: <span>job card</span> })
     expect(html).toContain('data-testid="dataset-profile-job"')
     expect(html).toContain('job card')
+  })
+})
+
+describe('DatasetProfileTab — a dataset with no stored copy', () => {
+  const empty: ProfileLoad = { datasetId: 'ds-1', status: 'ready', groups: [] }
+
+  it('says, without an error colour, that a dataset read live has no copy to profile', () => {
+    const html = render(empty, { hasSnapshot: false, readsLive: true })
+    expect(html).toContain('This dataset is read live from its source. There is no stored copy to profile.')
+    expect(html).not.toContain('dataset-profile-no-copy')
+    expect(html).not.toMatch(/data-testid="dataset-profile-live"[^>]*class="[^"]*error/)
+    expect(html).not.toMatch(/class="[^"]*text-error[^"]*"[^>]*data-testid="dataset-profile-live"/)
+    expect(html).not.toContain('data-testid="dataset-run-profiling"')
+  })
+
+  it('keeps the error line, in words a user reads, for a dataset that should have a copy and has none', () => {
+    const html = render(empty, { hasSnapshot: false })
+    expect(html).toMatch(/class="[^"]*text-error[^"]*"[^>]*data-testid="dataset-profile-no-copy"/)
+    expect(html).toContain('This dataset has no stored copy yet, so there is nothing to profile.')
+    expect(html).not.toContain('metadata')
+    expect(html).not.toContain('snapshot ID')
+    expect(html).not.toContain('dataset-profile-live')
+  })
+})
+
+describe('DatasetProfileTab — profiling that did not run', () => {
+  const SENTENCE = 'Profiling did not run: the sidecar answered 503. Run it again from the Profile tab.'
+
+  it('says why an empty tab is empty, beside the way to run it again', () => {
+    const html = render({ datasetId: 'ds-1', status: 'ready', groups: [] }, { profilingSkipped: SENTENCE })
+    expect(html).toContain('data-testid="dataset-profile-skipped"')
+    expect(html).toContain(SENTENCE)
+    expect(html).toContain('data-testid="dataset-run-profiling"')
+  })
+
+  it('says it above an older stored profile too, and not while a run is in flight', () => {
+    expect(render({ datasetId: 'ds-1', status: 'ready', groups: [SNAPSHOT] }, { profilingSkipped: SENTENCE }))
+      .toContain(SENTENCE)
+    expect(render({ datasetId: 'ds-1', status: 'ready', groups: [] }, { profilingSkipped: SENTENCE, running: true }))
+      .not.toContain(SENTENCE)
   })
 })

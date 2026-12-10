@@ -13,10 +13,10 @@ import org.jspecify.annotations.Nullable;
  * <h2>Why a separate record rather than columns on {@link Dataset}</h2>
  *
  * <p>Because most datasets do not have one. An uploaded CSV <em>is</em> its own source: there is
- * nothing to refresh from, and {@code RefreshPolicy.Never} is not a setting it holds but a fact
- * about it. Representing that as the absence of a row makes it impossible to express the
- * contradiction — a dataset with no upstream and an hourly schedule — that nullable columns on
- * {@code Dataset} would let through and then need a check constraint and a validator to forbid.
+ * nothing to refresh from, and "never" is not a setting it holds but a fact about it.
+ * Representing that as the absence of a row makes it impossible to express the contradiction — a
+ * dataset with no upstream and an hourly schedule — that nullable columns on {@code Dataset} would
+ * let through and then need a check constraint and a validator to forbid.
  *
  * <p>It also keeps the scheduler's query honest. "Which datasets are due?" is a scan of a small
  * table with an index on {@link #nextRunAt()}, not a scan of every dataset in the installation

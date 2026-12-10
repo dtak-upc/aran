@@ -20,12 +20,15 @@ const PROJECT: Project = {
   id: 'proj-1',
   tenantId: 'tenant-1',
   name: 'demo project',
+  handle: 'papers_proj',
   description: '',
   createdBy: 'user-1',
   createdAt: '2026-08-01T00:00:00Z',
 } as Project
 
-function renderDialog(overrides: { accessMode?: ProductAccessMode; savedId?: string | null; definition?: string } = {}) {
+function renderDialog(overrides: {
+  accessMode?: ProductAccessMode; savedId?: string | null; definition?: string; buildError?: string | null; name?: string
+} = {}) {
   // The "saved" state renders a react-router <Link>, which throws without a router context
   // even under renderToStaticMarkup (it's a context requirement, not a DOM one) — MemoryRouter
   // satisfies it without needing jsdom.
@@ -35,7 +38,7 @@ function renderDialog(overrides: { accessMode?: ProductAccessMode; savedId?: str
         projects={[PROJECT]}
         projectId="proj-1"
         onProjectIdChange={() => {}}
-        name="papers_by_author"
+        name={overrides.name ?? 'papers_by_author'}
         onNameChange={() => {}}
         description=""
         onDescriptionChange={() => {}}
@@ -48,6 +51,7 @@ function renderDialog(overrides: { accessMode?: ProductAccessMode; savedId?: str
         onSave={() => {}}
         onClose={() => {}}
         definition={overrides.definition ?? 'SELECT Paper.title FROM Paper'}
+        buildError={overrides.buildError ?? null}
       />
     </MemoryRouter>,
   )
@@ -59,6 +63,15 @@ function inputTag(html: string, testId: string): string {
   const match = html.match(new RegExp(`<input[^>]*data-testid="${testId}"[^>]*/?>`))
   return match ? match[0] : ''
 }
+
+describe('SaveAsProductDialog table name', () => {
+  it('says the table name readers will use, before the product is saved', () => {
+    const html = renderDialog({ name: 'Papers by author' })
+    expect(html).toContain('data-testid="product-save-table-name"')
+    expect(html).toContain('papers_proj.products.Papers_by_author')
+    expect(html).toContain('unless an earlier product of the project has it')
+  })
+})
 
 describe('SaveAsProductDialog access-mode choice', () => {
   it('offers both modes with the honest, non-performance-tip framing', () => {
@@ -99,6 +112,16 @@ describe('SaveAsProductDialog access-mode choice', () => {
     expect(inputTag(html, 'product-access-mode-materialized')).not.toContain('checked')
   })
 
+  it('joins its header\'s prompt to the command with a no-break space', () => {
+    expect(renderDialog()).toContain('$</span> save as data product')
+  })
+
+  it('leaves its header\'s command selectable', () => {
+    const header = /<span class="([^"]*)"><span><span class="text-primary">\$<\/span>/.exec(renderDialog())
+    expect(header?.[1]).toContain('font-mono')
+    expect(header?.[1]).not.toContain('select-none')
+  })
+
   it('swaps the form for a confirmation once the product is saved', () => {
     const html = renderDialog({ savedId: 'prod-new-1' })
 
@@ -108,12 +131,24 @@ describe('SaveAsProductDialog access-mode choice', () => {
 })
 
 describe('SaveAsProductDialog — a first-time save lands somewhere readable (J6-F5)', () => {
-  it('says a saved MATERIALIZED product is a DRAFT nobody can read until it is refreshed', () => {
+  it('says a saved MATERIALIZED product is a DRAFT nobody can read until it is built from its page', () => {
     const html = renderDialog({ savedId: 'prod-new-1', accessMode: 'MATERIALIZED' })
 
     expect(html).toContain('data-testid="product-saved-note"')
     expect(html).toMatch(/DRAFT/)
-    expect(html).toMatch(/refresh/i)
+    expect(html).toContain('Build it from its page to create its first snapshot')
+    // The control is "Build" until the product has a snapshot: "refresh" names nothing there.
+    expect(html).not.toMatch(/refresh/i)
+  })
+
+  it.each([
+    ['saved only', { accessMode: 'MATERIALIZED' as const }],
+    ['virtual', { accessMode: 'VIRTUAL' as const }],
+    ['build refused', { buildError: 'No.' }],
+  ])('announces the confirmation as a status (%s)', (_, over) => {
+    const html = renderDialog({ savedId: 'prod-new-1', ...over })
+
+    expect(html).toMatch(/<div[^>]*role="status"[^>]*data-testid="product-saved-note"|<div[^>]*data-testid="product-saved-note"[^>]*role="status"/)
   })
 
   it('says a saved VIRTUAL product is readable now', () => {
@@ -144,6 +179,35 @@ describe('SaveAsProductDialog — a first-time save lands somewhere readable (J6
     expect(html).toContain('aria-label="Save as data product"')
     expect(html).toContain('for="product-save-project"')
     expect(html).toContain('for="product-save-name"')
+  })
+})
+
+/** The footer's buttons, in order, by their text. */
+function buttons(html: string): string[] {
+  return [...html.matchAll(/<button[^>]*>([^<]*)<\/button>/g)].map((m) => m[1])
+}
+
+describe('SaveAsProductDialog — saving a product and building it are one gesture', () => {
+  it('offers "save and build" as the main action for a MATERIALIZED product, with "save only" beside it', () => {
+    expect(buttons(renderDialog({ accessMode: 'MATERIALIZED' }))).toEqual(['cancel', 'save only', 'save and build'])
+  })
+
+  it('offers one "save" for a VIRTUAL product: it has nothing to build', () => {
+    expect(buttons(renderDialog({ accessMode: 'VIRTUAL' }))).toEqual(['cancel', 'save'])
+  })
+
+  it('says a build that could not start left the product saved, and why', () => {
+    const html = renderDialog({ savedId: 'prod-new-1', buildError: 'You do not have the editor role in this project' })
+
+    expect(html).toContain('data product created')
+    expect(html).toContain('The product is saved as DRAFT, but its build could not start: You do not have the editor role in this project. Build it from its page once the cause is fixed.')
+  })
+
+  it('can be closed once saved, and offers nothing that cancels a build', () => {
+    const html = renderDialog({ savedId: 'prod-new-1' })
+
+    expect(buttons(html)).toEqual(['close'])
+    expect(html).not.toMatch(/cancel/i)
   })
 })
 

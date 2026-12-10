@@ -88,4 +88,30 @@ describe('JobCardView', () => {
   it('keeps an explicit title', async () => {
     expect(await render(job(), { title: 'aran bootstrap acm.csv' })).toContain('aran bootstrap acm.csv')
   })
+
+  it('says a version held for review as a decision waiting — warning tone, a status not an alert, with the way to the review (C3 review)', async () => {
+    const held = job({
+      jobType: 'dataset:version', status: 'SUCCEEDED', finishedAt: '2026-09-25T11:01:00Z',
+      result: { held: 'true', applied: 'false', message: 'The new version was not applied.',
+        driftSummary: "column 'author_ref' renamed" },
+    })
+    const html = await render(held, { onReview: () => {}, onDismiss: () => {} })
+    expect(html).toContain('job-card-held')
+    expect(html).toContain('role="status"')
+    expect(html).not.toContain('role="alert"')
+    expect(html).not.toContain('job-card-error')
+    expect(html).toContain('held for review')
+    expect(html).toContain('The new version was not applied.')
+    expect(html).toContain('author_ref')
+    expect(html).toContain('job-card-review')
+    expect(html).toContain('Review changes')
+    expect(html).toContain('border-warning/40')
+    expect(html.slice(html.indexOf('job-card-held'))).not.toMatch(PALE)
+  })
+
+  it('a plain success shows no held box', async () => {
+    const html = await render(job({ status: 'SUCCEEDED', result: { applied: 'true' }, finishedAt: '2026-09-25T11:01:00Z' }))
+    expect(html).not.toContain('job-card-held')
+  })
 })
+

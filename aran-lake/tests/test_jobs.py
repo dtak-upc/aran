@@ -121,6 +121,64 @@ async def test_import_from_postgres_end_to_end(
     assert snapshot_row is not None
     assert snapshot_row.format_options == {}
 
+    # No X-Actor-Id was sent: no user is recorded, on the job or its snapshot.
+    job_row = await repo.get_job(seed_session, tenant_id=tenant_id, job_id=UUID(job_id))
+    assert job_row is not None
+    assert job_row.created_by is None
+    assert snapshot_row.created_by is None
+
+
+@pytest.mark.asyncio
+async def test_an_import_records_its_actor_on_the_job_and_on_the_snapshot_it_makes(
+    http_client, tenant_id, seed_session, database_url,
+) -> None:
+    """
+    Aran sends the acting user as X-Actor-Id. The import job records it as
+    created_by when it is enqueued, and the snapshot the worker registers
+    later carries the job's actor, as it carries the job's caller.
+    """
+    from unittest.mock import patch
+
+    from sqlalchemy import text
+
+    from aran_lake.catalog import repositories as repo
+
+    table = f"actors_{uuid4().hex[:8]}"
+    await seed_session.execute(text(f"CREATE TABLE public.{table} (id int)"))
+    await seed_session.execute(text(f"INSERT INTO public.{table} VALUES (1), (2)"))
+    await seed_session.commit()
+    dsn = database_url.replace("postgresql+asyncpg://", "postgresql://")
+
+    async def _fake_upload_file(self, *, local_path, object_key, content_type):
+        return None
+
+    actor = uuid4()
+    with patch("aran_lake.storage.garage.ObjectStore.upload_file", _fake_upload_file):
+        resp = http_client.post(
+            "/api/imports",
+            json={
+                "dataset_id": str(uuid4()),
+                "source": {"kind": "postgres", "connection_string": dsn,
+                           "query": f"SELECT id FROM public.{table}"},
+            },
+            headers={**auth_headers(tenant_id), "X-Actor-Id": str(actor)},
+        )
+        assert resp.status_code == 202, resp.text
+        job_id = resp.json()["job_id"]
+        final = _wait_for_status(http_client, tenant_id, job_id, {"SUCCEEDED", "FAILED"})
+
+    assert final is not None
+    assert final["status"] == "SUCCEEDED", final
+    job_row = await repo.get_job(seed_session, tenant_id=tenant_id, job_id=UUID(job_id))
+    assert job_row is not None
+    assert job_row.created_by == actor
+    snapshot_row = await repo.get_snapshot(
+        seed_session, tenant_id=tenant_id, snapshot_id=UUID(final["result"]["snapshot_id"]),
+    )
+    assert snapshot_row is not None
+    assert snapshot_row.created_by == actor
+    assert snapshot_row.created_by_caller == "aran"
+
 
 @pytest.mark.asyncio
 async def test_import_preserves_bytea_and_json_encodes_arrays(
@@ -345,6 +403,41 @@ async def test_claim_redacts_the_stored_payload_before_the_handler_runs(
     assert observed["in_memory"] == dsn
 
 
+@pytest.mark.asyncio
+async def test_handler_finally_scrubs_a_row_no_claim_lifted(db_session, tenant_id) -> None:
+    """
+    The belt behind the claim: a job that never went through ``jobs.runner``'s claim still
+    holds its DSN in the row, and the handler's ``finally`` scrubs it with the same key list
+    as the runner and ``GET /api/jobs/{id}`` — leaving the rest of the payload alone.
+    """
+    from aran_lake.catalog import repositories as repo
+    from aran_lake.jobs.handlers import _redact_import_connection_string
+
+    payload = {
+        "dataset_id": str(uuid4()),
+        "source": {
+            "kind": "postgres",
+            "connection_string": "postgresql://user:belt-secret@nonexistent.invalid:5432/db",
+            "query": "SELECT 1",
+        },
+    }
+    job = await repo.create_job(
+        db_session, tenant_id=tenant_id, job_type="import.from_postgres", payload=payload,
+    )
+    # Claimed elsewhere: RUNNING, so no worker started by a later test picks it up.
+    job.status = "RUNNING"
+    job_id = job.id
+    await db_session.commit()
+
+    await _redact_import_connection_string(tenant_id, job_id)
+
+    db_session.expire_all()
+    row = await repo.get_job(db_session, tenant_id=tenant_id, job_id=job_id)
+    assert row.payload == {
+        **payload, "source": {**payload["source"], "connection_string": "<redacted>"},
+    }
+
+
 def test_import_rejects_a_statement_that_is_not_a_query(http_client, tenant_id) -> None:
     """
     IMPORTS-10: the field documents "SELECT statement" and enforced nothing, so a DELETE
@@ -436,3 +529,91 @@ def test_import_records_freyja_caller_when_freyja_calls(http_client, tenant_id) 
     final = _wait_for_status(http_client, tenant_id, job_id, {"SUCCEEDED", "FAILED"})
     assert final is not None
     assert final["created_by_caller"] == "freyja"
+
+
+def _lake_app(settings):
+    """A lake app whose start and stop the test drives itself, unlike ``http_client``'s."""
+    from aran_lake.config import get_settings
+    from aran_lake.main import create_app
+
+    app = create_app(settings)
+    app.dependency_overrides[get_settings] = lambda: settings
+    return app
+
+
+@pytest.mark.asyncio
+async def test_startup_fails_a_job_a_previous_run_left_running(
+    test_settings, database_url, tenant_id,
+) -> None:
+    """
+    A process that dies mid-import leaves its job RUNNING, and nothing else ever finishes
+    it: the next start must fail it, so the caller stops waiting.
+    """
+    from fastapi.testclient import TestClient
+
+    from aran_lake.catalog import repositories as repo
+    from aran_lake.jobs.runner import INTERRUPTED_BY_RESTART
+    from tests.conftest import private_session
+
+    async with private_session(database_url) as session:
+        job = await repo.create_job(
+            session, tenant_id=tenant_id, job_type="import.from_postgres", payload={},
+        )
+        job.status = "RUNNING"
+        job_id = job.id
+        await session.commit()
+
+    with TestClient(_lake_app(test_settings)) as client:
+        resp = client.get(f"/api/jobs/{job_id}", headers=auth_headers(tenant_id))
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == "FAILED"
+    assert resp.json()["error_message"] == INTERRUPTED_BY_RESTART
+
+
+@pytest.mark.asyncio
+async def test_shutdown_fails_the_job_the_worker_was_running(
+    test_settings, database_url, tenant_id,
+) -> None:
+    """Stopping the lake cancels the worker mid-job; the job is recorded FAILED, not left RUNNING."""
+    import asyncio
+    import threading
+    from unittest.mock import patch
+
+    from fastapi.testclient import TestClient
+
+    from aran_lake.catalog import repositories as repo
+    from aran_lake.jobs.handlers import HANDLERS
+    from aran_lake.jobs.runner import INTERRUPTED_BY_SHUTDOWN
+    from tests.conftest import private_session
+
+    entered = threading.Event()
+
+    async def _never_finishes(job, settings):
+        entered.set()
+        await asyncio.sleep(3600)
+
+    with (
+        patch.dict(HANDLERS, {"import.from_postgres": _never_finishes}),
+        TestClient(_lake_app(test_settings)) as client,
+    ):
+        resp = client.post(
+            "/api/imports",
+            json={
+                "dataset_id": str(uuid4()),
+                "source": {
+                    "kind": "postgres",
+                    "connection_string": "postgresql://x@y/z",
+                    "query": "SELECT 1",
+                },
+            },
+            headers=auth_headers(tenant_id),
+        )
+        assert resp.status_code == 202, resp.text
+        job_id = UUID(resp.json()["job_id"])
+        assert entered.wait(timeout=30), "the worker never started the job"
+
+    async with private_session(database_url) as session:
+        job = await repo.get_job(session, tenant_id=tenant_id, job_id=job_id)
+    assert job.status == "FAILED"
+    assert job.error_message == INTERRUPTED_BY_SHUTDOWN

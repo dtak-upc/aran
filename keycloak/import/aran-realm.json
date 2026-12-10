@@ -41,15 +41,15 @@
       "implicitFlowEnabled": false,
       "attributes": {
         "pkce.code.challenge.method": "S256",
-        "post.logout.redirect.uris": "http://localhost:5173"
+        "post.logout.redirect.uris": "http://localhost:5173##${ARAN_PUBLIC_URL:http://localhost:8080}"
       },
       "redirectUris": [
         "http://localhost:5173/*",
-        "http://localhost:8080/*"
+        "${ARAN_PUBLIC_URL:http://localhost:8080}/*"
       ],
       "webOrigins": [
         "http://localhost:5173",
-        "http://localhost:8080"
+        "${ARAN_PUBLIC_URL:http://localhost:8080}"
       ],
       "protocolMappers": [
         {
@@ -89,7 +89,7 @@
       "standardFlowEnabled": false,
       "directAccessGrantsEnabled": false,
       "serviceAccountsEnabled": true,
-      "secret": "dev-backend-secret-change-in-prod",
+      "secret": "${ARAN_KEYCLOAK_ADMIN_CLIENT_SECRET:dev-backend-secret-change-in-prod}",
       "protocol": "openid-connect"
     },
     {
@@ -171,5 +171,18 @@
     ]
   },
   "loginTheme": "aran",
-  "accountTheme": "keycloak.v3"
+  "accountTheme": "keycloak.v3",
+  "components": {
+    "org.keycloak.userprofile.UserProfileProvider": [
+      {
+        "providerId": "declarative-user-profile",
+        "subComponents": {},
+        "config": {
+          "kc.user.profile.config": [
+            "{\"attributes\":[{\"name\":\"username\",\"displayName\":\"${username}\",\"validations\":{\"length\":{\"min\":3,\"max\":255},\"username-prohibited-characters\":{},\"up-username-not-idn-homograph\":{}},\"permissions\":{\"view\":[\"admin\",\"user\"],\"edit\":[\"admin\",\"user\"]},\"multivalued\":false},{\"name\":\"email\",\"displayName\":\"${email}\",\"validations\":{\"email\":{},\"length\":{\"max\":255}},\"required\":{\"roles\":[\"user\"]},\"permissions\":{\"view\":[\"admin\",\"user\"],\"edit\":[\"admin\",\"user\"]},\"multivalued\":false},{\"name\":\"firstName\",\"displayName\":\"${firstName}\",\"validations\":{\"length\":{\"max\":255},\"person-name-prohibited-characters\":{}},\"required\":{\"roles\":[\"user\"]},\"permissions\":{\"view\":[\"admin\",\"user\"],\"edit\":[\"admin\",\"user\"]},\"multivalued\":false},{\"name\":\"lastName\",\"displayName\":\"${lastName}\",\"validations\":{\"length\":{\"max\":255},\"person-name-prohibited-characters\":{}},\"permissions\":{\"view\":[\"admin\",\"user\"],\"edit\":[\"admin\",\"user\"]},\"multivalued\":false}],\"groups\":[{\"name\":\"user-metadata\",\"displayHeader\":\"User metadata\",\"displayDescription\":\"Attributes, which refer to user metadata\"}]}"
+          ]
+        }
+      }
+    ]
+  }
 }

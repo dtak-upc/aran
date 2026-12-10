@@ -1,0 +1,98 @@
+/* Administration › License and System › Deployment (UI audit J7-F12, J7-F15). Scoped under
+   `.admin-shell` like admin.css, and kept apart from it so the two read-only panels carry their
+   own few rules. */
+
+.admin-shell .license-block {
+  margin: 0 0 26px;
+}
+
+.admin-shell .license-block h2 {
+  margin: 0 0 8px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--foreground);
+}
+
+.admin-shell .license-block > p {
+  max-width: 80ch;
+  margin: 0 0 6px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--foreground);
+}
+
+/* Read-only and expiring: said in full above the figures, in the colour of what it means. Text
+   stays the foreground colour — the tint is the signal, the sentence must stay readable (AA). */
+.admin-shell .license-callout {
+  max-width: 80ch;
+  margin: -10px 0 22px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-left-width: 3px;
+  border-radius: var(--radius-md);
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--foreground);
+}
+
+.admin-shell .license-callout.is-read-only {
+  border-color: color-mix(in srgb, var(--error) 45%, transparent);
+  background: color-mix(in srgb, var(--error) 7%, transparent);
+}
+
+.admin-shell .license-callout.is-expiring {
+  border-color: color-mix(in srgb, var(--warning) 50%, transparent);
+  background: color-mix(in srgb, var(--warning) 9%, transparent);
+}
+
+.admin-shell .license-table tr.is-near td {
+  background: color-mix(in srgb, var(--warning) 7%, transparent);
+}
+
+/* At (or past) a limit: the next add is refused. The tint is the signal; text stays the foreground. */
+.admin-shell .license-table tr.is-at td {
+  background: color-mix(in srgb, var(--error) 7%, transparent);
+}
+
+.admin-shell .license-standing {
+  font-weight: 600;
+}
+
+.admin-shell .license-setting {
+  display: block;
+  word-break: break-word;
+}
+
+.admin-shell .license-docs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--foreground);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.admin-shell .license-docs:focus-visible {
+  outline: 2px solid var(--admin-chrome);
+  outline-offset: 2px;
+}
+
+.admin-shell .license-features {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.admin-shell .license-features li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12.5px;
+}

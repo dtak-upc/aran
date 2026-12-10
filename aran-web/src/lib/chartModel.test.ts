@@ -1,8 +1,8 @@
 import { describe, it, expect } from 'vitest'
 import type { QueryRunResult } from '../services/types'
 import {
-  classifyColumns, inferChartSpec, isChartable, buildSeries, omittedCount,
-  valueScale, formatValue, labelledIndices, truncateLabel, stripCommonPrefix, MAX_CATEGORIES,
+  classifyColumns, buildSeries, omittedCount,
+  valueScale, labelledIndices, truncateLabel, stripCommonPrefix, MAX_CATEGORIES,
 } from './chartModel'
 
 function result(headerNames: string[], rows: (string | number | boolean | null)[][]): QueryRunResult {
@@ -35,55 +35,6 @@ describe('classifyColumns', () => {
 
   it('ignores nulls and blanks when typing a column', () => {
     expect(classifyColumns(result(['n'], [[1], [null], [3]]))).toEqual(['number'])
-  })
-})
-
-describe('inferChartSpec', () => {
-  it('a text key and a measure is a bar chart', () => {
-    const spec = inferChartSpec(result(['title', 'n'], [['a', 1], ['b', 2]]))
-    expect(spec).toEqual({ kind: 'bar', labelColumn: 0, valueColumn: 1 })
-  })
-
-  it('a numeric key and a measure is a line chart, not two magnitudes', () => {
-    // `SELECT Paper.year, COUNT(*) … GROUP BY year`. Both columns are numeric, but the first is
-    // the group key: drawing a year as a bar height is the classic way a chart lies.
-    const spec = inferChartSpec(result(['year', 'papers'], [[2019, 4], [2020, 9], [2021, 6]]))
-    expect(spec).toEqual({ kind: 'line', labelColumn: 0, valueColumn: 1 })
-  })
-
-  it('prefers a text column as the label even when it is not first', () => {
-    const spec = inferChartSpec(result(['n', 'name'], [[1, 'a'], [2, 'b']]))
-    expect(isChartable(spec) && spec.labelColumn).toBe(1)
-    expect(isChartable(spec) && spec.valueColumn).toBe(0)
-  })
-
-  it('refuses a single row rather than drawing a one-bar chart', () => {
-    const spec = inferChartSpec(result(['name', 'n'], [['only', 7]]))
-    expect(isChartable(spec)).toBe(false)
-    expect(!isChartable(spec) && spec.reason).toContain('One row')
-  })
-
-  it('refuses when nothing is measurable, and says what to do', () => {
-    const spec = inferChartSpec(result(['a', 'b'], [['x', 'y'], ['p', 'q']]))
-    expect(isChartable(spec)).toBe(false)
-    // The message has to be actionable — "not chartable" alone leaves the user stuck.
-    expect(!isChartable(spec) && spec.reason).toContain('COUNT(*)')
-  })
-
-  it('refuses a bare list of numbers with nothing to group by', () => {
-    const spec = inferChartSpec(result(['year'], [[2019], [2020], [2021]]))
-    expect(isChartable(spec)).toBe(false)
-    expect(!isChartable(spec) && spec.reason).toContain('group by')
-  })
-
-  it('refuses an empty result', () => {
-    expect(isChartable(inferChartSpec(result(['a', 'b'], [])))).toBe(false)
-  })
-
-  it('does not pick an all-null column as the measure', () => {
-    const spec = inferChartSpec(result(['name', 'missing', 'n'],
-      [['a', null, 1], ['b', null, 2]]))
-    expect(isChartable(spec) && spec.valueColumn).toBe(2)
   })
 })
 
@@ -155,20 +106,6 @@ describe('valueScale', () => {
 
   it('survives an empty series', () => {
     expect(valueScale([]).ticks.length).toBeGreaterThan(1)
-  })
-})
-
-describe('formatValue', () => {
-  it('compacts large numbers and leaves small ones alone', () => {
-    expect(formatValue(7)).toBe('7')
-    expect(formatValue(1500)).toBe('1.5k')
-    expect(formatValue(12_300)).toBe('12k')
-    expect(formatValue(2_400_000)).toBe('2.4M')
-    expect(formatValue(-1500)).toBe('-1.5k')
-  })
-
-  it('does not print a long float tail', () => {
-    expect(formatValue(1 / 3)).toBe('0.33')
   })
 })
 

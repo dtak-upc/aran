@@ -1,6 +1,7 @@
 package edu.upc.dtak.aran.core.service;
 
 import edu.upc.dtak.aran.core.domain.GraphStore;
+import edu.upc.dtak.aran.core.domain.IdentityProviderPort;
 import edu.upc.dtak.aran.core.domain.LicensePlan;
 import edu.upc.dtak.aran.core.domain.TenantRepository;
 import edu.upc.dtak.aran.core.domain.UserRepository;
@@ -62,7 +63,8 @@ class TenantAdminServiceLicenseAdminWiringTest {
     }
 
     private TenantAdminService serviceWith(ObjectProvider<LicenseAdminPort> port) {
-        return new TenantAdminService(tenants, users, port, licensing, audit, graphStore);
+        return new TenantAdminService(tenants, users, port, licensing, audit, graphStore,
+                mock(IdentityProviderPort.class));
     }
 
     @Test
@@ -108,6 +110,7 @@ class TenantAdminServiceLicenseAdminWiringTest {
                 .withBean(LicenseService.class, () -> mock(LicenseService.class))
                 .withBean(AuditService.class, () -> mock(AuditService.class))
                 .withBean(GraphStore.class, () -> mock(GraphStore.class))
+                .withBean(IdentityProviderPort.class, () -> mock(IdentityProviderPort.class))
                 .withBean(TenantAdminService.class);
 
         @Test

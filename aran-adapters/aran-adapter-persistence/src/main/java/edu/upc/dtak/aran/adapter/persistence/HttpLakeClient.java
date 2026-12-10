@@ -2,12 +2,14 @@ package edu.upc.dtak.aran.adapter.persistence;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import edu.upc.dtak.aran.core.domain.LakeClient;
+import edu.upc.dtak.aran.core.service.DependencyUnavailableException;
+import edu.upc.dtak.aran.core.service.DependencyUnavailableException.Component;
+import edu.upc.dtak.aran.core.util.RequestTrace;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.Map;
 import java.util.ArrayList;
@@ -16,7 +18,6 @@ import java.util.UUID;
 import org.jspecify.annotations.NullMarked;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.slf4j.MDC;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
@@ -69,14 +70,108 @@ public class HttpLakeClient implements LakeClient {
     /** Snapshot uploads/downloads move real payloads, so they get a far longer ceiling. */
     private static final Duration TRANSFER_TIMEOUT = Duration.ofMinutes(10);
 
-    /** Starts a builder for a lake-bound request, forwarding the correlation ID if present. */
-    private HttpRequest.Builder lakeRequest(URI uri) {
+    /**
+     * Starts a builder for a lake-bound request: the correlation ID and the acting user when the
+     * request (or the job it started) bound them, then the shared secret and the tenant, which the
+     * lake takes its authority from on every route. The actor is attribution only — the lake
+     * records it as {@code created_by} — and is left off when there is none, as on a scheduled
+     * refresh.
+     */
+    private HttpRequest.Builder lakeRequest(URI uri, UUID tenantId) {
         var builder = HttpRequest.newBuilder().uri(uri).timeout(CONTROL_TIMEOUT);
-        String correlationId = MDC.get("correlationId");
-        if (correlationId != null) {
-            builder.header("X-Correlation-ID", correlationId);
+        RequestTrace.correlationHeaders().forEach(builder::header);
+        UUID actorId = RequestTrace.actorId();
+        if (actorId != null) {
+            builder.header(RequestTrace.ACTOR_ID_HEADER, actorId.toString());
         }
-        return builder;
+        return builder
+                .header("Authorization", "Bearer " + lakeSecret)
+                .header("X-Tenant-Id", tenantId.toString());
+    }
+
+    /**
+     * Sends a request, turning a transport failure — refused connection, timeout, broken
+     * connection — into {@link DependencyUnavailableException}, which the web boundary answers as
+     * a 503 naming the lake. A status the lake or the object store answered is not that, and is
+     * left to the caller. Nor is a local failure while a download is written to disk (a full
+     * disk, a missing directory): the HTTP client reports it as an IOException too, and calling it
+     * the lake would send an operator to the wrong machine, so only the transport's own exception
+     * types count.
+     */
+    private <T> HttpResponse<T> send(HttpRequest request, HttpResponse.BodyHandler<T> bodyHandler)
+            throws InterruptedException, java.io.IOException {
+        try {
+            return httpClient.send(request, bodyHandler);
+        } catch (java.io.IOException failure) {
+            if (!isTransportFailure(failure)) {
+                throw failure;
+            }
+            throw new DependencyUnavailableException(Component.LAKE,
+                    "Lake request " + request.method() + " " + request.uri().getPath()
+                            + " failed: " + failure, failure);
+        }
+    }
+
+    static boolean isTransportFailure(Throwable failure) {
+        for (Throwable t = failure; t != null; t = t.getCause()) {
+            if (t instanceof java.net.ConnectException
+                    || t instanceof java.net.http.HttpTimeoutException
+                    || t instanceof java.net.SocketException
+                    || t instanceof java.net.UnknownHostException
+                    || t instanceof java.nio.channels.ClosedChannelException
+                    || t instanceof java.io.EOFException
+                    || t instanceof javax.net.ssl.SSLException) {
+                return true;
+            }
+            if (t.getCause() == t) {
+                break;
+            }
+        }
+        return false;
+    }
+
+    private record Presigned(String downloadUrl, String contentType) {}
+
+    /** GET /api/snapshots/{snapshot_id}/download — the presigned object-store URL for a snapshot. */
+    private Presigned presign(UUID tenantId, String snapshotId)
+            throws java.io.IOException, InterruptedException {
+        HttpRequest presignRequest = lakeRequest(
+                URI.create(lakeUrl + "/api/snapshots/" + snapshotId + "/download"), tenantId)
+                .header("Accept", "application/json")
+                .GET()
+                .build();
+
+        HttpResponse<String> presignResp =
+                send(presignRequest, HttpResponse.BodyHandlers.ofString());
+        if (presignResp.statusCode() != 200) {
+            throw new RuntimeException("Lake presign-download failed with status "
+                    + presignResp.statusCode() + ": " + presignResp.body());
+        }
+        JsonNode node = objectMapper.readTree(presignResp.body());
+        String downloadUrl = node.get("download_url").asText();
+        String contentType = node.has("content_type") && !node.get("content_type").isNull()
+                ? node.get("content_type").asText()
+                : "application/octet-stream";
+        return new Presigned(downloadUrl, contentType);
+    }
+
+    /**
+     * GETs a presigned object-store URL. Not a {@link #lakeRequest}: the URL carries its own
+     * authority, and the lake's shared secret must never reach the object store.
+     */
+    private <T> T fetch(String downloadUrl, HttpResponse.BodyHandler<T> bodyHandler)
+            throws java.io.IOException, InterruptedException {
+        HttpRequest fetchRequest = HttpRequest.newBuilder()
+                .uri(URI.create(downloadUrl))
+                .timeout(TRANSFER_TIMEOUT)
+                .GET()
+                .build();
+
+        HttpResponse<T> fetchResp = send(fetchRequest, bodyHandler);
+        if (fetchResp.statusCode() != 200) {
+            throw new RuntimeException("S3 presigned GET failed with status " + fetchResp.statusCode());
+        }
+        return fetchResp.body();
     }
 
 
@@ -95,14 +190,12 @@ public class HttpLakeClient implements LakeClient {
             );
             String jsonBody = objectMapper.writeValueAsString(body);
 
-            HttpRequest request = lakeRequest(URI.create(lakeUrl + "/api/datasets/" + datasetId + "/snapshots/init"))
-                    .header("Authorization", "Bearer " + lakeSecret)
-                    .header("X-Tenant-Id", tenantId.toString())
+            HttpRequest request = lakeRequest(URI.create(lakeUrl + "/api/datasets/" + datasetId + "/snapshots/init"), tenantId)
                     .header("Content-Type", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(jsonBody))
                     .build();
 
-            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> response = send(request, HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() != 200 && response.statusCode() != 201) {
                 throw new RuntimeException("Lake init upload failed with status " + response.statusCode() + ": " + response.body());
             }
@@ -112,6 +205,8 @@ public class HttpLakeClient implements LakeClient {
             String uploadUrl = node.get("upload_url").asText();
 
             return new InitUploadResponse(uploadId, uploadUrl, contentType);
+        } catch (DependencyUnavailableException e) {
+            throw e;
         } catch (Exception e) {
             log.error("Failed to initialize snapshot upload in lake", e);
             throw new RuntimeException("Lake init upload failed", e);
@@ -122,20 +217,38 @@ public class HttpLakeClient implements LakeClient {
      * Uploads the raw bytes directly to S3/Garage via the presigned PUT URL.
      */
     public void uploadToS3(String uploadUrl, byte[] fileBytes, String contentType) {
+        put(uploadUrl, HttpRequest.BodyPublishers.ofByteArray(fileBytes), contentType);
+    }
+
+    /** Streams {@code file}: a product's parquet can be larger than the heap. */
+    @Override
+    public void uploadToS3(String uploadUrl, java.nio.file.Path file, String contentType) {
+        HttpRequest.BodyPublisher body;
+        try {
+            body = HttpRequest.BodyPublishers.ofFile(file);
+        } catch (java.io.FileNotFoundException e) {
+            throw new RuntimeException("S3 direct upload failed: " + file + " does not exist", e);
+        }
+        put(uploadUrl, body, contentType);
+    }
+
+    private void put(String uploadUrl, HttpRequest.BodyPublisher body, String contentType) {
         log.info("Uploading bytes directly to S3 via presigned URL...");
         try {
             HttpRequest request = HttpRequest.newBuilder()
                     .uri(URI.create(uploadUrl))
                     .timeout(TRANSFER_TIMEOUT)
                     .header("Content-Type", contentType)
-                    .PUT(HttpRequest.BodyPublishers.ofByteArray(fileBytes))
+                    .PUT(body)
                     .build();
 
-            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> response = send(request, HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() != 200 && response.statusCode() != 204) {
                 throw new RuntimeException("S3 direct upload failed with status " + response.statusCode() + ": " + response.body());
             }
             log.info("S3 direct upload succeeded");
+        } catch (DependencyUnavailableException e) {
+            throw e;
         } catch (Exception e) {
             log.error("Failed to upload bytes directly to S3", e);
             throw new RuntimeException("S3 direct upload failed", e);
@@ -155,20 +268,22 @@ public class HttpLakeClient implements LakeClient {
             );
             String jsonBody = objectMapper.writeValueAsString(body);
 
-            HttpRequest request = lakeRequest(URI.create(lakeUrl + "/api/snapshots/uploads/" + uploadId + "/complete"))
-                    .header("Authorization", "Bearer " + lakeSecret)
-                    .header("X-Tenant-Id", tenantId.toString())
+            HttpRequest request = lakeRequest(URI.create(lakeUrl + "/api/snapshots/uploads/" + uploadId + "/complete"), tenantId)
+                    // The lake re-reads and hashes the staged object, then copies it, before it answers.
+                    .timeout(TRANSFER_TIMEOUT)
                     .header("Content-Type", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(jsonBody))
                     .build();
 
-            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> response = send(request, HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() != 200 && response.statusCode() != 201) {
                 throw new RuntimeException("Lake complete upload failed with status " + response.statusCode() + ": " + response.body());
             }
 
             JsonNode node = objectMapper.readTree(response.body());
             return node.get("id").asText();
+        } catch (DependencyUnavailableException e) {
+            throw e;
         } catch (Exception e) {
             log.error("Failed to complete snapshot upload in lake", e);
             throw new RuntimeException("Lake complete upload failed", e);
@@ -186,14 +301,12 @@ public class HttpLakeClient implements LakeClient {
         try {
             HttpRequest request = lakeRequest(
                     URI.create(lakeUrl + "/api/tenants/" + tenantId + "/storage"
-                            + "?dataset_limit=" + datasetLimit))
-                    .header("Authorization", "Bearer " + lakeSecret)
-                    .header("X-Tenant-Id", tenantId.toString())
+                            + "?dataset_limit=" + datasetLimit), tenantId)
                     .header("Accept", "application/json")
                     .GET()
                     .build();
 
-            HttpResponse<String> response = httpClient.send(
+            HttpResponse<String> response = send(
                     request, HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() != 200) {
                 throw new RuntimeException("Lake storage read failed with status "
@@ -222,6 +335,8 @@ public class HttpLakeClient implements LakeClient {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new RuntimeException("Interrupted reading lake storage", e);
+        } catch (DependencyUnavailableException e) {
+            throw e;
         } catch (Exception e) {
             throw new RuntimeException("Failed to read lake storage for tenant " + tenantId, e);
         }
@@ -241,14 +356,12 @@ public class HttpLakeClient implements LakeClient {
         try {
             HttpRequest request = lakeRequest(URI.create(lakeUrl
                     + "/api/tenants/" + tenantId + "/snapshot-inventory"
-                    + "?limit=" + limit + "&offset=" + offset))
-                    .header("Authorization", "Bearer " + lakeSecret)
-                    .header("X-Tenant-Id", tenantId.toString())
+                    + "?limit=" + limit + "&offset=" + offset), tenantId)
                     .header("Accept", "application/json")
                     .GET()
                     .build();
 
-            HttpResponse<String> response = httpClient.send(
+            HttpResponse<String> response = send(
                     request, HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() != 200) {
                 throw new RuntimeException("Lake snapshot inventory failed with status "
@@ -267,6 +380,8 @@ public class HttpLakeClient implements LakeClient {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new RuntimeException("Interrupted reading lake snapshot inventory", e);
+        } catch (DependencyUnavailableException e) {
+            throw e;
         } catch (Exception e) {
             throw new RuntimeException(
                     "Failed to read lake snapshot inventory for tenant " + tenantId, e);
@@ -282,35 +397,11 @@ public class HttpLakeClient implements LakeClient {
     public SnapshotBytes downloadSnapshot(UUID tenantId, String snapshotId) {
         log.info("Downloading snapshot bytes from lake for snapshot={}", snapshotId);
         try {
-            HttpRequest presignRequest = lakeRequest(URI.create(lakeUrl + "/api/snapshots/" + snapshotId + "/download"))
-                    .header("Authorization", "Bearer " + lakeSecret)
-                    .header("X-Tenant-Id", tenantId.toString())
-                    .header("Accept", "application/json")
-                    .GET()
-                    .build();
-
-            HttpResponse<String> presignResp = httpClient.send(presignRequest, HttpResponse.BodyHandlers.ofString());
-            if (presignResp.statusCode() != 200) {
-                throw new RuntimeException("Lake presign-download failed with status "
-                        + presignResp.statusCode() + ": " + presignResp.body());
-            }
-            JsonNode node = objectMapper.readTree(presignResp.body());
-            String downloadUrl = node.get("download_url").asText();
-            String contentType = node.has("content_type") && !node.get("content_type").isNull()
-                    ? node.get("content_type").asText()
-                    : "application/octet-stream";
-
-            HttpRequest fetchRequest = HttpRequest.newBuilder()
-                    .uri(URI.create(downloadUrl))
-                    .timeout(TRANSFER_TIMEOUT)
-                    .GET()
-                    .build();
-
-            HttpResponse<byte[]> fetchResp = httpClient.send(fetchRequest, HttpResponse.BodyHandlers.ofByteArray());
-            if (fetchResp.statusCode() != 200) {
-                throw new RuntimeException("S3 presigned GET failed with status " + fetchResp.statusCode());
-            }
-            return new SnapshotBytes(fetchResp.body(), contentType);
+            Presigned presigned = presign(tenantId, snapshotId);
+            byte[] bytes = fetch(presigned.downloadUrl(), HttpResponse.BodyHandlers.ofByteArray());
+            return new SnapshotBytes(bytes, presigned.contentType());
+        } catch (DependencyUnavailableException e) {
+            throw e;
         } catch (Exception e) {
             log.error("Failed to download snapshot bytes from lake", e);
             throw new RuntimeException("Snapshot download failed", e);
@@ -329,41 +420,14 @@ public class HttpLakeClient implements LakeClient {
     public String downloadSnapshotTo(UUID tenantId, String snapshotId, java.nio.file.Path target) {
         log.info("Streaming snapshot from lake to {} for snapshot={}", target, snapshotId);
         try {
-            HttpRequest presignRequest = lakeRequest(
-                    URI.create(lakeUrl + "/api/snapshots/" + snapshotId + "/download"))
-                    .header("Authorization", "Bearer " + lakeSecret)
-                    .header("X-Tenant-Id", tenantId.toString())
-                    .header("Accept", "application/json")
-                    .GET()
-                    .build();
-
-            HttpResponse<String> presignResp =
-                    httpClient.send(presignRequest, HttpResponse.BodyHandlers.ofString());
-            if (presignResp.statusCode() != 200) {
-                throw new RuntimeException("Lake presign-download failed with status "
-                        + presignResp.statusCode() + ": " + presignResp.body());
-            }
-            JsonNode node = objectMapper.readTree(presignResp.body());
-            String downloadUrl = node.get("download_url").asText();
-            String contentType = node.has("content_type") && !node.get("content_type").isNull()
-                    ? node.get("content_type").asText()
-                    : "application/octet-stream";
-
-            HttpRequest fetchRequest = HttpRequest.newBuilder()
-                    .uri(URI.create(downloadUrl))
-                    .timeout(TRANSFER_TIMEOUT)
-                    .GET()
-                    .build();
-
-            HttpResponse<java.nio.file.Path> fetchResp = httpClient.send(fetchRequest,
-                    HttpResponse.BodyHandlers.ofFile(target,
-                            java.nio.file.StandardOpenOption.CREATE,
-                            java.nio.file.StandardOpenOption.TRUNCATE_EXISTING,
-                            java.nio.file.StandardOpenOption.WRITE));
-            if (fetchResp.statusCode() != 200) {
-                throw new RuntimeException("S3 presigned GET failed with status " + fetchResp.statusCode());
-            }
-            return contentType;
+            Presigned presigned = presign(tenantId, snapshotId);
+            fetch(presigned.downloadUrl(), HttpResponse.BodyHandlers.ofFile(target,
+                    java.nio.file.StandardOpenOption.CREATE,
+                    java.nio.file.StandardOpenOption.TRUNCATE_EXISTING,
+                    java.nio.file.StandardOpenOption.WRITE));
+            return presigned.contentType();
+        } catch (DependencyUnavailableException e) {
+            throw e;
         } catch (Exception e) {
             log.error("Failed to stream snapshot from lake", e);
             throw new RuntimeException("Snapshot download failed", e);
@@ -387,20 +451,20 @@ public class HttpLakeClient implements LakeClient {
             );
             String jsonBody = objectMapper.writeValueAsString(body);
 
-            HttpRequest request = lakeRequest(URI.create(lakeUrl + "/api/imports"))
-                    .header("Authorization", "Bearer " + lakeSecret)
-                    .header("X-Tenant-Id", tenantId.toString())
+            HttpRequest request = lakeRequest(URI.create(lakeUrl + "/api/imports"), tenantId)
                     .header("Content-Type", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(jsonBody))
                     .build();
 
-            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> response = send(request, HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() != 200 && response.statusCode() != 202) {
                 throw new RuntimeException("Lake import start failed with status " + response.statusCode() + ": " + response.body());
             }
 
             JsonNode node = objectMapper.readTree(response.body());
             return node.get("job_id").asText();
+        } catch (DependencyUnavailableException e) {
+            throw e;
         } catch (Exception e) {
             log.error("Failed to start lake import for dataset {}", datasetId, e);
             throw new RuntimeException("Lake import start failed", e);
@@ -413,14 +477,12 @@ public class HttpLakeClient implements LakeClient {
      */
     public LakeJob getLakeJob(UUID tenantId, String jobId) {
         try {
-            HttpRequest request = lakeRequest(URI.create(lakeUrl + "/api/jobs/" + jobId))
-                    .header("Authorization", "Bearer " + lakeSecret)
-                    .header("X-Tenant-Id", tenantId.toString())
+            HttpRequest request = lakeRequest(URI.create(lakeUrl + "/api/jobs/" + jobId), tenantId)
                     .header("Accept", "application/json")
                     .GET()
                     .build();
 
-            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> response = send(request, HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() != 200) {
                 throw new RuntimeException("Lake job poll failed with status " + response.statusCode() + ": " + response.body());
             }
@@ -435,25 +497,11 @@ public class HttpLakeClient implements LakeClient {
                     ? node.get("error_message").asText()
                     : null;
             return new LakeJob(status, result, errorMessage);
+        } catch (DependencyUnavailableException e) {
+            throw e;
         } catch (Exception e) {
             log.error("Failed to poll lake job {}", jobId, e);
             throw new RuntimeException("Lake job poll failed", e);
-        }
-    }
-
-    public String computeSha256(byte[] bytes) {
-        try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            byte[] hash = digest.digest(bytes);
-            StringBuilder hexString = new StringBuilder();
-            for (byte b : hash) {
-                String hex = Integer.toHexString(0xff & b);
-                if (hex.length() == 1) hexString.append('0');
-                hexString.append(hex);
-            }
-            return hexString.toString();
-        } catch (Exception e) {
-            throw new RuntimeException("SHA-256 computation failed", e);
         }
     }
 }

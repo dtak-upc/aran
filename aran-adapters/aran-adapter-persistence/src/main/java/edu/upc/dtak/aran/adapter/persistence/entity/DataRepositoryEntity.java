@@ -12,7 +12,6 @@ import lombok.AccessLevel;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
-import org.hibernate.annotations.Filter;
 
 /**
  * Base abstract JPA entity for registered data repositories using SINGLE_TABLE inheritance.
@@ -21,11 +20,10 @@ import org.hibernate.annotations.Filter;
 @Table(name = "data_repository")
 @Inheritance(strategy = InheritanceType.SINGLE_TABLE)
 @DiscriminatorColumn(name = "type")
-@Filter(name = "tenantFilter", condition = "tenant_id = :tenantId")
 @Getter
 @Setter
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
-public abstract class DataRepositoryEntity {
+public abstract class DataRepositoryEntity implements TenantOwned {
 
     @Id
     @Column(nullable = false, updatable = false)

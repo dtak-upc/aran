@@ -11,24 +11,22 @@ import lombok.AllArgsConstructor;
 import lombok.Getter;
 import lombok.Setter;
 import lombok.NoArgsConstructor;
-import org.hibernate.annotations.Filter;
 
 /**
- * JPA entity for a tenant's graph version index.
+ * JPA entity for a project's graph version index.
  *
- * <p>At most one row per tenant may be {@code ACTIVE}, and that rule lives only in V43's partial
+ * <p>At most one row per project may be {@code ACTIVE}, and that rule lives only in V56's partial
  * unique index: a {@code WHERE} clause has no {@code @UniqueConstraint} form, and {@code ddl-auto:
  * validate} would not check one anyway — it compares tables and columns, never constraints.
- * {@code OneActiveGraphVersionPerTenantIT} is what proves the database enforces it.
+ * {@code OneActiveGraphVersionPerProjectIT} is what proves the database enforces it.
  */
 @Entity
 @Table(name = "tenant_graph_version")
-@Filter(name = "tenantFilter", condition = "tenant_id = :tenantId")
 @Getter
 @Setter
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
 @AllArgsConstructor
-public class TenantGraphVersionEntity {
+public class TenantGraphVersionEntity implements TenantOwned {
 
     @Id
     @Column(nullable = false, updatable = false)
@@ -36,6 +34,9 @@ public class TenantGraphVersionEntity {
 
     @Column(name = "tenant_id", nullable = false, updatable = false)
     private UUID tenantId;
+
+    @Column(name = "project_id", nullable = false, updatable = false)
+    private UUID projectId;
 
     @Column(name = "version_number", nullable = false, updatable = false)
     private int versionNumber;

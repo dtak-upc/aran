@@ -1,7 +1,6 @@
 ---
 title: 'SQL mode'
 sidebar_label: 'SQL mode'
-sidebar_position: 3
 description: 'Querying the source tables and integrated views directly with DuckDB SQL, in the workbench or over the API.'
 # Diátaxis mode: reference
 ---
@@ -12,16 +11,36 @@ same tables the JDBC `sources` schema lists) or over the `int_` views.
 
 Three ways to run it:
 
-1. **The workbench.** Switch the editor's language toggle from OQL to SQL.
-   The catalog panel then lists the source tables and the column names your
-   statement types.
+1. **The workbench.** Switch the editor's language toggle from **OQL** to **SQL**.
+   Each tab keeps its SQL text apart from its OQL text, so switching never
+   runs one as the other. The **Schema** panel then lists the source tables and
+   the column names your statement types, and the editor suggests them.
 2. **JDBC.** Use the `sources` schema; see
-   [Aran over JDBC](../programmatic-access/jdbc.md).
+   [Aran over JDBC](../tools/jdbc.md).
 3. **The API.** Invoke the query-engine operator directly, as below.
 
 Prefer OQL for anything the integrated graph can answer, because it writes those
 joins for you. Use SQL mode to check what one source contributed, to debug a
-wrapper, and for expressions OQL does not have.
+wrapper, and for expressions OQL does not have. When the workbench refuses an
+OQL query for something only SQL has, the error card says so and offers
+**Open a SQL tab**.
+
+## How it differs from OQL
+
+- **It reads other tables.** A source table holds one source's rows as its
+  wrapper gives them, under the source's own name (`acm`). An `int_` view
+  holds an integrated class's rows. An integrated class's own name (`IPaper`)
+  is not a table here, so an OQL query pasted into a SQL tab fails.
+- **Enforced constraints do not apply to a source table.** It shows the rows
+  before denial constraints, including the rows they exclude from the class.
+  An `int_` view applies them.
+- **Column names differ.** A source table's columns have plain names. An
+  `int_` view's columns are full property IRIs; see
+  [the column-naming rule](#the-column-naming-rule).
+- **You write every join yourself.** Nothing follows join properties for you.
+- **A SQL result cannot be saved as a data product**, and the export menu
+  offers only **This page (CSV)**. Write the query in OQL to save it or to
+  export every row.
 
 ## When to reach for it
 
@@ -29,10 +48,9 @@ wrapper, and for expressions OQL does not have.
 | --- | --- |
 | `COUNT(DISTINCT x)` | Statement-level `DISTINCT` exists; distinct inside an aggregate does not |
 | `CASE WHEN …` | No conditional expressions |
-| `LIKE`, `IN`, `BETWEEN` | Not in the grammar |
+| `LIKE` | Not in the grammar. `IN` and `BETWEEN` are not either, but OQL writes them as comparisons: see [Not in the language](./syntax-reference.md#not-in-the-language) |
 | Subqueries or CTEs | Not in the grammar |
 | `ROUND(x, 1)`, arithmetic | No expressions in projections |
-| Parenthesised boolean logic | `WHERE` is OR-of-ANDs only |
 | `OR` in a `HAVING` | `HAVING` is AND-only |
 | A self-join | Rejected at lowering |
 
@@ -46,6 +64,7 @@ Authorization: Bearer <token>
 {
   "operation": "run",
   "parameters": {
+    "projectId": "<project id>",
     "sql": "SELECT COUNT(*) FROM int_IPaper",
     "offset": "0"
   }
@@ -60,7 +79,7 @@ Related operations on the same operator:
 | Operation | Use |
 | --- | --- |
 | `explain` | The `CREATE VIEW` DDL the engine would materialise. The fastest way to see the real view names and column names |
-| `catalog` | The mapping catalog: classes, sources, column maps |
+| `catalog` | The mapping catalog: classes, sources, column maps, each column's IRI and type |
 | `rewrite-oql` | The SQL that a given OQL query compiles to, a good starting point to edit by hand |
 
 ## The views you are querying
@@ -78,8 +97,9 @@ Six layers exist. You normally query a source table or `int_`.
 
 The source table is backed on `w_`, before constraints apply: it shows rows
 that denial constraints quarantine from `int_`. That is what a per-source
-debugging surface is for. `q_<class>` holds exactly the excluded rows, except
-rows whose compared value is NULL, which appear in neither `int_` nor `q_`.
+debugging surface is for. `q_<class>` holds exactly the excluded rows,
+including rows whose compared value is NULL, so every row of the class is in
+exactly one of `int_` and `q_`.
 
 Aran derives the other names from IRIs by stripping the namespace and replacing
 every character outside `[A-Za-z0-9_]` with `_`. A class IRI ending in `IPaper`
@@ -103,10 +123,19 @@ SELECT "http://www.essi.upc.edu/DTIM/NextiaDI/integration/title" FROM int_IPaper
 
 Use double quotes: an IRI is not a bare identifier.
 
-Two ways to find the real names, in order of convenience:
+Four ways to find the real names:
 
-1. `SELECT * FROM int_IPaper LIMIT 1` and read the headers.
-2. Call `explain` and read the generated DDL, or the Mappings surface in the UI.
+1. Call `catalog`. Each column's `global` field is the IRI, and `sqlType`
+   is the type the view returns. See
+   [The catalog](./workbench.md#the-catalog).
+2. Run `SELECT * FROM int_IPaper LIMIT 1` over the API and read the
+   result's `headers` field. The `headerNames` field beside it holds local
+   names, and so does the workbench's result grid.
+3. Call `explain` and read the generated DDL. In the workbench, **explain** in
+   SQL mode shows it.
+4. In the workbench, hover a result column's header: its title is the IRI,
+   and the **⧉** button beside its name copies it. The **Schema** panel's
+   **Mappings — global and source IRIs** under a class lists every one.
 
 The planner resolves the local names you write in OQL to these IRIs. In raw
 SQL, nothing does that for you.
@@ -140,7 +169,7 @@ All three are read-only, and all three exfiltrate data the caller must not see.
 A function blocklist alone would miss the third: DuckDB's replacement scan turns
 a string literal in `FROM` into a file read with no function call anywhere. The
 screen is therefore structural as well as name-based. This endpoint applies [the same screen the wrapper validator
-uses](../how-to/write-wrapper-sql.md#what-is-allowed), which rejects:
+uses](../use/write-wrapper-sql.md#what-is-allowed), which rejects:
 
 - the function-name families `READ_*`, `*_SCAN`, `SCAN_*`, `DUCKDB_*`,
   `MYSQL_*` and `POSTGRES_*`, so `postgres_scan` is refused by name;
@@ -149,21 +178,28 @@ uses](../how-to/write-wrapper-sql.md#what-is-allowed), which rejects:
   wrapper page);
 - a table reference that is not a plain name (letters, digits and `_`): a
   string literal (the replacement-scan case above), a quoted path, or a dotted
-  name qualified by anything other than the catalog `aran` and the schemas
-  `products`, `sources`, `graph` and `main`;
+  name qualified by anything other than the schemas `products`, `sources`,
+  `graph` and `main` (a project's handle in front of the schema names the
+  catalog, and is taken off before the statement is screened);
 - any function call in table-reference position, except `UNNEST`,
   `GENERATE_SERIES`, and `RANGE`;
 - DuckDB's catalogue, as an identifier anywhere: names starting `duckdb_` or
   `pragma_`, `information_schema`, `pg_catalog` and the `sqlite_master` family;
 - the reserved `aran_attach_` prefix, which names a live source's attached
-  catalog.
+  catalog;
+- text the screen could read differently from DuckDB: a `$` (dollar-quoted
+  strings, `$1` parameters, a `$` in a name), a character outside ASCII outside
+  quotes or a comment, a number written straight against a name (`1FROM`), a
+  quote or comment that is never closed, brackets that do not balance, two
+  string literals in a row, a control character, and a numbered parameter
+  such as `?1`. Quote a name that needs `$` or a non-ASCII letter.
 
 Everything else DuckDB supports is available: CTEs, window functions, `CASE`,
 `DISTINCT` inside aggregates, `LIKE`, joins you write yourself. This holds
 **here and not for wrapper SQL**: SQL mode runs your text through
 DuckDB after the token screen, while a wrapper is parsed by Calcite, which
 rejects DuckDB-only syntax. See
-[Write wrapper SQL](../how-to/write-wrapper-sql.md#what-is-allowed).
+[Write wrapper SQL](../use/write-wrapper-sql.md#what-is-allowed).
 
 ## Worked example
 
@@ -187,7 +223,8 @@ GROUP  BY p."<year-iri>"
 ORDER  BY publication_year
 ```
 
-Replace `<year-iri>` and `<pid-iri>` with the real IRIs from `SELECT *`.
+Replace `<year-iri>` and `<pid-iri>` with the real IRIs from
+`SELECT * FROM int_IPaper LIMIT 1`.
 
 More patterns in the [cookbook](./cookbook.md).
 
@@ -195,8 +232,10 @@ More patterns in the [cookbook](./cookbook.md).
 
 - **Results are capped at 1000 rows** per page, the same as OQL. The full,
   uncapped export (`POST /api/query/export`, which runs `materialize-oql`)
-  takes OQL, not SQL. See [Export query results](../how-to/export-query-results.md).
-- **Paging is the `offset` parameter**, not a SQL `OFFSET`.
+  takes OQL, not SQL. See [Export query results](../use/export-query-results.md).
+- **Paging is the `offset` parameter**, not a SQL `OFFSET`. Each page runs
+  the statement again, so `ORDER BY` a unique key, or pages can repeat or
+  skip rows.
 - **Denial constraints are already applied** in the `u_` layer, so `int_` is
   filtered. Query `q_<class>` to see the rows a constraint excluded, or `w_`
   for the pre-constraint rows of one source.

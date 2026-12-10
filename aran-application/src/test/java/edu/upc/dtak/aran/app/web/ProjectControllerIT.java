@@ -157,6 +157,33 @@ class ProjectControllerIT extends BaseIntegrationTest {
         }
 
         @Test
+        @DisplayName("each project carries its handle, the same one for a member of one project as for the owner")
+        void carries_the_handle() throws Exception {
+            UUID first = createProjectAsAlice("Research");
+            UUID second = createProjectAsAlice("RESEARCH");
+            UUID bobId = userRepository.findBySubject(bobSubject).orElseThrow().id();
+            mockMvc.perform(post("/api/projects/{id}/members", second)
+                            .with(JwtTestHelper.alice(tenantId))
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"userId\":\"" + bobId + "\"}"))
+                    .andExpect(status().isCreated());
+
+            mockMvc.perform(get("/api/projects").with(JwtTestHelper.alice(tenantId)))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$[?(@.id == '" + first + "')].handle").value("research"))
+                    .andExpect(jsonPath("$[?(@.id == '" + second + "')].handle").value("research_2"));
+            // Bob reads only the second project; its handle does not become "research" for him.
+            mockMvc.perform(get("/api/projects").with(JwtTestHelper.subject(bobSubject, tenantId)))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.length()").value(1))
+                    .andExpect(jsonPath("$[0].handle").value("research_2"));
+            mockMvc.perform(get("/api/projects/{id}", second)
+                            .with(JwtTestHelper.subject(bobSubject, tenantId)))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.handle").value("research_2"));
+        }
+
+        @Test
         @DisplayName("returns 401 when no token provided")
         void returns_401_without_token() throws Exception {
             mockMvc.perform(get("/api/projects"))
@@ -187,8 +214,34 @@ class ProjectControllerIT extends BaseIntegrationTest {
                                     """))
                     .andExpect(status().isCreated())
                     .andExpect(jsonPath("$.name").value("Test Project"))
+                    .andExpect(jsonPath("$.handle").value("test_project"))
                     .andExpect(jsonPath("$.tenantId").value(tenantId.toString()))
                     .andExpect(jsonPath("$.createdBy").isNotEmpty());
+        }
+
+        @Test
+        @DisplayName("a name another project has is free to use: 201 for someone who cannot read that project, and the handles differ")
+        void a_name_in_use_is_not_refused() throws Exception {
+            createProjectAsAlice("Shared name");
+
+            // Bob is a member of the organization and of no project of alice's. A refusal here
+            // would tell him a project he cannot read is called "Shared name".
+            mockMvc.perform(post("/api/projects")
+                            .with(JwtTestHelper.subject(bobSubject, tenantId))
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("""
+                                    {"name": "Shared name", "description": ""}
+                                    """))
+                    .andExpect(status().isCreated())
+                    .andExpect(jsonPath("$.name").value("Shared name"))
+                    .andExpect(jsonPath("$.handle").value("shared_name_2"))
+                    .andExpect(jsonPath("$.myRole").value("ADMIN"));
+
+            mockMvc.perform(get("/api/projects").with(JwtTestHelper.subject(bobSubject, tenantId)))
+                    .andExpect(jsonPath("$.length()").value(1));
+            mockMvc.perform(get("/api/projects").with(JwtTestHelper.alice(tenantId)))
+                    .andExpect(jsonPath("$[?(@.name == 'Shared name')].handle",
+                            org.hamcrest.Matchers.containsInAnyOrder("shared_name", "shared_name_2")));
         }
 
         @Test
@@ -229,20 +282,35 @@ class ProjectControllerIT extends BaseIntegrationTest {
     @DisplayName("POST /api/projects/{id}/members")
     class AddMember {
 
+        private UUID bobId() {
+            return userRepository.findBySubject(bobSubject).orElseThrow().id();
+        }
+
         @Test
-        @DisplayName("returns 403 when caller is MEMBER not OWNER")
-        void returns_403_for_non_owner() throws Exception {
+        @DisplayName("a tenant member outside the project is told it does not exist")
+        void returns_404_for_non_member() throws Exception {
             UUID projectId = createProjectAsAlice("Shared Project");
 
-            // Bob is a tenant MEMBER with a real membership row, so he clears the membership
-            // check and is rejected by the OWNER gate in ProjectService.addMember — which is the
-            // rule under test. A caller with no membership would 403 one step earlier and prove
-            // nothing about the gate.
             mockMvc.perform(post("/api/projects/{id}/members", projectId)
                             .with(JwtTestHelper.subject(bobSubject, tenantId))
                             .contentType(MediaType.APPLICATION_JSON)
                             .content("{\"userId\":\"" + carolId + "\"}"))
-                    .andExpect(status().isForbidden());
+                    .andExpect(status().isNotFound());
+        }
+
+        @Test
+        @DisplayName("an editor of the project is refused with 403 PROJECT_ROLE_REQUIRED naming the admin role")
+        void returns_403_for_editor() throws Exception {
+            UUID projectId = createProjectAsAlice("Shared Project");
+            addAs(projectId, bobId(), "EDITOR").andExpect(status().isCreated());
+
+            mockMvc.perform(post("/api/projects/{id}/members", projectId)
+                            .with(JwtTestHelper.subject(bobSubject, tenantId))
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"userId\":\"" + carolId + "\"}"))
+                    .andExpect(status().isForbidden())
+                    .andExpect(jsonPath("$.errorCode").value("PROJECT_ROLE_REQUIRED"))
+                    .andExpect(jsonPath("$.detail").value(org.hamcrest.Matchers.containsString("admin role")));
         }
 
         @Test
@@ -260,21 +328,171 @@ class ProjectControllerIT extends BaseIntegrationTest {
         }
 
         @Test
-        @DisplayName("an OWNER can add a tenant member, so the 403 above is about the role")
-        void owner_can_add_tenant_member() throws Exception {
+        @DisplayName("a member added without a role is a viewer, and sees the project")
+        void added_member_defaults_to_viewer() throws Exception {
             UUID projectId = createProjectAsAlice("Owner Project");
 
             mockMvc.perform(post("/api/projects/{id}/members", projectId)
                             .with(JwtTestHelper.alice(tenantId))
                             .contentType(MediaType.APPLICATION_JSON)
-                            .content("{\"userId\":\"" + userRepository.findBySubject(bobSubject)
-                                    .orElseThrow().id() + "\"}"))
-                    .andExpect(status().isCreated());
+                            .content("{\"userId\":\"" + bobId() + "\"}"))
+                    .andExpect(status().isCreated())
+                    .andExpect(jsonPath("$.role").value("VIEWER"));
 
             mockMvc.perform(get("/api/projects")
                             .with(JwtTestHelper.subject(bobSubject, tenantId)))
                     .andExpect(status().isOk())
-                    .andExpect(jsonPath("$.length()").value(1));
+                    .andExpect(jsonPath("$.length()").value(1))
+                    .andExpect(jsonPath("$[0].myRole").value("VIEWER"));
         }
+
+        @Test
+        @DisplayName("a member is added with the role asked for, and the list carries every role")
+        void added_with_a_role() throws Exception {
+            UUID projectId = createProjectAsAlice("Owner Project");
+            addAs(projectId, bobId(), "EDITOR")
+                    .andExpect(status().isCreated())
+                    .andExpect(jsonPath("$.role").value("EDITOR"));
+
+            // A viewer could read the list too; an editor certainly can.
+            mockMvc.perform(get("/api/projects/{id}/members", projectId)
+                            .with(JwtTestHelper.subject(bobSubject, tenantId)))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.length()").value(2))
+                    .andExpect(jsonPath("$[?(@.userId == '" + bobId() + "')].role").value("EDITOR"));
+        }
+    }
+
+    @Nested
+    @DisplayName("PATCH /api/projects/{id}/members/{userId}")
+    class SetRole {
+
+        private UUID bobId() {
+            return userRepository.findBySubject(bobSubject).orElseThrow().id();
+        }
+
+        private UUID aliceId() {
+            return userRepository.findBySubject(JwtTestHelper.ALICE_SUBJECT).orElseThrow().id();
+        }
+
+        private org.springframework.test.web.servlet.ResultActions patchRole(
+                UUID projectId, UUID userId, String role,
+                org.springframework.test.web.servlet.request.RequestPostProcessor as) throws Exception {
+            return mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                    .patch("/api/projects/{id}/members/{userId}", projectId, userId)
+                    .with(as)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content("{\"role\":\"" + role + "\"}"));
+        }
+
+        @Test
+        @DisplayName("an admin changes a member's role, and the change is in the activity log")
+        void admin_changes_a_role() throws Exception {
+            UUID projectId = createProjectAsAlice("Roles");
+            addAs(projectId, bobId(), "VIEWER").andExpect(status().isCreated());
+
+            patchRole(projectId, bobId(), "EDITOR", JwtTestHelper.alice(tenantId))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.role").value("EDITOR"));
+
+            mockMvc.perform(get("/api/projects/{id}", projectId)
+                            .with(JwtTestHelper.subject(bobSubject, tenantId)))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.myRole").value("EDITOR"));
+            Integer logged = jdbcTemplate.queryForObject(
+                    "SELECT count(*) FROM audit_event WHERE action = 'project.member.role_changed' AND target_id = ?",
+                    Integer.class, projectId);
+            org.assertj.core.api.Assertions.assertThat(logged).isEqualTo(1);
+        }
+
+        @Test
+        @DisplayName("demoting or removing the last admin is a 409 LAST_PROJECT_ADMIN, and nothing changes")
+        void last_admin_is_kept() throws Exception {
+            UUID projectId = createProjectAsAlice("Solo admin");
+
+            patchRole(projectId, aliceId(), "EDITOR", JwtTestHelper.alice(tenantId))
+                    .andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.errorCode").value("LAST_PROJECT_ADMIN"));
+            mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                            .delete("/api/projects/{id}/members/{userId}", projectId, aliceId())
+                            .with(JwtTestHelper.alice(tenantId)))
+                    .andExpect(status().isConflict())
+                    .andExpect(jsonPath("$.errorCode").value("LAST_PROJECT_ADMIN"));
+
+            mockMvc.perform(get("/api/projects/{id}/members", projectId).with(JwtTestHelper.alice(tenantId)))
+                    .andExpect(jsonPath("$[0].role").value("ADMIN"));
+        }
+
+        @Test
+        @DisplayName("a viewer cannot change a role: 403 PROJECT_ROLE_REQUIRED")
+        void viewer_cannot_change_a_role() throws Exception {
+            UUID projectId = createProjectAsAlice("Roles");
+            addAs(projectId, bobId(), "VIEWER").andExpect(status().isCreated());
+
+            patchRole(projectId, bobId(), "ADMIN", JwtTestHelper.subject(bobSubject, tenantId))
+                    .andExpect(status().isForbidden())
+                    .andExpect(jsonPath("$.errorCode").value("PROJECT_ROLE_REQUIRED"));
+        }
+
+        @Test
+        @DisplayName("an owner outside the project manages its members, and is refused a change of its content with the owner sentence")
+        void owner_outside_manages_members_but_does_not_edit() throws Exception {
+            // Bob creates the project, so alice (the organization owner) is not a member of it.
+            String body = mockMvc.perform(post("/api/projects")
+                            .with(JwtTestHelper.subject(bobSubject, tenantId))
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"name\":\"Bob's\",\"description\":\"\"}"))
+                    .andExpect(status().isCreated())
+                    .andExpect(jsonPath("$.myRole").value("ADMIN"))
+                    .andReturn().getResponse().getContentAsString();
+            UUID projectId = UUID.fromString(com.jayway.jsonpath.JsonPath.read(body, "$.id"));
+
+            mockMvc.perform(get("/api/projects/{id}", projectId).with(JwtTestHelper.alice(tenantId)))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.myRole").value("OWNER_NOT_MEMBER"));
+            mockMvc.perform(get("/api/projects").with(JwtTestHelper.alice(tenantId)))
+                    .andExpect(jsonPath("$[?(@.id == '" + projectId + "')].myRole").value("OWNER_NOT_MEMBER"));
+
+            // Members: allowed.
+            patchRole(projectId, bobId(), "VIEWER", JwtTestHelper.alice(tenantId))
+                    .andExpect(status().isConflict());
+            addAs(projectId, aliceId(), "VIEWER").andExpect(status().isCreated());
+
+            // Content: refused, and the sentence says how to get the right.
+            mockMvc.perform(post("/api/projects/{p}/model/compile", projectId).with(JwtTestHelper.alice(tenantId)))
+                    .andExpect(status().isForbidden())
+                    .andExpect(jsonPath("$.errorCode").value("PROJECT_ROLE_REQUIRED"))
+                    .andExpect(jsonPath("$.detail").value(org.hamcrest.Matchers.containsString("You are a viewer")));
+            patchRole(projectId, aliceId(), "EDITOR", JwtTestHelper.alice(tenantId)).andExpect(status().isOk());
+            org.assertj.core.api.Assertions.assertThat(jdbcTemplate.queryForObject(
+                    "SELECT role FROM project_member WHERE project_id = ? AND user_id = ?",
+                    String.class, projectId, aliceId())).isEqualTo("EDITOR");
+        }
+
+        @Test
+        @DisplayName("an owner who is not a member is refused a change with the sentence that says to join as an editor")
+        void owner_not_member_sentence() throws Exception {
+            String body = mockMvc.perform(post("/api/projects")
+                            .with(JwtTestHelper.subject(bobSubject, tenantId))
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"name\":\"Bob's\",\"description\":\"\"}"))
+                    .andExpect(status().isCreated())
+                    .andReturn().getResponse().getContentAsString();
+            UUID projectId = UUID.fromString(com.jayway.jsonpath.JsonPath.read(body, "$.id"));
+
+            mockMvc.perform(post("/api/projects/{p}/model/compile", projectId).with(JwtTestHelper.alice(tenantId)))
+                    .andExpect(status().isForbidden())
+                    .andExpect(jsonPath("$.errorCode").value("PROJECT_ROLE_REQUIRED"))
+                    .andExpect(jsonPath("$.detail").value(org.hamcrest.Matchers.containsString(
+                            "As an organization owner you can read it and manage its members")));
+        }
+    }
+
+    private org.springframework.test.web.servlet.ResultActions addAs(UUID projectId, UUID userId, String role)
+            throws Exception {
+        return mockMvc.perform(post("/api/projects/{id}/members", projectId)
+                .with(JwtTestHelper.alice(tenantId))
+                .contentType(MediaType.APPLICATION_JSON)
+                .content("{\"userId\":\"" + userId + "\",\"role\":\"" + role + "\"}"));
     }
 }

@@ -1,7 +1,6 @@
 package edu.upc.dtak.aran.operators.queryengine.plan;
 
 import edu.upc.dtak.aran.operators.queryengine.MappingCatalog;
-import edu.upc.dtak.aran.operators.queryengine.oql.OqlParser;
 import org.apache.calcite.rel.RelNode;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -9,35 +8,13 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 import java.util.Map;
 
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.ARTWORKS;
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.P_TITLE;
+import static edu.upc.dtak.aran.operators.queryengine.fixtures.RunningExample.joinCatalog;
+import static edu.upc.dtak.aran.operators.queryengine.plan.PlannerTestSupport.optimized;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class PlanShapeTest {
-
-    private static final String NS  = "http://www.essi.upc.edu/DTIM/NextiaDI/";
-    private static final String SRC = NS + "source/";
-    private static final String ARTWORKS   = NS + "integration/Artworks";
-    private static final String IARTIST    = NS + "integration/IArtist";
-    private static final String P_TITLE    = NS + "integration/title";
-    private static final String P_NAME     = NS + "integration/name";
-    private static final String P_AID      = SRC + "art/artist_id";
-    private static final String P_ID       = SRC + "artist/id";
-    private static final String HAS_ARTIST = NS + "integration/hasArtist";
-
-    private static MappingCatalog joinCatalog() {
-        var artworks = new MappingCatalog.IntegratedClass(ARTWORKS, List.of(
-                new MappingCatalog.SourceView("art", "SELECT 1",
-                        Map.of(P_TITLE, "title", P_AID, "artist_id"), 100L)));
-        var iartist = new MappingCatalog.IntegratedClass(IARTIST, List.of(
-                new MappingCatalog.SourceView("artist", "SELECT 1",
-                        Map.of(P_ID, "id", P_NAME, "name"), 10_000L)));
-        var join = new MappingCatalog.JoinProperty(HAS_ARTIST, ARTWORKS, IARTIST, P_AID, P_ID);
-        return new MappingCatalog(Map.of(ARTWORKS, artworks, IARTIST, iartist),
-                List.of(join), List.of(), "v1");
-    }
-
-    private static RelNode optimized(MappingCatalog cat, String oql) {
-        return PlanExecutor.optimize(new OqlPlanner(cat).lower(OqlParser.parse(oql)));
-    }
 
     @Test
     @DisplayName("a two-class join renders as JOIN over two SCANs with shortened equi-key names")
@@ -93,19 +70,17 @@ class PlanShapeTest {
     }
 
     @Test
-    @DisplayName("accessAnnotations maps u_ views per dataset and int_ views to the member consensus")
+    @DisplayName("accessAnnotations maps u_ views per dataset")
     void accessAnnotations() {
         Map<String, String> ann = PlanShape.accessAnnotations(joinCatalog(),
                 ds -> ds.equals("art") ? "FEDERATED" : "MATERIALIZED");
         assertThat(ann)
                 .containsEntry("u_art_Artworks", "access=FEDERATED")
-                .containsEntry("u_artist_IArtist", "access=MATERIALIZED")
-                .containsEntry("int_Artworks", "access=FEDERATED")
-                .containsEntry("int_IArtist", "access=MATERIALIZED");
+                .containsEntry("u_artist_IArtist", "access=MATERIALIZED");
     }
 
     @Test
-    @DisplayName("an int_ view over sources with differing access reports MIXED")
+    @DisplayName("a class whose sources differ in access annotates each member with its own mode, never the class")
     void mixedAccess() {
         var twoSources = new MappingCatalog.IntegratedClass(ARTWORKS, List.of(
                 new MappingCatalog.SourceView("art", "SELECT 1", Map.of(P_TITLE, "title"), 10L),
@@ -113,7 +88,12 @@ class PlanShapeTest {
         var cat = new MappingCatalog(Map.of(ARTWORKS, twoSources), List.of(), List.of(), "v1");
         Map<String, String> ann = PlanShape.accessAnnotations(cat,
                 ds -> ds.equals("art") ? "FEDERATED" : "MATERIALIZED");
-        assertThat(ann).containsEntry("int_Artworks", "access=MIXED");
+        assertThat(ann)
+                .containsEntry("u_art_Artworks", "access=FEDERATED")
+                .containsEntry("u_art2_Artworks", "access=MATERIALIZED")
+                .containsEntry("src_art", "access=FEDERATED")
+                .containsEntry("src_art2", "access=MATERIALIZED")
+                .doesNotContainKey("int_Artworks");
     }
 
     @Test

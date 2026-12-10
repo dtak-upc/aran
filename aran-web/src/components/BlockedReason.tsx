@@ -16,5 +16,3 @@ export const BlockedReason: React.FC<{ id: string; reason: string | null; classN
     {reason ?? ''}
   </span>
 );
-
-export default BlockedReason;

@@ -7,13 +7,11 @@ import edu.upc.dtak.aran.core.domain.DatasetStatus;
 import edu.upc.dtak.aran.core.domain.Job;
 import edu.upc.dtak.aran.core.domain.ObjectStorageExtractor;
 import edu.upc.dtak.aran.core.domain.ObjectStorageRepository;
+import edu.upc.dtak.aran.core.domain.ParquetExtract;
 import edu.upc.dtak.aran.core.domain.RelationalDatabaseRepository;
 import edu.upc.dtak.aran.core.domain.TenantRole;
 import edu.upc.dtak.aran.core.fake.CapturingLakeClient;
-import edu.upc.dtak.aran.core.fake.RecordingUsageEventRepository;
-import edu.upc.dtak.aran.core.fake.UncappedLicenses;
 import edu.upc.dtak.aran.core.identity.AuthenticatedUser;
-import edu.upc.dtak.aran.core.operator.OperatorOrchestrator;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.List;
@@ -73,7 +71,7 @@ class DatasetObjectStorageImportTest {
         RuntimeException failWith;
 
         @Override
-        public Extracted extract(ObjectStorageRepository repository, String objectKey, String format,
+        public ParquetExtract extract(ObjectStorageRepository repository, String objectKey, String format,
                                  long maxBytes) {
             this.objectKey = objectKey;
             this.format = format;
@@ -81,7 +79,7 @@ class DatasetObjectStorageImportTest {
             if (failWith != null) {
                 throw failWith;
             }
-            return new Extracted("PAR1-object-copy".getBytes(StandardCharsets.UTF_8), 3);
+            return new ParquetExtract("PAR1-object-copy".getBytes(StandardCharsets.UTF_8), 3);
         }
     }
 
@@ -111,13 +109,10 @@ class DatasetObjectStorageImportTest {
     private final RecordingBootstrap bootstrap = new RecordingBootstrap();
 
     private DatasetService service(Optional<ObjectStorageExtractor> objectExtractor) {
-        return new DatasetService(
-                datasetRepository, repositoryService, lake,
-                new OperatorOrchestrator(List.of(bootstrap)), jobService,
-                new UsageService(new RecordingUsageEventRepository()),
-                UncappedLicenses.create(), Optional.empty(), objectExtractor, Optional.empty(),
-                Optional.empty(), org.mockito.Mockito.mock(IntegrationModelService.class),
-                Optional.empty());
+        return DatasetServiceFixture.over(datasetRepository, repositoryService, lake)
+                .operators(bootstrap).jobService(jobService)
+                .objectStorageExtractor(objectExtractor)
+                .build();
     }
 
     private static AuthenticatedUser caller() {
@@ -142,7 +137,7 @@ class DatasetObjectStorageImportTest {
 
         // The job body runs INLINE, on the calling thread — the copy, the upload and the bootstrap all
         // live inside it, so a mock that only recorded the submission would test nothing.
-        when(jobService.submit(any(), any(), any(), any(), any(), any())).thenAnswer(inv -> {
+        when(jobService.submit(any(), any(), any(), any(), any(), any(), any())).thenAnswer(inv -> {
             JobService.JobTask task = inv.getArgument(5);
             task.run(edu.upc.dtak.aran.core.operator.ProgressReporter.NOOP);
             return new Job(
@@ -153,7 +148,7 @@ class DatasetObjectStorageImportTest {
     }
 
     private void repositoryIs(DataRepository repository) {
-        when(repositoryService.getRepository(any(), any(), any())).thenReturn(repository);
+        when(repositoryService.getRepository(any(), any(), any(), any())).thenReturn(repository);
     }
 
     @Test
@@ -296,7 +291,7 @@ class DatasetObjectStorageImportTest {
     private List<String> submittedJobTypes() {
         ArgumentCaptor<String> jobType = ArgumentCaptor.forClass(String.class);
         org.mockito.Mockito.verify(jobService, org.mockito.Mockito.atLeastOnce())
-                .submit(any(), any(), jobType.capture(), any(), any(), any());
+                .submit(any(), any(), jobType.capture(), any(), any(), any(), any());
         return jobType.getAllValues();
     }
 }

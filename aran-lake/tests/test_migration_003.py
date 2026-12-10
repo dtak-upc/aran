@@ -23,15 +23,12 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
-import os
 from uuid import UUID, uuid4
 
 from alembic import command
-from alembic.config import Config as AlembicConfig
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from sqlalchemy.pool import NullPool
 
-from tests.conftest import REPO_ROOT
+from aran_lake.catalog import repositories as repo
+from tests.conftest import REPO_ROOT, alembic_config, private_session
 
 _MIGRATION_PATH = REPO_ROOT / "alembic" / "versions" / "003_clean_snapshot_format_options.py"
 
@@ -99,6 +96,15 @@ def test_already_clean_options_are_idempotent() -> None:
 
 # --- migration wired end-to-end, real Postgres ------------------------------
 
+async def _read_format_options(database_url: str, tenant_id: UUID, snapshot_id: UUID) -> dict:
+    async with private_session(database_url) as session:
+        refreshed = await repo.get_snapshot(
+            session, tenant_id=tenant_id, snapshot_id=snapshot_id,
+        )
+        assert refreshed is not None
+        return refreshed.format_options
+
+
 def test_upgrade_cleans_a_polluted_row(database_url: str) -> None:
     """
     Seed a snapshot the way `import.from_postgres` used to (polluted
@@ -110,111 +116,65 @@ def test_upgrade_cleans_a_polluted_row(database_url: str) -> None:
     async test: alembic's env.py drives migrations via `asyncio.run(...)`
     internally, which cannot nest inside an already-running loop.
     """
-    from aran_lake.catalog import repositories as repo
-
-    cfg = AlembicConfig(str(REPO_ROOT / "alembic.ini"))
-    cfg.set_main_option("script_location", str(REPO_ROOT / "alembic"))
-    os.environ["ARAN_LAKE_DATABASE_URL"] = database_url
+    cfg = alembic_config(database_url)
 
     command.downgrade(cfg, "002")
 
     tenant_id = uuid4()
     dataset_id = uuid4()
-    snapshot_id: dict[str, UUID] = {}
 
-    async def _seed_polluted_row() -> None:
-        engine = create_async_engine(database_url, poolclass=NullPool)
-        factory = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
-        try:
-            async with factory() as session:
-                await repo.upsert_dataset(session, tenant_id=tenant_id, dataset_id=dataset_id)
-                snap = await repo.create_snapshot(
-                    session,
-                    tenant_id=tenant_id,
-                    dataset_id=dataset_id,
-                    object_key=f"{tenant_id}/snapshots/{dataset_id}/legacy.parquet",
-                    content_hash="d" * 64,
-                    size_bytes=10,
-                    row_count=1,
-                    content_type="application/vnd.apache.parquet",
-                    format_options={"lineage": "imported from postgres"},
-                )
-                await session.commit()
-                snapshot_id["value"] = snap.id
-        finally:
-            await engine.dispose()
+    async def _seed_polluted_row() -> UUID:
+        async with private_session(database_url) as session:
+            await repo.upsert_dataset(session, tenant_id=tenant_id, dataset_id=dataset_id)
+            snap = await repo.create_snapshot(
+                session,
+                tenant_id=tenant_id,
+                dataset_id=dataset_id,
+                object_key=f"{tenant_id}/snapshots/{dataset_id}/legacy.parquet",
+                content_hash="d" * 64,
+                size_bytes=10,
+                row_count=1,
+                content_type="application/vnd.apache.parquet",
+                format_options={"lineage": "imported from postgres"},
+            )
+            await session.commit()
+            return snap.id
 
-    asyncio.run(_seed_polluted_row())
+    snapshot_id = asyncio.run(_seed_polluted_row())
 
     command.upgrade(cfg, "head")
 
-    async def _read_back() -> dict:
-        engine = create_async_engine(database_url, poolclass=NullPool)
-        factory = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
-        try:
-            async with factory() as session:
-                refreshed = await repo.get_snapshot(
-                    session, tenant_id=tenant_id, snapshot_id=snapshot_id["value"],
-                )
-                assert refreshed is not None
-                return refreshed.format_options
-        finally:
-            await engine.dispose()
-
-    assert asyncio.run(_read_back()) == {}
+    assert asyncio.run(_read_format_options(database_url, tenant_id, snapshot_id)) == {}
 
 
 def test_upgrade_is_a_noop_on_an_already_clean_row(database_url: str) -> None:
     """Re-running the cleanup (e.g. a second downgrade/upgrade cycle) must not error or change a clean row."""
-    from aran_lake.catalog import repositories as repo
-
-    cfg = AlembicConfig(str(REPO_ROOT / "alembic.ini"))
-    cfg.set_main_option("script_location", str(REPO_ROOT / "alembic"))
-    os.environ["ARAN_LAKE_DATABASE_URL"] = database_url
+    cfg = alembic_config(database_url)
 
     command.downgrade(cfg, "002")
 
     tenant_id = uuid4()
     dataset_id = uuid4()
-    snapshot_id: dict[str, UUID] = {}
 
-    async def _seed_clean_row() -> None:
-        engine = create_async_engine(database_url, poolclass=NullPool)
-        factory = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
-        try:
-            async with factory() as session:
-                await repo.upsert_dataset(session, tenant_id=tenant_id, dataset_id=dataset_id)
-                snap = await repo.create_snapshot(
-                    session,
-                    tenant_id=tenant_id,
-                    dataset_id=dataset_id,
-                    object_key=f"{tenant_id}/snapshots/{dataset_id}/clean.csv",
-                    content_hash="e" * 64,
-                    size_bytes=10,
-                    row_count=1,
-                    content_type="text/csv",
-                    format_options={"delim": ";"},
-                )
-                await session.commit()
-                snapshot_id["value"] = snap.id
-        finally:
-            await engine.dispose()
+    async def _seed_clean_row() -> UUID:
+        async with private_session(database_url) as session:
+            await repo.upsert_dataset(session, tenant_id=tenant_id, dataset_id=dataset_id)
+            snap = await repo.create_snapshot(
+                session,
+                tenant_id=tenant_id,
+                dataset_id=dataset_id,
+                object_key=f"{tenant_id}/snapshots/{dataset_id}/clean.csv",
+                content_hash="e" * 64,
+                size_bytes=10,
+                row_count=1,
+                content_type="text/csv",
+                format_options={"delim": ";"},
+            )
+            await session.commit()
+            return snap.id
 
-    asyncio.run(_seed_clean_row())
+    snapshot_id = asyncio.run(_seed_clean_row())
 
     command.upgrade(cfg, "head")
 
-    async def _read_back() -> dict:
-        engine = create_async_engine(database_url, poolclass=NullPool)
-        factory = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
-        try:
-            async with factory() as session:
-                refreshed = await repo.get_snapshot(
-                    session, tenant_id=tenant_id, snapshot_id=snapshot_id["value"],
-                )
-                assert refreshed is not None
-                return refreshed.format_options
-        finally:
-            await engine.dispose()
-
-    assert asyncio.run(_read_back()) == {"delim": ";"}
+    assert asyncio.run(_read_format_options(database_url, tenant_id, snapshot_id)) == {"delim": ";"}

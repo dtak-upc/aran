@@ -16,6 +16,14 @@ export declare const SPEC_IDS: readonly [
   'v37',
   'ui1',
   't1',
+  'q1',
+  'q2',
+  'q3',
+  'q4',
+  'q5',
+  'pb1',
 ];
+
+export declare const SECOND_PEOPLE: readonly ['pb1'];
 
 export declare const SPEC_PASSWORD: 'e2e';

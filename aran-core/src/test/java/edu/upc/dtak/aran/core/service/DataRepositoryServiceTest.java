@@ -5,11 +5,13 @@ import edu.upc.dtak.aran.core.fake.InMemoryDataRepositoryRepository;
 import edu.upc.dtak.aran.core.identity.AuthenticatedUser;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import edu.upc.dtak.aran.core.identity.ProjectAccess;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -33,6 +35,24 @@ class DataRepositoryServiceTest {
     @Mock
     private IntegrationModelService integrationModels;
 
+    /** Answers every relational test it is handed, and remembers which; the JDBC is not this class's. */
+    private final List<RelationalDatabaseRepository> tested = new ArrayList<>();
+    private final RelationalConnectionTester tester = repository -> {
+        tested.add(repository);
+        return DataRepositoryService.ConnectionTestResult.ok("Connected (stub).");
+    };
+
+    /**
+     * Answers as {@link #probeAnswer} says, and remembers what it was asked; the HTTP client is not
+     * this class's ({@code HttpEndpointProbeTest} in aran-application holds its cases).
+     */
+    private final List<java.net.URI> probed = new ArrayList<>();
+    private EndpointProbe probeAnswer = endpoint -> 200;
+    private final EndpointProbe probe = endpoint -> {
+        probed.add(endpoint);
+        return probeAnswer.get(endpoint);
+    };
+
     private DataRepositoryService service;
 
     private static final UUID TENANT_ID = UUID.fromString("11111111-0000-0000-0000-000000000001");
@@ -47,12 +67,46 @@ class DataRepositoryServiceTest {
         // tap extractor: the T6 kind is off, which is the default and has nothing to do with any
         // behaviour in this class.
         service = new DataRepositoryService(repositoryStore, projectService, driverDownloader,
-                datasetRepository, integrationModels, false,
-                edu.upc.dtak.aran.core.source.SingerTapCatalog.empty(), java.util.Optional.empty());
+                tester, probe, datasetRepository, integrationModels, new edu.upc.dtak.aran.core.net.OutboundAddressGuard(false),
+                edu.upc.dtak.aran.core.source.SingerTapCatalog.empty(), java.util.Optional.empty(),
+                java.util.Optional.empty(), java.util.Optional.empty());
     }
 
     private AuthenticatedUser caller() {
         return new AuthenticatedUser(CALLER_ID, "caller-subject", TENANT_ID, TenantRole.OWNER);
+    }
+
+    private RelationalDatabaseRepository onEngine(UUID id, String engine) {
+        return new RelationalDatabaseRepository(
+                id, PROJECT_ID, TENANT_ID, "My DB", "Description",
+                engine, "localhost", 5432, "aran", "postgres", "secret", "public", false);
+    }
+
+    @Test
+    @DisplayName("an engine that is not offered cannot be registered: a 400 that says so")
+    void create_refuses_an_engine_that_is_not_offered() {
+        AuthenticatedUser caller = caller();
+        when(projectService.requireEditable(caller, PROJECT_ID)).thenReturn(mock(Project.class));
+
+        assertThatThrownBy(() -> service.createRepository(caller, PROJECT_ID, onEngine(UUID.randomUUID(), "HBASE")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("HBase (Phoenix)")
+                .hasMessageContaining("not available in this release");
+        assertThat(repositoryStore.findAllByProject(
+                new edu.upc.dtak.aran.core.tenant.TenantContext(TENANT_ID.toString()), PROJECT_ID)).isEmpty();
+    }
+
+    @Test
+    @DisplayName("an update cannot move a repository onto an engine that is not offered")
+    void update_refuses_an_engine_that_is_not_offered() {
+        AuthenticatedUser caller = caller();
+        UUID id = UUID.randomUUID();
+        repositoryStore.save(new edu.upc.dtak.aran.core.tenant.TenantContext(TENANT_ID.toString()),
+                onEngine(id, "POSTGRESQL"));
+
+        assertThatThrownBy(() -> service.updateRepository(caller, PROJECT_ID, onEngine(id, "hbase")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("not available in this release");
     }
 
     @Test
@@ -60,7 +114,7 @@ class DataRepositoryServiceTest {
     void list_repositories_success() {
         AuthenticatedUser caller = caller();
         // Mock projectService to verify project access is checked
-        when(projectService.getVisibleProject(caller, PROJECT_ID)).thenReturn(mock(Project.class));
+        when(projectService.requireReadable(caller, PROJECT_ID)).thenReturn(mock(Project.class));
 
         UUID repoId = UUID.randomUUID();
         RelationalDatabaseRepository repo = new RelationalDatabaseRepository(
@@ -73,14 +127,37 @@ class DataRepositoryServiceTest {
 
         assertThat(result).hasSize(1);
         assertThat(result.get(0).id()).isEqualTo(repoId);
-        verify(projectService).getVisibleProject(caller, PROJECT_ID);
+        verify(projectService).requireReadable(caller, PROJECT_ID);
     }
 
     @Test
-    @DisplayName("getRepository throws AccessDeniedException if repository project does not match context")
+    @DisplayName("listVisibleRepositories lists every visible project's repositories, in the project list's order, and no other project's (J8-F2)")
+    void list_visible_repositories_in_project_order() {
+        AuthenticatedUser caller = caller();
+        UUID second = UUID.randomUUID();
+        UUID hidden = UUID.randomUUID();
+        java.time.Instant now = java.time.Instant.now();
+        when(projectService.listReadableProjects(caller)).thenReturn(List.of(
+                new ProjectService.ReadableProject(new Project(PROJECT_ID, TENANT_ID, "first", "", CALLER_ID, now),
+                        ProjectAccess.EffectiveRole.EDITOR),
+                new ProjectService.ReadableProject(new Project(second, TENANT_ID, "second", "", CALLER_ID, now),
+                        ProjectAccess.EffectiveRole.EDITOR)));
+        edu.upc.dtak.aran.core.tenant.TenantContext tenant =
+                new edu.upc.dtak.aran.core.tenant.TenantContext(TENANT_ID.toString());
+        repositoryStore.save(tenant, new FileSystemRepository(UUID.randomUUID(), second, TENANT_ID, "b", ""));
+        repositoryStore.save(tenant, new FileSystemRepository(UUID.randomUUID(), hidden, TENANT_ID, "not mine", ""));
+        repositoryStore.save(tenant, new FileSystemRepository(UUID.randomUUID(), PROJECT_ID, TENANT_ID, "a", ""));
+
+        assertThat(service.listVisibleRepositories(caller))
+                .extracting(DataRepository::name)
+                .containsExactly("a", "b");
+    }
+
+    @Test
+    @DisplayName("getRepository answers not found, in the words of an unknown id, for a repository of another project")
     void get_repository_project_mismatch() {
         AuthenticatedUser caller = caller();
-        when(projectService.getVisibleProject(caller, PROJECT_ID)).thenReturn(mock(Project.class));
+        when(projectService.requireReadable(caller, PROJECT_ID)).thenReturn(mock(Project.class));
 
         UUID repoId = UUID.randomUUID();
         UUID otherProjectId = UUID.randomUUID();
@@ -90,16 +167,17 @@ class DataRepositoryServiceTest {
         );
         repositoryStore.save(new edu.upc.dtak.aran.core.tenant.TenantContext(TENANT_ID.toString()), repo);
 
-        assertThatThrownBy(() -> service.getRepository(caller, PROJECT_ID, repoId))
-                .isInstanceOf(AccessDeniedException.class)
-                .hasMessageContaining("does not belong to project");
+        // The words of an id that names nothing: a second sentence would confirm it exists.
+        assertThatThrownBy(() -> service.getRepository(caller, PROJECT_ID, repoId, ProjectAccess.Need.READ))
+                .isInstanceOf(ResourceNotFoundException.class)
+                .hasMessage("Repository not found: " + repoId);
     }
 
     @Test
     @DisplayName("createRepository saves repository successfully after validations")
     void create_repository_success() {
         AuthenticatedUser caller = caller();
-        when(projectService.getVisibleProject(caller, PROJECT_ID)).thenReturn(mock(Project.class));
+        when(projectService.requireEditable(caller, PROJECT_ID)).thenReturn(mock(Project.class));
 
         UUID repoId = UUID.randomUUID();
         RelationalDatabaseRepository repo = new RelationalDatabaseRepository(
@@ -122,7 +200,7 @@ class DataRepositoryServiceTest {
     @DisplayName("an object store with no endpoint is stored unscreened — the provider default is public (F-S1-1)")
     void create_object_storage_without_endpoint() {
         AuthenticatedUser caller = caller();
-        when(projectService.getVisibleProject(caller, PROJECT_ID)).thenReturn(mock(Project.class));
+        when(projectService.requireEditable(caller, PROJECT_ID)).thenReturn(mock(Project.class));
 
         // A blank endpoint means the provider's own public URL (s3.amazonaws.com for S3): there is
         // no caller-chosen host to screen, and screening "" would refuse every AWS repository.
@@ -137,7 +215,7 @@ class DataRepositoryServiceTest {
     @DisplayName("createRepository throws IllegalArgumentException if project ID mismatches")
     void create_repository_project_mismatch() {
         AuthenticatedUser caller = caller();
-        when(projectService.getVisibleProject(caller, PROJECT_ID)).thenReturn(mock(Project.class));
+        when(projectService.requireEditable(caller, PROJECT_ID)).thenReturn(mock(Project.class));
 
         UUID repoId = UUID.randomUUID();
         UUID otherProjectId = UUID.randomUUID();
@@ -155,7 +233,7 @@ class DataRepositoryServiceTest {
     @DisplayName("deleteRepository removes the repository successfully")
     void delete_repository_success() {
         AuthenticatedUser caller = caller();
-        when(projectService.getVisibleProject(caller, PROJECT_ID)).thenReturn(mock(Project.class));
+        when(projectService.requireEditable(caller, PROJECT_ID)).thenReturn(mock(Project.class));
 
         UUID repoId = UUID.randomUUID();
         RelationalDatabaseRepository repo = new RelationalDatabaseRepository(
@@ -176,7 +254,7 @@ class DataRepositoryServiceTest {
     @DisplayName("a file-system connection test probes nothing and says the kind holds uploads (D1)")
     void test_connection_file_system_is_upload_only() {
         AuthenticatedUser caller = caller();
-        when(projectService.getVisibleProject(caller, PROJECT_ID)).thenReturn(mock(Project.class));
+        when(projectService.requireEditable(caller, PROJECT_ID)).thenReturn(mock(Project.class));
 
         FileSystemRepository fsRepo = new FileSystemRepository(
                 UUID.randomUUID(), PROJECT_ID, TENANT_ID, "FS Repo", "Desc");
@@ -190,7 +268,7 @@ class DataRepositoryServiceTest {
     @DisplayName("previewDataset throws IllegalArgumentException on invalid dataset name (SQL injection attempt)")
     void preview_dataset_invalid_name_throws_IllegalArgumentException() throws Exception {
         AuthenticatedUser caller = caller();
-        when(projectService.getVisibleProject(caller, PROJECT_ID)).thenReturn(mock(Project.class));
+        when(projectService.requireReadable(caller, PROJECT_ID)).thenReturn(mock(Project.class));
         // The gate is membership of what the repository actually exposes, not a name pattern
         // (S2-7), so the refusal now needs a catalog to check against. DuckDB stands in for the
         // source: it has real schemas and real metadata, which a stubbed ResultSet would not.
@@ -214,9 +292,15 @@ class DataRepositoryServiceTest {
      * membership check to have something to refuse against.
      */
     private static java.sql.Driver duckDbStandingInForTheSource() {
+        return duckDbStandingInForTheSource(new ArrayList<>());
+    }
+
+    /** As above, and records the driver properties of every connection it opens. */
+    private static java.sql.Driver duckDbStandingInForTheSource(List<java.util.Properties> seen) {
         return new java.sql.Driver() {
             @Override public java.sql.Connection connect(String url, java.util.Properties info)
                     throws java.sql.SQLException {
+                seen.add(info);
                 java.sql.Connection conn = java.sql.DriverManager.getConnection("jdbc:duckdb:");
                 try (java.sql.Statement s = conn.createStatement()) {
                     s.execute("CREATE SCHEMA public");
@@ -238,6 +322,32 @@ class DataRepositoryServiceTest {
         };
     }
 
+    @Test
+    @DisplayName("the table list and the preview each bound the connect and the socket")
+    void jdbc_probes_are_bounded() throws Exception {
+        AuthenticatedUser caller = caller();
+        when(projectService.requireReadable(caller, PROJECT_ID)).thenReturn(mock(Project.class));
+        List<java.util.Properties> seen = new ArrayList<>();
+        when(driverDownloader.loadDriver("POSTGRESQL")).thenReturn(duckDbStandingInForTheSource(seen));
+
+        UUID repoId = UUID.randomUUID();
+        RelationalDatabaseRepository repo = new RelationalDatabaseRepository(
+                repoId, PROJECT_ID, TENANT_ID, "My DB", "Description",
+                "POSTGRESQL", "localhost", 5432, "aran", "postgres", "secret", "public", false
+        );
+        repositoryStore.save(new edu.upc.dtak.aran.core.tenant.TenantContext(TENANT_ID.toString()), repo);
+
+        assertThat(service.listAvailableDatasets(caller, PROJECT_ID, repoId, ProjectAccess.Need.READ)).contains("users");
+        service.previewDataset(caller, PROJECT_ID, repoId, "users");
+
+        // PgJDBC reads both in seconds; without the socket bound a server that accepts and never
+        // speaks holds the request for ever.
+        assertThat(seen).hasSize(2).allSatisfy(props -> assertThat(props)
+                .containsEntry("user", "postgres")
+                .containsEntry("connectTimeout", "10")
+                .containsEntry("socketTimeout", "60"));
+    }
+
     // -------------------------------------------------------------------------
     //  testConnection — non-JDBC probes
     // -------------------------------------------------------------------------
@@ -246,7 +356,7 @@ class DataRepositoryServiceTest {
     @DisplayName("testConnection returns false for ObjectStorage with no endpoint and unknown provider")
     void test_connection_object_storage_unknown_provider_returns_false() {
         AuthenticatedUser caller = caller();
-        when(projectService.getVisibleProject(caller, PROJECT_ID)).thenReturn(mock(Project.class));
+        when(projectService.requireEditable(caller, PROJECT_ID)).thenReturn(mock(Project.class));
 
         // Provider "CUSTOM" has no default endpoint → cannot probe → false
         ObjectStorageRepository osRepo = new ObjectStorageRepository(
@@ -269,7 +379,7 @@ class DataRepositoryServiceTest {
     @DisplayName("testConnection refuses the cloud metadata endpoint before opening a socket")
     void test_connection_refuses_metadata_endpoint() {
         AuthenticatedUser caller = caller();
-        when(projectService.getVisibleProject(caller, PROJECT_ID)).thenReturn(mock(Project.class));
+        when(projectService.requireEditable(caller, PROJECT_ID)).thenReturn(mock(Project.class));
 
         IcebergRestRepository metadataProbe = new IcebergRestRepository(
                 UUID.randomUUID(), PROJECT_ID, TENANT_ID, "Catalog", "Desc",
@@ -279,14 +389,86 @@ class DataRepositoryServiceTest {
 
         var result = service.testConnection(caller, PROJECT_ID, metadataProbe);
         assertThat(result.success()).isFalse();
-        assertThat(result.message()).isEqualTo("Target host is not permitted");
+        assertThat(result.cause()).isEqualTo(edu.upc.dtak.aran.core.domain.ConnectionCause.TARGET_REFUSED);
+        assertThat(result.fields()).containsExactly("catalogUri");
+        assertThat(result.message()).endsWith("Check the Catalog URI.");
+    }
+
+    private ObjectStorageRepository customEndpoint(String endpoint) {
+        return new ObjectStorageRepository(UUID.randomUUID(), PROJECT_ID, TENANT_ID, "Store", "Desc",
+                "CUSTOM", endpoint, "b", "ak", "sk", "us-east-1");
+    }
+
+    private static EndpointProbe noAnswer(Throwable clientFailure, boolean timedOut) {
+        return endpoint -> {
+            throw new EndpointProbe.NoAnswerException(clientFailure, timedOut);
+        };
+    }
+
+    @Test
+    @DisplayName("an object-storage endpoint that answers is reachable, and the sentence says what was not checked")
+    void objectStorageAnswerIsReachable() {
+        AuthenticatedUser caller = caller();
+        when(projectService.requireEditable(caller, PROJECT_ID)).thenReturn(mock(Project.class));
+        probeAnswer = endpoint -> 403;
+
+        var result = service.testConnection(caller, PROJECT_ID, customEndpoint("http://127.0.0.1:9000"));
+
+        assertThat(result.success()).isTrue();
+        assertThat(result.message()).isEqualTo("The endpoint answered (HTTP 403)."
+                + " Aran did not check the keys, the bucket or the region.");
+        assertThat(probed).containsExactly(java.net.URI.create("http://127.0.0.1:9000"));
+    }
+
+    @Test
+    @DisplayName("an object-storage probe counts a redirect as reachable and says it was not followed")
+    void object_storage_probe_does_not_follow_redirects() {
+        AuthenticatedUser caller = caller();
+        when(projectService.requireEditable(caller, PROJECT_ID)).thenReturn(mock(Project.class));
+        // The bare AWS S3 default answers 307 to its marketing page.
+        probeAnswer = endpoint -> 307;
+
+        var result = service.testConnection(caller, PROJECT_ID, customEndpoint("http://127.0.0.1:9000"));
+
+        assertThat(result.success()).isTrue();
+        assertThat(result.message()).isEqualTo("The endpoint answered (HTTP 307, a redirect, which"
+                + " Aran does not follow). Aran did not check the keys, the bucket or the region.");
+    }
+
+    @Test
+    @DisplayName("a 304 is an answer, not a redirect")
+    void objectStorageNotModifiedIsNotARedirect() {
+        AuthenticatedUser caller = caller();
+        when(projectService.requireEditable(caller, PROJECT_ID)).thenReturn(mock(Project.class));
+        probeAnswer = endpoint -> 304;
+
+        var result = service.testConnection(caller, PROJECT_ID, customEndpoint("http://127.0.0.1:9000"));
+
+        assertThat(result.message()).startsWith("The endpoint answered (HTTP 304).");
+    }
+
+    @Test
+    @DisplayName("an object-storage probe at a non-HTTP service does not return what the service sent")
+    void object_storage_probe_does_not_echo_a_banner() {
+        AuthenticatedUser caller = caller();
+        when(projectService.requireEditable(caller, PROJECT_ID)).thenReturn(mock(Project.class));
+        probeAnswer = noAnswer(new java.io.IOException(
+                "Invalid status line: \"SSH-2.0-OpenSSH_9.6 internal-build-banner\""), false);
+
+        var result = service.testConnection(caller, PROJECT_ID, customEndpoint("http://127.0.0.1:2222"));
+
+        assertThat(result.success()).isFalse();
+        assertThat(result.message() + " " + result.details())
+                .doesNotContain("internal-build-banner").doesNotContain("SSH-2.0");
+        assertThat(result.details())
+                .isEqualTo("IOException (no usable HTTP answer; Aran logs the detail at DEBUG level).");
     }
 
     @Test
     @DisplayName("the screen covers every socket-opening repository type, not just HTTP")
     void test_connection_screen_covers_all_transports() {
         AuthenticatedUser caller = caller();
-        when(projectService.getVisibleProject(caller, PROJECT_ID)).thenReturn(mock(Project.class));
+        when(projectService.requireEditable(caller, PROJECT_ID)).thenReturn(mock(Project.class));
 
         RelationalDatabaseRepository jdbc = new RelationalDatabaseRepository(
                 UUID.randomUUID(), PROJECT_ID, TENANT_ID, "PG", "Desc",
@@ -297,20 +479,133 @@ class DataRepositoryServiceTest {
                 "CUSTOM", "http://169.254.169.254", "b", "ak", "sk", "us-east-1"
         );
 
-        assertThat(service.testConnection(caller, PROJECT_ID, jdbc).message())
-                .isEqualTo("Target host is not permitted");
-        assertThat(service.testConnection(caller, PROJECT_ID, os).message())
-                .isEqualTo("Target host is not permitted");
+        var refusedJdbc = service.testConnection(caller, PROJECT_ID, jdbc);
+        assertThat(refusedJdbc.cause()).isEqualTo(edu.upc.dtak.aran.core.domain.ConnectionCause.TARGET_REFUSED);
+        assertThat(refusedJdbc.fields()).containsExactly("host");
+        var refusedOs = service.testConnection(caller, PROJECT_ID, os);
+        assertThat(refusedOs.cause()).isEqualTo(edu.upc.dtak.aran.core.domain.ConnectionCause.TARGET_REFUSED);
+        assertThat(refusedOs.fields()).containsExactly("endpoint");
+        assertThat(refusedOs.message()).endsWith("Check the Custom Endpoint.");
+        assertThat(tested).as("relational tests that reached the tester").isEmpty();
+        assertThat(probed).as("endpoints the object-storage probe dialled").isEmpty();
+    }
+
+    @Test
+    @DisplayName("a relational repository that passes the screen is tested by the relational tester, whose answer is the result")
+    void relationalTestIsTheTestersAnswer() {
+        AuthenticatedUser caller = caller();
+        when(projectService.requireEditable(caller, PROJECT_ID)).thenReturn(mock(Project.class));
+        RelationalDatabaseRepository pg = onEngine(UUID.randomUUID(), "POSTGRESQL");
+
+        var result = service.testConnection(caller, PROJECT_ID, pg);
+
+        assertThat(result.success()).isTrue();
+        assertThat(result.message()).isEqualTo("Connected (stub).");
+        assertThat(tested).containsExactly(pg);
+    }
+
+    @Test
+    @DisplayName("a host name that does not resolve is named as such, on the Host field, not as a refusal")
+    void unresolvedHostIsNotARefusal() {
+        AuthenticatedUser caller = caller();
+        when(projectService.requireEditable(caller, PROJECT_ID)).thenReturn(mock(Project.class));
+        RelationalDatabaseRepository typo = new RelationalDatabaseRepository(
+                UUID.randomUUID(), PROJECT_ID, TENANT_ID, "PG", "Desc",
+                "POSTGRESQL", "no-such-host.invalid", 5432, "db", "u", "p", "public", false);
+
+        var result = service.testConnection(caller, PROJECT_ID, typo);
+
+        assertThat(result.cause()).isEqualTo(edu.upc.dtak.aran.core.domain.ConnectionCause.HOST_NOT_FOUND);
+        assertThat(result.fields()).containsExactly("host");
+        assertThat(result.message()).isEqualTo(
+                "The host name 'no-such-host.invalid' does not resolve from the Aran server. Check the Host.");
+    }
+
+    @Test
+    @DisplayName("the probe's timed-out flag is what makes a silent object-storage endpoint a timeout on the Custom Endpoint")
+    void objectStorageTimedOutFlagIsPassedOn() {
+        AuthenticatedUser caller = caller();
+        when(projectService.requireEditable(caller, PROJECT_ID)).thenReturn(mock(Project.class));
+        // A bare IOException: nothing but the flag says the client gave up on its deadline.
+        probeAnswer = noAnswer(new java.io.IOException("request timed out"), true);
+
+        var result = service.testConnection(caller, PROJECT_ID, customEndpoint("http://127.0.0.1:9000"));
+
+        assertThat(result.cause()).isEqualTo(ConnectionCause.TIMED_OUT);
+        assertThat(result.fields()).containsExactly("endpoint");
+        assertThat(result.message()).isEqualTo("127.0.0.1 did not answer in time. Check the Custom"
+                + " Endpoint; a firewall may be dropping the connection.");
+    }
+
+    @Test
+    @DisplayName("each failure of the client is classified on the Custom Endpoint from the client's own exception")
+    void objectStorageFailureCauses() {
+        AuthenticatedUser caller = caller();
+        when(projectService.requireEditable(caller, PROJECT_ID)).thenReturn(mock(Project.class));
+        record Case(Throwable failure, ConnectionCause cause, List<String> fields, String details) {}
+        String rest = " (no usable HTTP answer; Aran logs the detail at DEBUG level).";
+        List<Case> cases = List.of(
+                new Case(new java.net.ConnectException("Connection refused"),
+                        ConnectionCause.CONNECTION_REFUSED, List.of("endpoint"), "ConnectException" + rest),
+                new Case(new java.net.UnknownHostException("store.invalid"),
+                        ConnectionCause.HOST_NOT_FOUND, List.of("endpoint"), "UnknownHostException" + rest),
+                new Case(new javax.net.ssl.SSLHandshakeException("PKIX path building failed"),
+                        ConnectionCause.TLS, List.of("endpoint"), "SSLHandshakeException" + rest),
+                new Case(new java.io.IOException("something else"),
+                        ConnectionCause.UNKNOWN, List.of(), "IOException" + rest),
+                new Case(new InterruptedException(),
+                        ConnectionCause.UNKNOWN, List.of(), "InterruptedException" + rest));
+        for (Case c : cases) {
+            probeAnswer = noAnswer(c.failure(), false);
+
+            var result = service.testConnection(caller, PROJECT_ID, customEndpoint("http://127.0.0.1:9000"));
+
+            assertThat(result.success()).as(c.details()).isFalse();
+            assertThat(result.cause()).as(c.details()).isEqualTo(c.cause());
+            assertThat(result.fields()).as(c.details()).isEqualTo(c.fields());
+            assertThat(result.details()).isEqualTo(c.details());
+        }
+    }
+
+    @Test
+    @DisplayName("a provider's default endpoint is probed when none is typed, and a failure names the default, not the blank field")
+    void objectStorageDefaultEndpoint() {
+        AuthenticatedUser caller = caller();
+        when(projectService.requireEditable(caller, PROJECT_ID)).thenReturn(mock(Project.class));
+        probeAnswer = noAnswer(new java.net.ConnectException("Connection refused"), false);
+        ObjectStorageRepository s3 = new ObjectStorageRepository(UUID.randomUUID(), PROJECT_ID, TENANT_ID,
+                "Store", "Desc", "S3", "", "b", "ak", "sk", "us-east-1");
+
+        var result = service.testConnection(caller, PROJECT_ID, s3);
+
+        assertThat(probed).containsExactly(java.net.URI.create("https://s3.amazonaws.com"));
+        assertThat(result.fields()).isEmpty();
+        assertThat(result.message()).contains("s3.amazonaws.com");
+    }
+
+    @Test
+    @DisplayName("an error the client throws unchecked, for an address it cannot use, is not turned into an answer")
+    void objectStorageUncheckedClientErrorPropagates() {
+        AuthenticatedUser caller = caller();
+        when(projectService.requireEditable(caller, PROJECT_ID)).thenReturn(mock(Project.class));
+        probeAnswer = endpoint -> {
+            throw new IllegalArgumentException("unsupported URI " + endpoint);
+        };
+
+        assertThatThrownBy(() -> service.testConnection(caller, PROJECT_ID,
+                customEndpoint("http://127.0.0.1:9000")))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
     @DisplayName("the screen does not break the on-prem case: a private host still gets probed")
     void test_connection_still_probes_private_hosts() {
         AuthenticatedUser caller = caller();
-        when(projectService.getVisibleProject(caller, PROJECT_ID)).thenReturn(mock(Project.class));
+        when(projectService.requireEditable(caller, PROJECT_ID)).thenReturn(mock(Project.class));
+        probeAnswer = noAnswer(new java.net.ConnectException("Connection refused"), false);
 
-        // Loopback port 1 refuses instantly. The point is the *reason* it failed: it reached
-        // the probe and got a transport error, rather than being refused by the screen.
+        // The point is the *reason* it failed: it reached the probe and got a transport error,
+        // rather than being refused by the screen.
         ObjectStorageRepository onPrem = new ObjectStorageRepository(
                 UUID.randomUUID(), PROJECT_ID, TENANT_ID, "MinIO", "Desc",
                 "MINIO", "http://127.0.0.1:1", "b", "ak", "sk", "us-east-1"
@@ -318,14 +613,15 @@ class DataRepositoryServiceTest {
 
         var result = service.testConnection(caller, PROJECT_ID, onPrem);
         assertThat(result.success()).isFalse();
-        assertThat(result.message()).isNotEqualTo("Target host is not permitted");
+        assertThat(result.cause()).isEqualTo(ConnectionCause.CONNECTION_REFUSED);
+        assertThat(probed).containsExactly(java.net.URI.create("http://127.0.0.1:1"));
     }
 
     @Test
     @DisplayName("previewDataset throws PreviewFailedException for repository types that cannot be previewed")
     void preview_unsupported_repository_type_throws() {
         AuthenticatedUser caller = caller();
-        when(projectService.getVisibleProject(caller, PROJECT_ID)).thenReturn(mock(Project.class));
+        when(projectService.requireReadable(caller, PROJECT_ID)).thenReturn(mock(Project.class));
 
         UUID repoId = UUID.randomUUID();
         ObjectStorageRepository repo = new ObjectStorageRepository(
@@ -350,7 +646,7 @@ class DataRepositoryServiceTest {
     @DisplayName("registering a source at the cloud metadata endpoint is refused before it is stored (F-S1-1)")
     void create_relational_screens_metadata_host() {
         AuthenticatedUser caller = caller();
-        when(projectService.getVisibleProject(caller, PROJECT_ID)).thenReturn(mock(Project.class));
+        when(projectService.requireEditable(caller, PROJECT_ID)).thenReturn(mock(Project.class));
         var repo = new RelationalDatabaseRepository(UUID.randomUUID(), PROJECT_ID, TENANT_ID,
                 "PG", "", "POSTGRESQL", "169.254.169.254", 5432, "db", "u", "p", "public", true);
         assertThatThrownBy(() -> service.createRepository(caller, PROJECT_ID, repo))
@@ -361,7 +657,7 @@ class DataRepositoryServiceTest {
     @DisplayName("repointing a stored source at the cloud metadata endpoint is refused (F-S1-1)")
     void update_relational_screens_metadata_host() {
         AuthenticatedUser caller = caller();
-        when(projectService.getVisibleProject(caller, PROJECT_ID)).thenReturn(mock(Project.class));
+        when(projectService.requireEditable(caller, PROJECT_ID)).thenReturn(mock(Project.class));
         UUID repoId = UUID.randomUUID();
         repositoryStore.save(new edu.upc.dtak.aran.core.tenant.TenantContext(TENANT_ID.toString()),
                 new RelationalDatabaseRepository(repoId, PROJECT_ID, TENANT_ID,
@@ -376,7 +672,7 @@ class DataRepositoryServiceTest {
     @DisplayName("a masked relational credential cannot be redirected to a new host (F-CRED-5)")
     void update_relational_masked_credential_cannot_change_host() {
         AuthenticatedUser caller = caller();
-        when(projectService.getVisibleProject(caller, PROJECT_ID)).thenReturn(mock(Project.class));
+        when(projectService.requireEditable(caller, PROJECT_ID)).thenReturn(mock(Project.class));
 
         UUID repoId = UUID.randomUUID();
         var stored = new RelationalDatabaseRepository(repoId, PROJECT_ID, TENANT_ID,
@@ -397,7 +693,7 @@ class DataRepositoryServiceTest {
     @DisplayName("a masked relational credential still allows an in-place edit (rename), same host")
     void update_relational_masked_credential_rename_is_allowed() {
         AuthenticatedUser caller = caller();
-        when(projectService.getVisibleProject(caller, PROJECT_ID)).thenReturn(mock(Project.class));
+        when(projectService.requireEditable(caller, PROJECT_ID)).thenReturn(mock(Project.class));
 
         UUID repoId = UUID.randomUUID();
         var stored = new RelationalDatabaseRepository(repoId, PROJECT_ID, TENANT_ID,
@@ -418,7 +714,7 @@ class DataRepositoryServiceTest {
     @DisplayName("changing the host is allowed when the credential is re-entered")
     void update_relational_new_credential_may_change_host() {
         AuthenticatedUser caller = caller();
-        when(projectService.getVisibleProject(caller, PROJECT_ID)).thenReturn(mock(Project.class));
+        when(projectService.requireEditable(caller, PROJECT_ID)).thenReturn(mock(Project.class));
 
         UUID repoId = UUID.randomUUID();
         var stored = new RelationalDatabaseRepository(repoId, PROJECT_ID, TENANT_ID,
@@ -439,7 +735,7 @@ class DataRepositoryServiceTest {
     @DisplayName("a masked object-storage secret cannot be redirected to a new endpoint (F-CRED-5)")
     void update_object_storage_masked_secret_cannot_change_endpoint() {
         AuthenticatedUser caller = caller();
-        when(projectService.getVisibleProject(caller, PROJECT_ID)).thenReturn(mock(Project.class));
+        when(projectService.requireEditable(caller, PROJECT_ID)).thenReturn(mock(Project.class));
         UUID repoId = UUID.randomUUID();
         repositoryStore.save(new edu.upc.dtak.aran.core.tenant.TenantContext(TENANT_ID.toString()),
                 new ObjectStorageRepository(repoId, PROJECT_ID, TENANT_ID, "S3", "d",
@@ -461,7 +757,7 @@ class DataRepositoryServiceTest {
     @DisplayName("a file-system repository offers nothing to scan and previews no file, whatever the name")
     void file_system_reads_no_server_file() throws Exception {
         AuthenticatedUser caller = caller();
-        when(projectService.getVisibleProject(caller, PROJECT_ID)).thenReturn(mock(Project.class));
+        when(projectService.requireReadable(caller, PROJECT_ID)).thenReturn(mock(Project.class));
 
         // A real, readable CSV: if a read path ever came back for this kind, this is a file it
         // could reach — by absolute path, or relative to the working directory.
@@ -471,7 +767,7 @@ class DataRepositoryServiceTest {
         repositoryStore.save(new edu.upc.dtak.aran.core.tenant.TenantContext(TENANT_ID.toString()),
                 new FileSystemRepository(repoId, PROJECT_ID, TENANT_ID, "files", ""));
 
-        assertThat(service.listAvailableDatasets(caller, PROJECT_ID, repoId)).isEmpty();
+        assertThat(service.listAvailableDatasets(caller, PROJECT_ID, repoId, ProjectAccess.Need.READ)).isEmpty();
         for (String name : List.of(csv.toString(), "data.csv", "/etc/passwd", "../../etc/passwd")) {
             assertThatThrownBy(() -> service.previewDataset(caller, PROJECT_ID, repoId, name))
                     .as(name)
@@ -490,14 +786,14 @@ class DataRepositoryServiceTest {
     @DisplayName("scanning a repository at the metadata endpoint is refused before any socket opens")
     void scan_refuses_metadata_endpoint() {
         AuthenticatedUser caller = caller();
-        when(projectService.getVisibleProject(caller, PROJECT_ID)).thenReturn(mock(Project.class));
+        when(projectService.requireReadable(caller, PROJECT_ID)).thenReturn(mock(Project.class));
 
         UUID repoId = UUID.randomUUID();
         repositoryStore.save(new edu.upc.dtak.aran.core.tenant.TenantContext(TENANT_ID.toString()),
                 new RelationalDatabaseRepository(repoId, PROJECT_ID, TENANT_ID, "Probe", "Desc",
                         "POSTGRESQL", "169.254.169.254", 5432, "aran", "u", "p", "public", false));
 
-        assertThatThrownBy(() -> service.listAvailableDatasets(caller, PROJECT_ID, repoId))
+        assertThatThrownBy(() -> service.listAvailableDatasets(caller, PROJECT_ID, repoId, ProjectAccess.Need.READ))
                 .isInstanceOf(edu.upc.dtak.aran.core.net.OutboundAddressGuard.BlockedHostException.class);
         verifyNoInteractions(driverDownloader);
     }
@@ -506,7 +802,7 @@ class DataRepositoryServiceTest {
     @DisplayName("previewing a repository at the metadata endpoint is refused before any socket opens")
     void preview_refuses_metadata_endpoint() {
         AuthenticatedUser caller = caller();
-        when(projectService.getVisibleProject(caller, PROJECT_ID)).thenReturn(mock(Project.class));
+        when(projectService.requireReadable(caller, PROJECT_ID)).thenReturn(mock(Project.class));
 
         UUID repoId = UUID.randomUUID();
         repositoryStore.save(new edu.upc.dtak.aran.core.tenant.TenantContext(TENANT_ID.toString()),
@@ -519,10 +815,22 @@ class DataRepositoryServiceTest {
     }
 
     @Test
+    @DisplayName("the import URI the lake dials is not built for a stored host that now resolves to the metadata endpoint")
+    void lakeImportUriScreensTheStoredHost() {
+        RelationalDatabaseRepository stored = new RelationalDatabaseRepository(UUID.randomUUID(),
+                PROJECT_ID, TENANT_ID, "Probe", "Desc",
+                "POSTGRESQL", "169.254.169.254", 5432, "aran", "u", "p", "public", false);
+
+        assertThatThrownBy(() -> service.buildPostgresConnectionUri(stored))
+                .isInstanceOf(edu.upc.dtak.aran.core.net.OutboundAddressGuard.BlockedHostException.class)
+                .hasMessageContaining("link-local");
+    }
+
+    @Test
     @DisplayName("deleteRepository detaches every dataset from the integration model before the cascade (T1.8)")
     void deleteRepositoryDetachesEveryDatasetFirst() {
         AuthenticatedUser caller = caller();
-        when(projectService.getVisibleProject(caller, PROJECT_ID)).thenReturn(mock(Project.class));
+        when(projectService.requireEditable(caller, PROJECT_ID)).thenReturn(mock(Project.class));
 
         UUID repoId = UUID.randomUUID();
         repositoryStore.save(new edu.upc.dtak.aran.core.tenant.TenantContext(TENANT_ID.toString()),

@@ -2,26 +2,29 @@ package edu.upc.dtak.aran.operators.bootstrapping;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import edu.upc.dtak.aran.core.domain.NxVocab;
 import edu.upc.dtak.aran.core.domain.drift.SchemaFingerprint;
 import edu.upc.dtak.aran.core.domain.drift.SourceGraphFingerprinter;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 /**
- * The drift fingerprinter reads the vocabulary this module writes, but lives in {@code aran-core}
- * — which must not depend on an operator module, so it holds its own copy of the namespace.
+ * The drift fingerprinter reads the vocabulary this module writes, but lives in {@code aran-core},
+ * which must not depend on an operator module; both take the namespace from {@code NxVocab}.
  *
- * <p>This module can see both, so it owns the check. Without it, changing {@link WrapperVocab#NS}
- * would leave the fingerprinter matching nothing: every SPARQL pattern would fail silently,
- * every fingerprint would come back empty, and drift detection would report "no changes" forever
- * — the worst possible failure for a safety feature, because it looks like success.
+ * <p>This module can see both, so it owns the check. Without it, a {@link WrapperVocab#NS} that
+ * stopped aliasing the core namespace would leave the fingerprinter matching nothing: every SPARQL
+ * pattern would fail silently, every fingerprint would come back empty, and drift detection would
+ * report "no changes" forever — the worst possible failure for a safety feature, because it looks
+ * like success.
  */
 class WrapperVocabMatchesCoreTest {
 
     @Test
-    @DisplayName("the fingerprinter's namespace copy still matches the vocabulary it reads")
+    @DisplayName("the bootstrapper and the fingerprinter share one namespace, spelled as stored graphs carry it")
     void namespacesAgree() {
-        assertThat(SourceGraphFingerprinter.NX_NS).isEqualTo(WrapperVocab.NS);
+        assertThat(WrapperVocab.NS).isEqualTo(NxVocab.NS);
+        assertThat(NxVocab.NS).isEqualTo("http://www.essi.upc.edu/DTIM/NextiaDI/");
     }
 
     @Test

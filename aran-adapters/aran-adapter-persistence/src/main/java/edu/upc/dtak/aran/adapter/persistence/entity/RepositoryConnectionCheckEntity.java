@@ -22,7 +22,7 @@ import lombok.Setter;
 @Setter
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
 @AllArgsConstructor
-public class RepositoryConnectionCheckEntity {
+public class RepositoryConnectionCheckEntity implements TenantOwned {
 
     @Id
     @Column(name = "repository_id", nullable = false, updatable = false)

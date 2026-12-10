@@ -1,11 +1,15 @@
 package edu.upc.dtak.aran.operators.joindiscovery;
 
+import edu.upc.dtak.aran.core.identity.ProjectAccess;
 import edu.upc.dtak.aran.core.util.Names;
+import edu.upc.dtak.aran.core.util.RequestTrace;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import edu.upc.dtak.aran.core.domain.ColumnProfile;
 import edu.upc.dtak.aran.core.domain.Dataset;
 import edu.upc.dtak.aran.core.domain.DatasetRepository;
+import edu.upc.dtak.aran.core.domain.FreyjaColumnProfiles;
+import edu.upc.dtak.aran.core.domain.NxVocab;
 import edu.upc.dtak.aran.core.operator.OperationSpec;
 import edu.upc.dtak.aran.core.operator.Operator;
 import edu.upc.dtak.aran.core.operator.OperatorManifest;
@@ -68,6 +72,13 @@ public final class JoinDiscoveryOperator implements Operator {
     @Override
     public String getDisplayName() {
         return "Join Discovery";
+    }
+
+    /** The alignments page's join discovery sends it. */
+    @Override
+    public java.util.Map<String, ProjectAccess.Need> publicOperations() {
+        // A change: join discovery builds the project's model.
+        return java.util.Map.of("discover", ProjectAccess.Need.CHANGE);
     }
 
     @Override
@@ -182,7 +193,7 @@ public final class JoinDiscoveryOperator implements Operator {
         Map<String, ColumnProfile> measuredB = new LinkedHashMap<>();
         for (ColumnProfile colB : dsB.columns()) {
             if (!colB.measuredOverSnapshotRows()) continue;
-            candidatesList.add(toProfileJson(colB));
+            candidatesList.add(FreyjaColumnProfiles.toWire(colB));
             measuredB.putIfAbsent(colB.columnName(), colB);
         }
         List<ColumnProfile> measuredA = new ArrayList<>();
@@ -296,7 +307,7 @@ public final class JoinDiscoveryOperator implements Operator {
                                      String method, double strictness) throws ScoringFailure {
         Map<String, Object> distanceReq = new HashMap<>();
         distanceReq.put("tenant_id", tenant.value());
-        distanceReq.put("query", toProfileJson(colA));
+        distanceReq.put("query", FreyjaColumnProfiles.toWire(colA));
         distanceReq.put("candidates", candidatesList);
         JsonNode distancesNode = callFreyja("/operators/distance", distanceReq).get("distances");
         if (distancesNode == null || !distancesNode.isArray()) {
@@ -325,8 +336,11 @@ public final class JoinDiscoveryOperator implements Operator {
     private JsonNode callFreyja(String path, Map<String, Object> body) throws ScoringFailure {
         HttpResponse<String> response;
         try {
-            HttpRequest requestHttp = withFreyjaAuth(HttpRequest.newBuilder()
-                    .uri(URI.create(freyjaUrl + path)))
+            HttpRequest.Builder builder = withFreyjaAuth(HttpRequest.newBuilder()
+                    .uri(URI.create(freyjaUrl + path)));
+            // freyja's log lines for this scoring then name the run behind them.
+            RequestTrace.correlationHeaders().forEach(builder::header);
+            HttpRequest requestHttp = builder
                     .header("Content-Type", "application/json")
                     .header("Accept", "application/json")
                     .POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(body)))
@@ -430,58 +444,18 @@ public final class JoinDiscoveryOperator implements Operator {
         return evidence;
     }
 
-    private Map<String, Object> toProfileJson(ColumnProfile cp) {
-        Map<String, Object> metrics = new HashMap<>();
-        metrics.put("cardinality", cp.cardinality());
-        metrics.put("entropy", cp.entropy());
-        metrics.put("uniqueness", cp.uniqueness());
-        metrics.put("incompleteness", cp.incompleteness());
-        metrics.put("frequency_avg", cp.frequencyAvg());
-        metrics.put("frequency_min", cp.frequencyMin());
-        metrics.put("frequency_max", cp.frequencyMax());
-        metrics.put("frequency_sd", cp.frequencySd());
-        metrics.put("frequency_iqr", cp.frequencyIqr());
-        metrics.put("val_pct_min", cp.valPctMin());
-        metrics.put("val_pct_max", cp.valPctMax());
-        metrics.put("val_pct_std", cp.valPctStd());
-        metrics.put("constancy", cp.constancy());
-        metrics.put("len_max_word", cp.lenMaxWord());
-        metrics.put("len_min_word", cp.lenMinWord());
-        metrics.put("len_avg_word", cp.lenAvgWord());
-        metrics.put("number_words", cp.numberWords());
-        metrics.put("words_cnt_max", cp.wordsCntMax());
-        metrics.put("words_cnt_min", cp.wordsCntMin());
-        metrics.put("words_cnt_avg", cp.wordsCntAvg());
-        metrics.put("words_cnt_sd", cp.wordsCntSd());
-        metrics.put("first_word", cp.firstWord());
-        metrics.put("last_word", cp.lastWord());
-        metrics.put("is_empty", cp.isEmpty() ? 1 : 0);
-        metrics.put("is_binary", cp.isBinary() ? 1 : 0);
-        metrics.put("freq_word_containment", cp.commonValues());
-        metrics.put("freq_word_soundex_containment", cp.commonValuesSoundex());
-        // What the 'exact' score estimates value overlap from: freq_word_containment is chosen by
-        // frequency, so it is no sample of the value set (freyja/profiling/value_sketch.py).
-        metrics.put("value_hash_sample", cp.valueHashSample());
-
-        Map<String, Object> root = new HashMap<>();
-        root.put("column_name", cp.columnName());
-        root.put("column_index", cp.columnIndex());
-        root.put("source_type", cp.sourceType());
-        root.put("metrics", metrics);
-        return root;
-    }
-
 
     private static String columnIri(UUID datasetId, String datasetName, String columnName) {
-        return "http://www.essi.upc.edu/DTIM/NextiaDI/source/" + datasetId + "/" + Names.iriFragment(datasetName) + "/" + Names.iriFragment(columnName);
+        return NxVocab.SOURCE_NS + datasetId + "/" + Names.iriFragment(datasetName) + "/" + Names.iriFragment(columnName);
     }
 
     /**
      * Adds the FREYJA bearer token when one is configured.
      *
-     * <p>freyja enforces this only when its own {@code FREYJA_SHARED_SECRET} is set, so an
-     * empty value here is valid and simply sends no header — that keeps a sidecar started
-     * before the secret existed working. Configure both sides together.
+     * <p>freyja refuses to start without a shared secret and authenticates every request on
+     * its router, so {@code aran.freyja.secret} must equal one of the secrets freyja is
+     * configured with. An empty value sends no header rather than {@code "Bearer "}, and freyja
+     * answers every such call with 401.
      */
     private HttpRequest.Builder withFreyjaAuth(HttpRequest.Builder builder) {
         if (freyjaSecret != null && !freyjaSecret.isBlank()) {

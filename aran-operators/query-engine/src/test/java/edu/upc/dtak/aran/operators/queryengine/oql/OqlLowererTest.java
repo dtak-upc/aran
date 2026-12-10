@@ -90,7 +90,7 @@ class OqlLowererTest {
 
         assertThat(aliased.having()).hasSize(1);
         assertThat(aliased.having().get(0).aggFn()).isEqualTo(OqlQuery.AggFn.COUNT_STAR);
-        assertThat(aliased.having().get(0).op()).isEqualTo(AliasedQuery.Op.GT);
+        assertThat(aliased.having().get(0).op()).isEqualTo(OqlQuery.Op.GT);
         assertThat(aliased.having().get(0).literal()).isEqualTo("2");
     }
 

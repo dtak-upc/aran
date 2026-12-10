@@ -2,6 +2,7 @@ package edu.upc.dtak.aran.core.service;
 
 import edu.upc.dtak.aran.core.domain.Project;
 import edu.upc.dtak.aran.core.domain.ProjectMember;
+import edu.upc.dtak.aran.core.domain.ProjectRole;
 import edu.upc.dtak.aran.core.domain.TenantRole;
 import edu.upc.dtak.aran.core.fake.InMemoryProjectRepository;
 import edu.upc.dtak.aran.core.fake.InMemoryTenantRepository;
@@ -73,7 +74,7 @@ class ProjectServiceCreateProjectTest {
     }
 
     @Test
-    @DisplayName("creator can see their own project immediately after creation")
+    @DisplayName("creator reads their own project immediately after creation, as its admin")
     void creator_sees_own_project_after_creation() {
         doNothing().when(licenseService).requireMutationsAllowed(any());
         doNothing().when(licenseService).requireWithinProjectLimit(any());
@@ -81,7 +82,8 @@ class ProjectServiceCreateProjectTest {
 
         var project = service.createProject(caller(), "Visible Project", "desc");
 
-        var visible = service.listVisibleProjects(caller());
+        var visible = service.listReadableProjects(caller()).stream()
+                .map(ProjectService.ReadableProject::project).toList();
         assertThat(visible)
                 .extracting(Project::id)
                 .contains(project.id());
@@ -103,9 +105,10 @@ class ProjectServiceCreateProjectTest {
                 UUID.randomUUID(), Instant.now());
         projects.save(otherCtx, otherProject);
         projects.addMember(otherCtx, new ProjectMember(
-                UUID.randomUUID(), otherProject.id(), CALLER_ID, Instant.now()));
+                UUID.randomUUID(), otherProject.id(), CALLER_ID, Instant.now(), ProjectRole.ADMIN));
 
-        var visible = service.listVisibleProjects(caller());
+        var visible = service.listReadableProjects(caller()).stream()
+                .map(ProjectService.ReadableProject::project).toList();
 
         assertThat(visible)
                 .extracting(Project::id)

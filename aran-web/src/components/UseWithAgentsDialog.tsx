@@ -1,11 +1,13 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo } from 'react';
 import { Bot, X } from 'lucide-react';
 import type { DataProduct } from '@/services/types';
-import { AGENT_DEFAULT_ROWS, AGENT_MAX_ROWS, AGENT_READABLE_STATUSES } from '@/lib/agentSidecar';
+import { AGENT_DEFAULT_ROWS, AGENT_MAX_ROWS, agentCanRead, agentUnreadableReason } from '@/lib/agentSidecar';
 import { buildMcpClientConfig, suggestBackendUrl } from '@/lib/mcpConfig';
 import { accessModeOf } from '@/lib/productAccessMode';
+import { HANDLE_UNKNOWN } from '@/lib/productDoors';
 import { Dialog } from '@/components/ui/Dialog';
-import { copyText } from '@/lib/clipboard';
+import { Time } from '@/components/ui/Time';
+import { useCopyOutcome } from '@/hooks/useCopyOutcome';
 
 /**
  * "Use with agents" — the connect panel for the MCP sidecar (`aran-mcp/`).
@@ -21,13 +23,14 @@ import { copyText } from '@/lib/clipboard';
  */
 
 // The sidecar's own rules, pinned against aran_mcp by lib/agentSidecar.test.ts.
-const SIDECAR_READABLE = AGENT_READABLE_STATUSES;
 const SIDECAR_MAX_ROWS = AGENT_MAX_ROWS;
 const SIDECAR_DEFAULT_ROWS = AGENT_DEFAULT_ROWS;
 
 interface UseWithAgentsDialogProps {
   product: DataProduct;
   projectId: string;
+  /** The project's handle, which the other doors name it by; absent when the server did not send it. */
+  projectHandle?: string;
   onClose: () => void;
 }
 
@@ -43,29 +46,30 @@ interface UseWithAgentsDialogProps {
 export const UseWithAgentsDialog: React.FC<UseWithAgentsDialogProps> = ({
   product,
   projectId,
+  projectHandle,
   onClose,
 }) => {
-  // null = idle; true/false = the last copy's real outcome (J5-F17: never "copied" on a refusal).
-  const [copied, setCopied] = useState<boolean | null>(null);
   const { url, isDevGuess } = useMemo(() => suggestBackendUrl(window.location), []);
 
-  const config = useMemo(() => buildMcpClientConfig(url, projectId), [url, projectId]);
-
-  const copy = async () => {
-    setCopied(await copyText(config));
-    setTimeout(() => setCopied(null), 2500);
-  };
+  // The handle where it is known: the sidecar reads ARAN_PROJECT as an id, then a handle, and the
+  // handle is what every other door calls the project.
+  const project = projectHandle ?? projectId;
+  const config = useMemo(() => buildMcpClientConfig(url, project), [url, project]);
+  // The last copy's real outcome (J5-F17: never "copied" on a refusal).
+  const { outcome: copied, copy } = useCopyOutcome(config, { resetMs: 2500, failResetMs: 2500 });
 
   // A VIRTUAL product's snapshotId is null BY DESIGN, forever — keying the warning off
   // snapshotId alone told those users to refresh something the product neither offers nor
   // needs, while the real sidecar reads a virtual product's rows fine (V37, watched live
   // 2026-08-27: 21 real rows, and live DC enforcement reached the sidecar too).
   const virtual = accessModeOf(product) === 'VIRTUAL';
-  // Keyed off STATUS, the way the sidecar filters (aran_mcp/_products.py READABLE_STATUSES):
-  // a FAILED or MATERIALIZING product keeps its old snapshotId but is not offered to an agent,
-  // which then answers "no readable data product" (J6-F11).
-  const readableByAgents = SIDECAR_READABLE.has(product.status);
+  // The sidecar's rule (aran_mcp/_products.py is_readable): a FAILED or MATERIALIZING product
+  // that keeps its old snapshot is still offered, so the panel says which build an agent reads.
+  const readableByAgents = agentCanRead(product);
   const notMaterialized = !readableByAgents;
+  const previousBuild =
+    readableByAgents && !!product.snapshotId
+    && (product.status === 'FAILED' || product.status === 'MATERIALIZING');
 
   return (
     <Dialog
@@ -93,6 +97,9 @@ export const UseWithAgentsDialog: React.FC<UseWithAgentsDialogProps> = ({
         </div>
 
         <div className="p-5 flex flex-col gap-5 font-mono text-[11px]">
+          <p className="text-foreground leading-relaxed" data-testid="use-with-agents-checkout">
+            Needs a source checkout of Aran: the sidecar is not published as a package yet.
+          </p>
           <p className="text-muted-foreground leading-relaxed">
             Aran can serve this data product over{' '}
             <span className="text-foreground">MCP</span>, so an agent you already run —
@@ -119,7 +126,7 @@ export const UseWithAgentsDialog: React.FC<UseWithAgentsDialogProps> = ({
 
           {virtual && readableByAgents && (
             <div
-              className="border border-emerald-500/40 bg-emerald-500/10 rounded p-3 text-emerald-300 leading-relaxed"
+              className="border border-success/40 bg-success/10 rounded p-3 text-success leading-relaxed"
               data-testid="use-with-agents-virtual-live"
             >
               This product is virtual: it is recomputed on every call from the sources the
@@ -131,19 +138,25 @@ export const UseWithAgentsDialog: React.FC<UseWithAgentsDialogProps> = ({
             </div>
           )}
 
+          {previousBuild && (
+            <div
+              className="border border-warning/40 bg-warning/10 rounded p-3 text-warning leading-relaxed"
+              data-testid="use-with-agents-previous-build"
+              data-status={product.status}
+            >
+              Agents read the build of{' '}
+              {product.materializedAt ? <Time at={product.materializedAt} /> : 'its last successful refresh'}.{' '}
+              {product.status === 'FAILED' ? 'The last refresh failed.' : 'A refresh is running.'}
+            </div>
+          )}
+
           {notMaterialized && (
             <div
-              className="border border-amber-500/40 bg-amber-500/10 rounded p-3 text-amber-300 leading-relaxed"
+              className="border border-warning/40 bg-warning/10 rounded p-3 text-warning leading-relaxed"
               data-testid="use-with-agents-not-materialized"
               data-status={product.status}
             >
-              {product.status === 'FAILED'
-                ? 'Its last refresh failed, so the sidecar does not offer it and an agent cannot read it. Refresh it successfully first.'
-                : product.status === 'MATERIALIZING'
-                  ? 'A refresh is running; an agent can read it once it is READY.'
-                  : <>This product has no snapshot yet, so an agent cannot read it. Refresh it
-                      first — products only become visible to the sidecar once they are
-                      materialized.</>}
+              {agentUnreadableReason(product)}
             </div>
           )}
           <p className="text-muted-foreground leading-relaxed" data-testid="use-with-agents-row-cap">
@@ -153,8 +166,7 @@ export const UseWithAgentsDialog: React.FC<UseWithAgentsDialogProps> = ({
 
           <ol className="flex flex-col gap-3 list-decimal pl-4 text-muted-foreground leading-relaxed">
             <li>
-              Install the sidecar once. It is not published as a package yet, so it installs
-              from a source checkout of Aran: in the checkout, run{' '}
+              Install the sidecar once: in the checkout of Aran, run{' '}
               <code className="text-foreground">make aran-mcp</code> (Python 3.10 or newer).
             </li>
             <li>
@@ -177,7 +189,7 @@ export const UseWithAgentsDialog: React.FC<UseWithAgentsDialogProps> = ({
                 data-testid="use-with-agents-copy"
                 className="text-[10px] px-2 py-0.5 border border-border rounded hover:border-primary hover:text-primary"
               >
-                {copied === true ? '✓ copied' : copied === false ? 'couldn’t copy — select the text below' : '⎘ copy'}
+                {copied === 'copied' ? '✓ copied' : copied === 'failed' ? 'couldn’t copy — select the text below' : '⎘ copy'}
               </button>
             </div>
             <pre
@@ -201,7 +213,7 @@ export const UseWithAgentsDialog: React.FC<UseWithAgentsDialogProps> = ({
             </li>
             {isDevGuess && (
               <li data-testid="use-with-agents-dev-note">
-                — <span className="text-amber-400">This page is on the Vite dev server</span>{' '}
+                — <span className="text-warning">This page is on the Vite dev server</span>{' '}
                 (:5173), which proxies the API. The sidecar talks to the backend directly,
                 so <code className="text-foreground">ARAN_URL</code> is set to{' '}
                 <code className="text-foreground">{url}</code> above — correct it if your
@@ -212,6 +224,13 @@ export const UseWithAgentsDialog: React.FC<UseWithAgentsDialogProps> = ({
               — <code className="text-foreground">ARAN_PROJECT</code> limits the agent to
               this project. Drop it to expose every product your token can read; it
               controls noise, not access.
+            </li>
+            <li data-testid="use-with-agents-handle">
+              {projectHandle
+                ? <>— The sidecar, JDBC, Iceberg and the Python SDK all name the project by its
+                    handle: <code className="text-foreground">{projectHandle}</code>.</>
+                : <>— JDBC, Iceberg and the Python SDK name the project by its handle, which is{' '}
+                    <span>{HANDLE_UNKNOWN}</span>. The sidecar is given the project’s id above instead.</>}
             </li>
           </ul>
 

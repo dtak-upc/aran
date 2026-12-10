@@ -1,11 +1,14 @@
 package edu.upc.dtak.aran.core.service;
 
+import edu.upc.dtak.aran.core.domain.ConnectionCause;
 import edu.upc.dtak.aran.core.domain.ConnectionCheck;
 import edu.upc.dtak.aran.core.domain.DriverDownloader;
 import edu.upc.dtak.aran.core.domain.IcebergCatalogClient;
 import edu.upc.dtak.aran.core.domain.IcebergRestRepository;
 import edu.upc.dtak.aran.core.domain.ObjectStorageRepository;
+import edu.upc.dtak.aran.core.domain.ParquetExtract;
 import edu.upc.dtak.aran.core.domain.Project;
+import edu.upc.dtak.aran.core.domain.RelationalConnectionTester;
 import edu.upc.dtak.aran.core.domain.RelationalDatabaseRepository;
 import edu.upc.dtak.aran.core.domain.SingerTapExtractor;
 import edu.upc.dtak.aran.core.domain.SingerTapRepository;
@@ -16,21 +19,13 @@ import edu.upc.dtak.aran.core.identity.AuthenticatedUser;
 import edu.upc.dtak.aran.core.source.SingerTapCatalog;
 import edu.upc.dtak.aran.core.source.TapConfig;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
-import java.sql.Connection;
-import java.sql.DatabaseMetaData;
-import java.sql.Driver;
-import java.sql.DriverPropertyInfo;
-import java.sql.SQLException;
-import java.sql.SQLFeatureNotSupportedException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Properties;
 import java.util.Set;
 import java.util.UUID;
-import java.util.logging.Logger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -80,18 +75,21 @@ class DataRepositoryServiceStoredConnectionTest {
 
     private InMemoryDataRepositoryRepository repositoryStore;
     private InMemoryConnectionCheckRepository checks;
-    private CapturingDriver driver;
+    private CapturingTester driver;
     private final RecordingCatalog catalog = new RecordingCatalog();
     private final RecordingTapExtractor tapExtractor = new RecordingTapExtractor();
 
-    /** A JDBC driver that accepts exactly {@link #PASSWORD} and remembers every password it saw. */
-    private static final class CapturingDriver implements Driver {
+    /**
+     * A relational tester that accepts exactly {@link #PASSWORD}, answering as the JDBC tester does
+     * for a wrong one, and remembers every password it was handed.
+     */
+    private static final class CapturingTester implements RelationalConnectionTester {
         final List<String> passwords = new ArrayList<>();
         java.time.Instant dialedAt;
 
         @Override
-        public Connection connect(String url, Properties info) throws SQLException {
-            passwords.add(info.getProperty("password"));
+        public DataRepositoryService.ConnectionTestResult test(RelationalDatabaseRepository repository) {
+            passwords.add(repository.password());
             dialedAt = java.time.Instant.now();
             try {
                 // A probe takes time; a check stamped after it returns is visibly later than this.
@@ -99,24 +97,14 @@ class DataRepositoryServiceStoredConnectionTest {
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
-            if (!PASSWORD.equals(info.getProperty("password"))) {
-                throw new SQLException("FATAL: password authentication failed for user \"aran\"", "28P01");
+            if (!PASSWORD.equals(repository.password())) {
+                return DataRepositoryService.ConnectionTestResult.fail(
+                        ConnectionFailures.relational(repository, ConnectionCause.AUTHENTICATION,
+                                new IllegalStateException("refused")),
+                        "FATAL: password authentication failed for user \"aran\" [SQLState=28P01]");
             }
-            Connection connection = mock(Connection.class);
-            DatabaseMetaData meta = mock(DatabaseMetaData.class);
-            when(connection.getMetaData()).thenReturn(meta);
-            when(meta.getDatabaseProductName()).thenReturn("PostgreSQL");
-            when(meta.getDatabaseProductVersion()).thenReturn("17.0");
-            return connection;
-        }
-
-        @Override public boolean acceptsURL(String url) { return true; }
-        @Override public DriverPropertyInfo[] getPropertyInfo(String url, Properties info) { return new DriverPropertyInfo[0]; }
-        @Override public int getMajorVersion() { return 1; }
-        @Override public int getMinorVersion() { return 0; }
-        @Override public boolean jdbcCompliant() { return false; }
-        @Override public Logger getParentLogger() throws SQLFeatureNotSupportedException {
-            throw new SQLFeatureNotSupportedException();
+            return DataRepositoryService.ConnectionTestResult.ok(
+                    "Connected to POSTGRESQL at localhost:5432. Server: PostgreSQL 17.0.");
         }
     }
 
@@ -150,7 +138,7 @@ class DataRepositoryServiceStoredConnectionTest {
         }
 
         @Override
-        public Extracted extract(SingerTapRepository repository, String stream, long maxBytes) {
+        public ParquetExtract extract(SingerTapRepository repository, String stream, long maxBytes) {
             throw new UnsupportedOperationException("not exercised here");
         }
     }
@@ -159,16 +147,20 @@ class DataRepositoryServiceStoredConnectionTest {
     void setUp() throws Exception {
         repositoryStore = new InMemoryDataRepositoryRepository();
         checks = new InMemoryConnectionCheckRepository();
-        driver = new CapturingDriver();
-        when(projectService.getVisibleProject(any(), any())).thenReturn(mock(Project.class));
-        when(driverDownloader.loadDriver("POSTGRESQL")).thenReturn(driver);
+        driver = new CapturingTester();
+        when(projectService.requireEditable(any(), any())).thenReturn(mock(Project.class));
     }
 
     private DataRepositoryService service() {
         return new DataRepositoryService(repositoryStore, projectService, driverDownloader,
-                datasetRepository, integrationModels, false, taps(), Optional.of(tapExtractor),
+                driver, NO_ENDPOINT_PROBE, datasetRepository, integrationModels, new edu.upc.dtak.aran.core.net.OutboundAddressGuard(false), taps(), Optional.of(tapExtractor),
                 Optional.of(catalog), Optional.of(checks));
     }
+
+    private static final edu.upc.dtak.aran.core.domain.EndpointProbe NO_ENDPOINT_PROBE =
+            endpoint -> {
+                throw new AssertionError("no object-storage endpoint is probed here");
+            };
 
     private static SingerTapCatalog taps() {
         return new SingerTapCatalog(List.of(new SingerTapCatalog.Tap(
@@ -250,7 +242,7 @@ class DataRepositoryServiceStoredConnectionTest {
                 "public", false));
 
         assertThatThrownBy(() -> service().testStoredConnection(caller(), PROJECT, REPO, null))
-                .isInstanceOf(AccessDeniedException.class);
+                .isInstanceOf(ResourceNotFoundException.class);
         assertThat(driver.passwords).isEmpty();
     }
 
@@ -297,6 +289,7 @@ class DataRepositoryServiceStoredConnectionTest {
         assertThat(result.success()).isFalse();
         assertThat(result.message()).containsIgnoringCase("password");
         assertThat(result.details()).contains("saved repository");
+        assertThat(driver.passwords).isEmpty();
         verifyNoInteractions(driverDownloader);
     }
 
@@ -389,8 +382,8 @@ class DataRepositoryServiceStoredConnectionTest {
     void noCheckStoreStillTests() {
         storePostgres();
         DataRepositoryService withoutStore = new DataRepositoryService(repositoryStore, projectService,
-                driverDownloader, datasetRepository, integrationModels, false, taps(),
-                Optional.of(tapExtractor), Optional.of(catalog));
+                driverDownloader, driver, NO_ENDPOINT_PROBE, datasetRepository, integrationModels, new edu.upc.dtak.aran.core.net.OutboundAddressGuard(false), taps(),
+                Optional.of(tapExtractor), Optional.of(catalog), Optional.empty());
 
         ConnectionCheck check = withoutStore.testStoredConnection(caller(), PROJECT, REPO, null);
 

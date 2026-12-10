@@ -1,5 +1,7 @@
 package edu.upc.dtak.aran.app.e2e;
 
+import edu.upc.dtak.aran.core.testing.TestProjects;
+import static edu.upc.dtak.aran.app.testsupport.SourceGraphs.align;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.mock;
 
@@ -10,8 +12,10 @@ import edu.upc.dtak.aran.core.domain.GraphVersion;
 import edu.upc.dtak.aran.core.operator.OperatorRequest;
 import edu.upc.dtak.aran.core.operator.OperatorResult;
 import edu.upc.dtak.aran.core.tenant.TenantContext;
+import edu.upc.dtak.aran.core.source.SnapshotFormats;
 import edu.upc.dtak.aran.core.source.SourceConnector;
 import edu.upc.dtak.aran.core.source.SourceDescriptor;
+import edu.upc.dtak.aran.core.testing.InMemoryGraphStore;
 import edu.upc.dtak.aran.operators.bootstrapping.BootstrapEngine;
 import edu.upc.dtak.aran.operators.bootstrapping.CsvConnector;
 import edu.upc.dtak.aran.operators.bootstrapping.JsonConnector;
@@ -146,7 +150,7 @@ class SourcesToOqlEndToEndTest {
         promote(step3);
 
         // ── 3. Catalog straight off the promoted integrated graph.
-        MappingCatalog catalog = new MappingCatalogOperator(store, null).getCatalog(tenant);
+        MappingCatalog catalog = new MappingCatalogOperator(store, null).getCatalog(tenant, TestProjects.DEFAULT);
         // One edge, not one per contributing source: the two JOIN alignments share a P_s, whose
         // two nx:joinOnLeft values QUERY 2 would otherwise cross-product into duplicate rows —
         // which the planner rejects as an ambiguous join-property name.
@@ -235,7 +239,7 @@ class SourcesToOqlEndToEndTest {
         assertThat(step2.success()).as(String.valueOf(step2.errorMessage())).isTrue();
         promote(step2);
 
-        MappingCatalog catalog = new MappingCatalogOperator(store, null).getCatalog(tenant);
+        MappingCatalog catalog = new MappingCatalogOperator(store, null).getCatalog(tenant, TestProjects.DEFAULT);
 
         assertThat(catalog.joinProperties())
                 .as("three sources sharing one join label must still be ONE edge — more than "
@@ -296,7 +300,7 @@ class SourcesToOqlEndToEndTest {
         assertThat(all.success()).as(String.valueOf(all.errorMessage())).isTrue();
         promote(all);
 
-        MappingCatalog catalog = new MappingCatalogOperator(store, null).getCatalog(tenant);
+        MappingCatalog catalog = new MappingCatalogOperator(store, null).getCatalog(tenant, TestProjects.DEFAULT);
 
         assertThat(catalog.joinProperties())
                 .as("one shared join label must be ONE edge however the alignments were "
@@ -352,7 +356,7 @@ class SourcesToOqlEndToEndTest {
         assertThat(all.success()).as(String.valueOf(all.errorMessage())).isTrue();
         promote(all);
 
-        MappingCatalog catalog = new MappingCatalogOperator(store, null).getCatalog(tenant);
+        MappingCatalog catalog = new MappingCatalogOperator(store, null).getCatalog(tenant, TestProjects.DEFAULT);
 
         assertThat(catalog.joinProperties())
                 .as("a join column with both a datatype parent and the join's own P_l must "
@@ -423,7 +427,7 @@ class SourcesToOqlEndToEndTest {
         assertThat(all.success()).as(String.valueOf(all.errorMessage())).isTrue();
         promote(all);
 
-        MappingCatalog catalog = new MappingCatalogOperator(store, null).getCatalog(tenant);
+        MappingCatalog catalog = new MappingCatalogOperator(store, null).getCatalog(tenant, TestProjects.DEFAULT);
         assertThat(catalog.joinProperties()).hasSize(1);
 
         // The union first — this is what tells the two candidate causes apart.
@@ -484,7 +488,7 @@ class SourcesToOqlEndToEndTest {
         assertThat(chain.success()).as(String.valueOf(chain.errorMessage())).isTrue();
         promote(chain);
 
-        MappingCatalog catalog = new MappingCatalogOperator(store, null).getCatalog(tenant);
+        MappingCatalog catalog = new MappingCatalogOperator(store, null).getCatalog(tenant, TestProjects.DEFAULT);
         assertThat(catalog.joinProperties())
                 .as("three declared edges must produce three catalog entries")
                 .hasSize(3);
@@ -523,6 +527,65 @@ class SourcesToOqlEndToEndTest {
     }
 
     private static final SourceConnector CSV = new CsvConnector();
+
+    /**
+     * A query traverses a join by its relationship name, so two joins of different labels that
+     * share one, or of one label over two pairs of classes, used to compile into a single
+     * relationship the planner then refused as ambiguous on every query. The compile refuses
+     * both, and each join with its own name answers.
+     */
+    @Test
+    @DisplayName("two joins sharing a relationship name are refused; each with its own name answers")
+    void two_joins_sharing_a_relationship_name() throws Exception {
+        String customers = UUID.randomUUID().toString();
+        String suppliers = UUID.randomUUID().toString();
+        String countries = UUID.randomUUID().toString();
+        bootstrap(customers, "customers", "customers.csv", CSV, "name,custCountry\nAcme,ES\nBolt,FR\n");
+        bootstrap(suppliers, "suppliers", "suppliers.csv", CSV, "name,suppCountry\nCogs,FR\n");
+        bootstrap(countries, "countries", "countries.csv", CSV, "code,country\nES,Spain\nFR,France\n");
+        List<String> datasets = List.of(customers, suppliers, countries);
+        Map<String, String> customerJoin = align(prop(customers, "customers", "custCountry"),
+                prop(countries, "countries", "code"), "custCountry|hasCountry|forward", "join");
+
+        OperatorResult shared = compile(datasets, List.of(customerJoin,
+                align(prop(suppliers, "suppliers", "suppCountry"), prop(countries, "countries", "code"),
+                        "suppCountry|hasCountry|forward", "join")));
+        assertThat(shared.success()).as("a shared relationship name must not compile").isFalse();
+        assertThat(shared.errorCode()).isEqualTo("INVALID_ALIGNMENT");
+        assertThat(shared.errorMessage()).isEqualTo("Invalid JOIN alignment (suppCountry|hasCountry|forward):"
+                + " the relationship name 'hasCountry' is already the relationship of the join labeled"
+                + " 'custCountry', and two joins can share a relationship name only when they share a"
+                + " label and connect the same two classes in the same direction — give this join"
+                + " another relationship name.");
+
+        // One label does not make it one join: the two left classes are not one integrated class.
+        OperatorResult twoPairs = compile(datasets, List.of(
+                align(prop(customers, "customers", "custCountry"), prop(countries, "countries", "code"),
+                        "countryKey|hasCountry|forward", "join"),
+                align(prop(suppliers, "suppliers", "suppCountry"), prop(countries, "countries", "code"),
+                        "countryKey|hasCountry|forward", "join")));
+        assertThat(twoPairs.success()).as("one relationship over two pairs of classes must not compile").isFalse();
+        assertThat(twoPairs.errorCode()).isEqualTo("INVALID_ALIGNMENT");
+        assertThat(twoPairs.errorMessage()).isEqualTo("Invalid JOIN alignment (countryKey|hasCountry|forward):"
+                + " the relationship name 'hasCountry' already joins Int_customers to Int_countries, and two"
+                + " joins can share a relationship name only when they share a label and connect the same"
+                + " two classes in the same direction — give this join another relationship name.");
+
+        OperatorResult own = compile(datasets, List.of(customerJoin,
+                align(prop(suppliers, "suppliers", "suppCountry"), prop(countries, "countries", "code"),
+                        "suppCountry|suppliedFrom|forward", "join")));
+        assertThat(own.success()).as(String.valueOf(own.errorMessage())).isTrue();
+        promote(own);
+        MappingCatalog catalog = new MappingCatalogOperator(store, null).getCatalog(tenant, TestProjects.DEFAULT);
+
+        assertThat(runOql(catalog, "SELECT Int_customers.name, Int_countries.country"
+                + " FROM Int_customers -[hasCountry]-> Int_countries").rows())
+                .containsExactlyInAnyOrder(List.<Object>of("Acme", "Spain"), List.<Object>of("Bolt", "France"));
+        assertThat(runOql(catalog, "SELECT Int_suppliers.name, Int_countries.country"
+                + " FROM Int_suppliers -[suppliedFrom]-> Int_countries").rows())
+                .containsExactly(List.<Object>of("Cogs", "France"));
+    }
+
     private static final SourceConnector JSON = new JsonConnector();
 
     /** Bootstrap bytes into a source graph, attach wrappers, stage the snapshot file. */
@@ -547,7 +610,7 @@ class SourcesToOqlEndToEndTest {
         params.put("sourceDatasetIds", json(datasetIds));
         params.put("alignments", json(alignments));
         params.put("modelId", MODEL.toString());
-        return integration.execute(new OperatorRequest(TENANT, USER, "compile", params));
+        return integration.execute(TestProjects.request(TENANT, USER, "compile", params));
     }
 
     private OperatorResult incremental(GraphVersion base, String newDatasetId,
@@ -559,11 +622,11 @@ class SourcesToOqlEndToEndTest {
         params.put("newMappings", json(alignments));
         params.put("deferredMappings", "[]");
         return integration.execute(
-                new OperatorRequest(TENANT, USER, "incremental-integrate", params));
+                TestProjects.request(TENANT, USER, "incremental-integrate", params));
     }
 
     private GraphVersion promote(OperatorResult r) {
-        return store.promote(tenant, UUID.fromString(r.data().get("draftVersionId")),
+        return store.promote(tenant, TestProjects.DEFAULT, UUID.fromString(r.data().get("draftVersionId")),
                 new AuditedActor(USER));
     }
 
@@ -573,7 +636,8 @@ class SourcesToOqlEndToEndTest {
             Path p = snapshots.get(ds);
             if (p == null) throw new IllegalArgumentException("unknown dataset: " + ds);
             String fn = p.toAbsolutePath().toString();
-            return fn.endsWith(".csv") ? "read_csv_auto('" + fn + "')" : "read_json_auto('" + fn + "')";
+            // The query path's own reader, so this test runs the reader options a deployment runs.
+            return SnapshotFormats.readExpression(fn.endsWith(".csv") ? "CSV" : "JSON", fn);
         };
         RelNode logical = new OqlPlanner(catalog).lower(OqlParser.parse(oql));
         RelNode optimized = PlanExecutor.optimize(logical);
@@ -596,15 +660,6 @@ class SourcesToOqlEndToEndTest {
 
     private static String localName(String iri) {
         return iri.substring(Math.max(iri.lastIndexOf('/'), iri.lastIndexOf('#')) + 1);
-    }
-
-    private static Map<String, String> align(String iriA, String iriB, String label, String type) {
-        Map<String, String> row = new LinkedHashMap<>();
-        row.put("iriA", iriA);
-        row.put("iriB", iriB);
-        row.put("label", label);
-        row.put("type", type);
-        return row;
     }
 
     private String json(Object value) {

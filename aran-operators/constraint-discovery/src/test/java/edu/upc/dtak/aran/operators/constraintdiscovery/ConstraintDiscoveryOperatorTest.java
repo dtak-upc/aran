@@ -44,6 +44,19 @@ class ConstraintDiscoveryOperatorTest {
     private final ConstraintDiscoveryOperator operator =
             new ConstraintDiscoveryOperator(lakeClient, datasetRepository, new ObjectMapper());
 
+    /**
+     * The lake serves {@code snapshotId} only by streaming {@code csv} to the target file. The
+     * byte-array download throws, so a discovery that held the whole snapshot in the heap fails.
+     */
+    private void lakeServesOnlyAsAFile(String snapshotId, String csv) {
+        when(lakeClient.downloadSnapshot(any(), any()))
+                .thenThrow(new AssertionError("discovery must not hold the snapshot as an array"));
+        when(lakeClient.downloadSnapshotTo(any(), eq(snapshotId), any(Path.class))).thenAnswer(inv -> {
+            Files.write(inv.getArgument(2, Path.class), csv.getBytes(StandardCharsets.UTF_8));
+            return "text/csv";
+        });
+    }
+
     @Test
     void manifestDeclaresPingAndDiscoverWithOneRequiredParameter() {
         var manifest = operator.manifest();
@@ -110,16 +123,22 @@ class ConstraintDiscoveryOperatorTest {
     }
 
     @Test
-    void surfacesALakeDownloadFailure() {
+    void surfacesALakeDownloadFailure() throws Exception {
         UUID datasetId = UUID.randomUUID();
         Dataset dataset = new Dataset(datasetId, UUID.randomUUID(), "papers.csv", "d", "snap-1");
         when(datasetRepository.findById(any(), eq(datasetId))).thenReturn(Optional.of(dataset));
-        when(lakeClient.downloadSnapshot(any(), eq("snap-1"))).thenThrow(new RuntimeException("lake unreachable"));
+        when(lakeClient.downloadSnapshotTo(any(), eq("snap-1"), any(Path.class)))
+                .thenThrow(new RuntimeException("lake unreachable"));
 
         OperatorResult result = operator.execute(new OperatorRequest(TENANT, "discover", Map.of("datasetId", datasetId.toString())));
 
         assertThat(result.success()).isFalse();
         assertThat(result.errorCode()).isEqualTo("LAKE_DOWNLOAD_FAILED");
+        // The scratch file exists before the download now; a failed download must not leave it.
+        try (var left = Files.list(Path.of(System.getProperty("java.io.tmpdir")))) {
+            assertThat(left.map(f -> f.getFileName().toString()))
+                    .noneMatch(name -> name.startsWith("aran-lima-" + datasetId + "-"));
+        }
     }
 
     @Test
@@ -139,8 +158,7 @@ class ConstraintDiscoveryOperatorTest {
         UUID datasetId = UUID.randomUUID();
         Dataset dataset = new Dataset(datasetId, UUID.randomUUID(), "papers.csv", "d", "snap-1");
         when(datasetRepository.findById(any(), eq(datasetId))).thenReturn(Optional.of(dataset));
-        when(lakeClient.downloadSnapshot(any(), eq("snap-1")))
-                .thenReturn(new LakeClient.SnapshotBytes(csv.getBytes(StandardCharsets.UTF_8), "text/csv"));
+        lakeServesOnlyAsAFile("snap-1", csv);
 
         OperatorResult result = operator.execute(new OperatorRequest(TENANT, "discover", Map.of("datasetId", datasetId.toString())));
 
@@ -174,8 +192,7 @@ class ConstraintDiscoveryOperatorTest {
         UUID datasetId = UUID.randomUUID();
         Dataset dataset = new Dataset(datasetId, UUID.randomUUID(), "papers.csv", "d", "snap-1");
         when(datasetRepository.findById(any(), eq(datasetId))).thenReturn(Optional.of(dataset));
-        when(lakeClient.downloadSnapshot(any(), eq("snap-1")))
-                .thenReturn(new LakeClient.SnapshotBytes("a,b\n1,2\n2,3\n".getBytes(StandardCharsets.UTF_8), "text/csv"));
+        lakeServesOnlyAsAFile("snap-1", "a,b\n1,2\n2,3\n");
 
         OperatorResult result = operator.execute(new OperatorRequest(TENANT, "discover", Map.of(
                 "datasetId", datasetId.toString(),
@@ -196,8 +213,7 @@ class ConstraintDiscoveryOperatorTest {
         UUID datasetId = UUID.randomUUID();
         Dataset dataset = new Dataset(datasetId, UUID.randomUUID(), "papers.csv", "d", "snap-1");
         when(datasetRepository.findById(any(), eq(datasetId))).thenReturn(Optional.of(dataset));
-        when(lakeClient.downloadSnapshot(any(), eq("snap-1")))
-                .thenReturn(new LakeClient.SnapshotBytes("a,b\n1,2\n2,3\n".getBytes(StandardCharsets.UTF_8), "text/csv"));
+        lakeServesOnlyAsAFile("snap-1", "a,b\n1,2\n2,3\n");
 
         OperatorResult result = operator.execute(new OperatorRequest(TENANT, "discover", Map.of(
                 "datasetId", datasetId.toString(),
@@ -235,14 +251,9 @@ class ConstraintDiscoveryOperatorTest {
         UUID datasetId = UUID.randomUUID();
         Dataset dataset = new Dataset(datasetId, UUID.randomUUID(), "papers.csv", "d", "snap-1");
         when(datasetRepository.findById(any(), eq(datasetId))).thenReturn(Optional.of(dataset));
-        // Wrapper path streams to a file (downloadSnapshotTo); raw path downloads bytes. Stub both
-        // over the SAME csv so the only difference between the two runs is the wrapper.
-        when(lakeClient.downloadSnapshotTo(any(), eq("snap-1"), any(Path.class))).thenAnswer(inv -> {
-            Files.write(inv.getArgument(2, Path.class), csv.getBytes(StandardCharsets.UTF_8));
-            return "text/csv";
-        });
-        when(lakeClient.downloadSnapshot(any(), eq("snap-1")))
-                .thenReturn(new LakeClient.SnapshotBytes(csv.getBytes(StandardCharsets.UTF_8), "text/csv"));
+        // Both paths stream the SAME csv to a file, so the only difference between the two runs
+        // is the wrapper.
+        lakeServesOnlyAsAFile("snap-1", csv);
 
         // Over the WRAPPER OUTPUT: the FD holds → it IS discovered.
         OperatorResult wrapped = operator.execute(new OperatorRequest(TENANT, "discover", Map.of(
@@ -299,6 +310,28 @@ class ConstraintDiscoveryOperatorTest {
     }
 
     @Test
+    void aWrapperBindsTheColumnsBootstrapRecordedWhenTheHeaderLooksLikeData() {
+        // Years over counts: read without the snapshot reader's options, DuckDB decides the file
+        // has no header and names the columns column0 and column1, so a wrapper over the names
+        // bootstrap recorded ("2019", "2020") cannot run and discovery comes back degraded.
+        String csv = "2019,2020\n5,7\n8,9\n3,4\n";
+        UUID datasetId = UUID.randomUUID();
+        Dataset dataset = new Dataset(datasetId, UUID.randomUUID(), "counts.csv", "d", "snap-1");
+        when(datasetRepository.findById(any(), eq(datasetId))).thenReturn(Optional.of(dataset));
+        when(lakeClient.downloadSnapshotTo(any(), eq("snap-1"), any(Path.class))).thenAnswer(inv -> {
+            Files.write(inv.getArgument(2, Path.class), csv.getBytes(StandardCharsets.UTF_8));
+            return "text/csv";
+        });
+
+        OperatorResult result = operator.execute(new OperatorRequest(TENANT, "discover", Map.of(
+                "datasetId", datasetId.toString(),
+                "wrapperSql", "SELECT \"2019\" AS a, \"2020\" AS b FROM ${SNAPSHOT}")));
+
+        assertThat(result.success()).isTrue();
+        assertThat(result.data()).doesNotContainKey("degraded");
+    }
+
+    @Test
     void anEmptyWrapperOutputIsACleanZeroAndIsNotReportedAsDegraded() {
         // The other half of CONSTRAINT_DISCOVERY-12: a genuinely empty subject must stay
         // distinguishable from an outage, or the degraded flag tells the caller nothing.
@@ -332,8 +365,7 @@ class ConstraintDiscoveryOperatorTest {
         UUID datasetId = UUID.randomUUID();
         Dataset dataset = new Dataset(datasetId, UUID.randomUUID(), "one-row.csv", "d", "snap-1");
         when(datasetRepository.findById(any(), eq(datasetId))).thenReturn(Optional.of(dataset));
-        when(lakeClient.downloadSnapshot(any(), eq("snap-1")))
-                .thenReturn(new LakeClient.SnapshotBytes(csv.getBytes(StandardCharsets.UTF_8), "text/csv"));
+        lakeServesOnlyAsAFile("snap-1", csv);
 
         OperatorResult result = operator.execute(new OperatorRequest(TENANT, "discover",
                 Map.of("datasetId", datasetId.toString())));

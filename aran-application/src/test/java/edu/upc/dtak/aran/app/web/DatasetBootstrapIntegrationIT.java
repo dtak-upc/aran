@@ -217,11 +217,14 @@ public class DatasetBootstrapIntegrationIT extends BaseIntegrationTest {
     private void mockLake(byte[] bytes, String contentType) {
         when(lakeClient.initUpload(any(UUID.class), any(UUID.class), anyLong(), any()))
                 .thenReturn(new LakeClient.InitUploadResponse("upload123", "http://mock", contentType));
-        when(lakeClient.computeSha256(bytes)).thenReturn("hash");
         when(lakeClient.completeUpload(any(UUID.class), any(), any(), anyLong()))
                 .thenReturn("snapshot123");
-        when(lakeClient.downloadSnapshot(any(UUID.class), any()))
-                .thenReturn(new LakeClient.SnapshotBytes(bytes, contentType));
+        // Bootstrap and the previews stream the snapshot to a file; nothing reads it as an array.
+        when(lakeClient.downloadSnapshotTo(any(UUID.class), any(), any(java.nio.file.Path.class)))
+                .thenAnswer(inv -> {
+                    java.nio.file.Files.write(inv.getArgument(2, java.nio.file.Path.class), bytes);
+                    return contentType;
+                });
     }
 
     private Dataset reload(AuthenticatedUser caller, UUID projectId, UUID repositoryId, UUID datasetId) {

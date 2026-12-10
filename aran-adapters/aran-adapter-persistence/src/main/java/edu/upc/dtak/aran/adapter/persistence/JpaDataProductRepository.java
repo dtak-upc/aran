@@ -16,9 +16,7 @@ import org.springframework.stereotype.Component;
  * JPA-backed implementation of the core {@link DataProductRepository} port.
  *
  * <p><b>Tenant scoping is explicit here</b>, exactly as in {@code JpaJobRepository}:
- * every finder names {@code tenantId} in its predicate because the shared
- * {@code tenantFilter} Hibernate filter is not consulted on a load by primary key.
- * The filter stays on {@code DataProductEntity} as defence in depth for list queries.
+ * every finder names {@code tenantId} in its predicate.
  */
 @Component
 @NullMarked
@@ -32,7 +30,7 @@ class JpaDataProductRepository implements DataProductRepository {
 
     @Override
     public DataProduct save(TenantContext tenant, DataProduct product) {
-        UUID tenantId = UUID.fromString(tenant.value());
+        UUID tenantId = tenant.uuid();
         if (!product.tenantId().equals(tenantId)) {
             throw new IllegalArgumentException(
                     "Data product tenant ID does not match the transactional tenant context");
@@ -45,7 +43,8 @@ class JpaDataProductRepository implements DataProductRepository {
                         product.accessMode(), product.status(), product.snapshotId(),
                         product.rowCount(), product.outputSchema(), product.materializedAt(),
                         product.lastError(), product.createdBy(), product.createdAt(),
-                        product.builtAgainstVersionId()));
+                        product.builtAgainstVersionId(), product.originWorksheetId(),
+                        product.originTabId(), product.buildProvenance()));
 
         entity.setName(product.name());
         entity.setDescription(product.description());
@@ -57,38 +56,45 @@ class JpaDataProductRepository implements DataProductRepository {
         entity.setMaterializedAt(product.materializedAt());
         entity.setLastError(product.lastError());
         entity.setBuiltAgainstVersionId(product.builtAgainstVersionId());
+        entity.setBuildProvenance(product.buildProvenance());
 
         return toDomain(jpa.save(entity));
     }
 
     @Override
     public Optional<DataProduct> findById(TenantContext tenant, UUID productId) {
-        return jpa.findByIdAndTenantId(productId, UUID.fromString(tenant.value())).map(this::toDomain);
+        return jpa.findByIdAndTenantId(productId, tenant.uuid()).map(this::toDomain);
     }
 
     @Override
     public List<DataProduct> findByProject(TenantContext tenant, UUID projectId) {
         return jpa.findAllByTenantIdAndProjectIdOrderByCreatedAtDesc(
-                        UUID.fromString(tenant.value()), projectId)
+                        tenant.uuid(), projectId)
                 .stream().map(this::toDomain).toList();
     }
 
     @Override
     public List<DataProduct> findAll(TenantContext tenant) {
-        return jpa.findAllByTenantIdOrderByCreatedAtAsc(UUID.fromString(tenant.value()))
+        return jpa.findAllByTenantIdOrderByCreatedAtAsc(tenant.uuid())
                 .stream().map(this::toDomain).toList();
     }
 
     @Override
     public List<DataProduct> findByStatus(TenantContext tenant, DataProductStatus status) {
-        return jpa.findAllByTenantIdAndStatus(UUID.fromString(tenant.value()), status)
+        return jpa.findAllByTenantIdAndStatus(tenant.uuid(), status)
                 .stream().map(this::toDomain).toList();
     }
 
     @Override
     public void delete(TenantContext tenant, UUID productId) {
-        jpa.findByIdAndTenantId(productId, UUID.fromString(tenant.value()))
+        jpa.findByIdAndTenantId(productId, tenant.uuid())
                 .ifPresent(jpa::delete);
+    }
+
+    @Override
+    @org.springframework.transaction.annotation.Transactional(readOnly = true)
+    public List<UUID> tenantsWithVirtualProducts() {
+        return jpa.tenantIdsWithVirtualProducts();
     }
 
     @Override
@@ -115,6 +121,9 @@ class JpaDataProductRepository implements DataProductRepository {
                 e.getLastError(),
                 e.getCreatedBy(),
                 e.getCreatedAt(),
-                e.getBuiltAgainstVersionId());
+                e.getBuiltAgainstVersionId(),
+                e.getOriginWorksheetId(),
+                e.getOriginTabId(),
+                e.getBuildProvenance());
     }
 }

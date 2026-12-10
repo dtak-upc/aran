@@ -165,4 +165,34 @@ class DataProductTest {
 
         assertThat(ready.builtAgainstVersionId()).isNull();
     }
+
+    @Test
+    @DisplayName("a build records what it read, and going STALE or failing a later refresh keeps the last good build's account (UI Tier D6)")
+    void buildProvenanceFollowsTheBuildWhoseRowsAreServed() {
+        String first = "{\"leaves\":[{\"read\":\"COPY\"}]}";
+        String second = "{\"leaves\":[{\"read\":\"LIVE\"}]}";
+        DataProduct draft = DataProduct.draft(UUID.randomUUID(), TENANT, PROJECT, "p", null,
+                "SELECT Paper.title FROM Paper", SCHEMA_VERSION, null, NOW);
+        assertThat(draft.buildProvenance()).as("never built").isNull();
+
+        DataProduct ready = draft.materialized("snap-1", 10L, null, NOW, null, first);
+
+        assertThat(ready.buildProvenance()).isEqualTo(first);
+        assertThat(ready.withStatus(DataProductStatus.STALE).buildProvenance()).isEqualTo(first);
+        assertThat(ready.failed("boom").buildProvenance()).isEqualTo(first);
+        assertThat(ready.failed("boom").materialized("snap-2", 11L, null, NOW, null, second).buildProvenance())
+                .as("a successful rebuild replaces it").isEqualTo(second);
+        assertThat(ready.materialized("snap-3", 12L, null, NOW).buildProvenance())
+                .as("a caller that cannot say records none rather than keeping a stale account").isNull();
+    }
+
+    @Test
+    @DisplayName("a VIRTUAL product has no build, so no provenance")
+    void virtualProductsHaveNoProvenance() {
+        DataProduct ready = DataProduct.draft(UUID.randomUUID(), TENANT, PROJECT, "p", null,
+                "SELECT Paper.title FROM Paper", SCHEMA_VERSION, null, NOW,
+                ProductAccessMode.VIRTUAL).virtualReady(null);
+
+        assertThat(ready.buildProvenance()).isNull();
+    }
 }

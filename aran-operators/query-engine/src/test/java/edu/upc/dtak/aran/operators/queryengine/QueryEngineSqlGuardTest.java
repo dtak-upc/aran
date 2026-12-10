@@ -231,6 +231,39 @@ class QueryEngineSqlGuardTest {
     }
 
     @ParameterizedTest
+    @DisplayName("text the screen could lex differently from DuckDB is refused before it hides a reader")
+    @ValueSource(strings = {
+            "SELECT content AS c$x$ FROM read_text('/etc/hostname') WHERE 'a' <> '$x$'",
+            "SELECT content AS c$x$ FROM postgres_query('aran_attach_x', 'SELECT 1') WHERE 'a' <> '$x$'",
+            "SELECT 1 --\r, content FROM read_text('/etc/hostname')",
+            "SELECT 1FROM '/etc/passwd.csv'",
+            "SELECT 1 AS c\u2028e'\\' , content FROM read_text('/etc/hostname') --'",
+            "SELECT * FROM int_x WHERE a = 'unterminated",
+            "SELECT * FROM int_x /* unterminated",
+            "SELECT * FROM int_x WHERE a = $1",
+            "SELECT e'a'\n'\\' AS x, ' AS y, content FROM read_text($$/etc/hostname$$) WHERE e'\\'' <> 'zz'",
+            "SELECT * FROM int_x WHERE a IN (SELECT e'a'\r'\\' AS x, ' AS y, content FROM read_text('/etc/hostname') --')",
+            "SELECT 1 AS a\u0000, content FROM read_text('/etc/hostname')",
+    })
+    void refusesTextLexedDifferently(String sql) {
+        assertThat(accepted(sql)).as(sql).isFalse();
+    }
+
+    @ParameterizedTest
+    @DisplayName("client SQL cannot close the COPY ( … ) the server writes it into and choose the file")
+    @ValueSource(strings = {
+            "SELECT * FROM int_Paper) TO '/tmp/aran-copy-escape.csv' (FORMAT CSV) --",
+            "SELECT * FROM sources.src_paper) TO '/tmp/aran-copy-escape.csv' (FORMAT CSV) --",
+            "SELECT * FROM products.top_papers) TO '/tmp/aran-copy-escape.csv' (FORMAT CSV) --",
+            "SELECT * FROM products.top_papers) TO '/tmp/aran-copy-escape.csv' (FORMAT CSV) --\n",
+    })
+    void refusesClosingTheCopyWrap(String sql) {
+        assertThat(QueryEngineOperator.rejectIfNotReadOnly(sql))
+                .as(sql)
+                .contains("a closing bracket ')' has no opening bracket");
+    }
+
+    @ParameterizedTest
     @DisplayName("quoting or commenting a reader's name does not hide the call")
     @ValueSource(strings = {
             "SELECT * FROM \"read_csv_auto\"('/etc/passwd')",
@@ -502,7 +535,7 @@ class QueryEngineSqlGuardTest {
 
             try (Connection conn = DriverManager.getConnection("jdbc:duckdb:");
                  Statement stmt = conn.createStatement()) {
-                DuckDbExecutor.lockDownFilesystem(stmt, java.util.List.of(dir));
+                DuckDbExecutor.lockDownFilesystem(stmt, java.util.List.of(dir), java.util.List.of());
                 for (String sql : java.util.List.of(single, glob)) {
                     try (ResultSet rs = stmt.executeQuery(sql)) {
                         assertThat(rs.next()).as(sql).isTrue();

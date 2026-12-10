@@ -203,18 +203,12 @@ public final class HarvestPersistenceService {
             if (freshHarvested.isEmpty()) {
                 continue; // additive-only — see class javadoc
             }
-            List<ColumnProfile> merged = new ArrayList<>();
-            for (ColumnProfile existing : dataset.columns()) {
-                if (!HarvestedColumnProfiles.SUBJECT.equals(existing.subject())) {
-                    merged.add(existing); // keep every SNAPSHOT/WRAPPER_OUTPUT row as-is
-                }
-            }
-            merged.addAll(freshHarvested);
+            // A harvested row never names a class (HarvestedColumnProfiles.forTable), so
+            // (HARVESTED, null) is the whole HARVESTED generation; every other row is kept as-is.
+            Dataset updated = dataset.withProfileGeneration(
+                    HarvestedColumnProfiles.SUBJECT, null, freshHarvested);
             try {
-                datasets.save(tenant, new Dataset(
-                        dataset.id(), dataset.repositoryId(), dataset.name(), dataset.description(),
-                        dataset.snapshotId(), merged, dataset.graphJson(),
-                        dataset.bootstrapStatus()));
+                datasets.save(tenant, updated);
                 wrote = true;
             } catch (RuntimeException e) {
                 // Names the half AND the dataset. V44's own log line was DatasetService's
@@ -251,7 +245,7 @@ public final class HarvestPersistenceService {
             datasetIdByTable.putIfAbsent(dataset.name(), dataset.id());
         }
 
-        UUID tenantId = UUID.fromString(tenant.value());
+        UUID tenantId = tenant.uuid();
         List<DeclaredForeignKey> resolved = new ArrayList<>();
         for (Harvest.ForeignKey fk : harvest.declaredForeignKeys()) {
             UUID fromId = datasetIdByTable.get(fk.fromTable());

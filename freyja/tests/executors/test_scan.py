@@ -3,13 +3,13 @@ ScanQueryExecutor — federated profiling over a live scan binding.
 
 These tests run the REAL profiling suite against a REAL DuckDB scan of a
 real parquet file — ``read_parquet('<local file>')`` standing in for the
-remote scans (``iceberg_scan``/``postgres_scan``) that cannot run offline,
-via the test-only ``allow_local_files=True``. What the local stand-in
-proves is exactly what transfers: the profiler's composed SQL, the
-wrapper-as-view substitution, the DESCRIBE-driven column selection and the
-thread-safe fan-out all execute over a *scan-bound* ``snapshot`` relation
-rather than a lake view. What it cannot prove — a real remote scan — is
-register-gated (V54).
+remote reads (``iceberg_scan``, an attached Postgres/MySQL catalog's table)
+that cannot run offline, via the test-only ``allow_local_files=True``. What
+the local stand-in proves is exactly what transfers: the profiler's composed
+SQL, the wrapper-as-view substitution, the DESCRIBE-driven column selection
+and the thread-safe fan-out all execute over a *scan-bound* ``snapshot``
+relation rather than a lake view. What it cannot prove — a real remote
+scan — is register-gated (V54).
 """
 from __future__ import annotations
 
@@ -23,11 +23,12 @@ from freyja.executors.scan import (
     _apply_local_lockdown,
     _check_scan_expression,
     _check_setup_sql,
-    _conninfo_spellings,
+    _manifest_check_sql,
     _redact,
 )
 from freyja.profiling import metrics
 from freyja.profiling.profiler import ProfileOptions, profile_snapshot
+from freyja.tests.support import SENTINEL, postgres_extension_loads, unreachable_postgres_binding
 
 
 @pytest.fixture
@@ -194,6 +195,64 @@ def test_local_read_is_rejected_without_the_test_only_flag(tmp_path):
     assert "/etc/passwd" not in str(e.value)
 
 
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "iceberg_scan('/var/lib/aran/t/metadata/v1.metadata.json')",
+        "iceberg_scan('file:///var/lib/aran/t/metadata/v1.metadata.json')",
+        "iceberg_scan('gs://b/t/metadata/v1.metadata.json')",
+    ],
+)
+def test_an_iceberg_scan_must_read_a_remote_location(expression):
+    # iceberg_scan reads its metadata, manifests and data files through the
+    # same filesystems read_* do, and the local lockdown below runs only
+    # after setup: the screen is what keeps a local table out.
+    with pytest.raises(FederatedScanRejected) as e:
+        _check_scan_expression(expression, False, set())
+    assert "/var/lib" not in str(e.value)
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "iceberg_scan('s3://lake/db/t/metadata/00001.metadata.json')",
+        "iceberg_scan('s3a://lake/db/t/metadata/00001.metadata.json')",
+        "iceberg_scan('https://aran.example/api/iceberg/files/p/s1/metadata/v1.metadata.json')",
+        "read_parquet('s3://lake/k.parquet')",
+    ],
+)
+def test_the_remote_reads_aran_emits_pass_the_screen(expression):
+    _check_scan_expression(expression, False, set())
+
+
+def test_an_iceberg_scan_is_checked_through_its_own_literal():
+    # The check reads the manifests through iceberg_metadata over the very
+    # literal the screen accepted; a scan spelled any other way would bind
+    # unchecked, and an unreadable manifest then aborts the sidecar.
+    assert _manifest_check_sql("iceberg_scan('s3://lake/db/it''s/v1.metadata.json')") == (
+        "SELECT count(*) FROM iceberg_metadata('s3://lake/db/it''s/v1.metadata.json')"
+    )
+    assert _manifest_check_sql("read_parquet('s3://lake/k.parquet')") is None
+    with pytest.raises(FederatedScanRejected):
+        _manifest_check_sql(
+            "iceberg_scan('s3://lake/db/t/metadata/v1.metadata.json', allow_moved_paths => true)"
+        )
+
+
+def test_an_iceberg_scan_after_another_read_is_refused_not_left_unchecked():
+    # The screen looks at the leading call only, so an iceberg_scan later in
+    # the expression would bind without its manifests being read first.
+    for expression in (
+        "read_parquet('s3://a/x.parquet'), iceberg_scan('http://127.0.0.1:1/m.json')",
+        "read_parquet('s3://a/x.parquet') UNION ALL SELECT * FROM ICEBERG_SCAN('s3://a/m.json')",
+        "read_parquet('s3://a/x.parquet'), \"iceberg_scan\"('s3://a/m.json')",
+    ):
+        with pytest.raises(FederatedScanRejected):
+            _manifest_check_sql(expression)
+    # A literal that merely spells the name is a path, not a call.
+    assert _manifest_check_sql("read_parquet('s3://lake/iceberg_scan/k.parquet')") is None
+
+
 def test_setup_statements_are_limited_to_install_load_create_secret(parquet_file):
     for bad in (
         "COPY snapshot TO '/tmp/exfil.parquet'",
@@ -334,7 +393,8 @@ _PG_SECRET = (
     "PASSWORD 's3cret')"
 )
 _PG_ATTACH = (
-    f"ATTACH IF NOT EXISTS '' AS {_ALIAS} (TYPE postgres, SECRET {_PG_SECRET_NAME}, READ_ONLY)"
+    f"ATTACH IF NOT EXISTS 'connect_timeout=10' AS {_ALIAS}"
+    f" (TYPE postgres, SECRET {_PG_SECRET_NAME}, READ_ONLY)"
 )
 _PG_SETUP = ["INSTALL postgres", "LOAD postgres", _PG_SECRET, _PG_ATTACH]
 _PG_EXPRESSION = f'{_ALIAS}."public"."papers"'
@@ -372,8 +432,10 @@ def test_a_loosened_postgres_setup_statement_is_rejected(bad):
 @pytest.mark.parametrize(
     "bad_attach",
     [
-        _PG_ATTACH.replace("''", "'/var/lib/aran/other.duckdb'"),
-        _PG_ATTACH.replace("''", "'host=evil dbname=x'"),
+        _PG_ATTACH.replace("'connect_timeout=10'", "'/var/lib/aran/other.duckdb'"),
+        _PG_ATTACH.replace("'connect_timeout=10'", "'host=evil dbname=x'"),
+        _PG_ATTACH.replace("'connect_timeout=10'", "'connect_timeout=10 host=evil'"),
+        _PG_ATTACH.replace("'connect_timeout=10'", "'connect_timeout=10;'"),
         _PG_ATTACH.replace(", READ_ONLY)", ")"),
         _PG_ATTACH.replace(_ALIAS, "src"),
         _PG_ATTACH.replace(f"SECRET {_PG_SECRET_NAME}", "SECRET someone_elses"),
@@ -382,6 +444,19 @@ def test_a_loosened_postgres_setup_statement_is_rejected(bad):
 def test_a_loosened_postgres_attach_is_rejected(bad_attach):
     with pytest.raises(FederatedScanRejected):
         _check_setup_sql([*_PG_SETUP[:3], bad_attach])
+
+
+def test_the_postgres_attach_without_its_connect_timeout_still_passes():
+    # A binding built before the timeout was added carries an empty path.
+    plain = _PG_ATTACH.replace("'connect_timeout=10'", "''")
+    assert _check_setup_sql([*_PG_SETUP[:3], plain]) == {_ALIAS}
+
+
+def test_a_mysql_attach_may_not_carry_a_connect_timeout():
+    # The mysql extension refuses the option; only the empty path is Aran's.
+    timed = _MYSQL_ATTACH.replace("''", "'connect_timeout=10'")
+    with pytest.raises(FederatedScanRejected):
+        _check_setup_sql([*_MYSQL_SETUP[:4], timed])
 
 
 def test_postgres_scan_is_no_longer_admitted():
@@ -448,46 +523,6 @@ def test_local_lockdown_actually_restricts_and_cannot_be_reopened(parquet_file):
 
 # ---- credential hygiene: no DuckDB text carries a password out ---- #
 
-# A password that defeats the naive `password=\S+` scrub: a space, then
-# libpq's \' escape, then a backslash. PostgresEngine.dsn quotes it exactly
-# like this, and Names.sqlLiteral then doubles every single quote.
-_SENTINEL = "hunter2 sen\\'ti\\\\nel"
-
-
-def _postgres_scan(password: str) -> str:
-    conninfo = (
-        f"dbname='srcdb' user='u' password='{password}' host='127.0.0.1' port=1"
-    )
-    return "postgres_scan('" + conninfo.replace("'", "''") + "', 'public', 'venue')"
-
-
-def _postgres_attach_setup(password: str) -> list[str]:
-    """The binding Aran emits for a live Postgres source, pointed at a port
-    nothing listens on: the ATTACH fails, and its error is what a caller
-    would see."""
-    literal = password.replace("'", "''")
-    secret = (
-        f"CREATE OR REPLACE TEMPORARY SECRET {_PG_SECRET_NAME} (TYPE postgres, "
-        f"HOST '127.0.0.1', PORT 1, DATABASE 'srcdb', USER 'u', PASSWORD '{literal}')"
-    )
-    return ["INSTALL postgres", "LOAD postgres", secret, _PG_ATTACH]
-
-
-_PG_UNREACHABLE_TABLE = f'{_ALIAS}."public"."venue"'
-
-
-def _postgres_extension_loads() -> bool:
-    con = duckdb.connect()
-    try:
-        con.execute("INSTALL postgres")
-        con.execute("LOAD postgres")
-        return True
-    except Exception:
-        return False
-    finally:
-        con.close()
-
-
 @pytest.mark.parametrize(
     ("message", "leak"),
     [
@@ -506,8 +541,7 @@ def _postgres_extension_loads() -> bool:
         ("... pwd=bare2 host=h ...", "bare2"),
         # Unterminated: everything after the opening quote may be the value.
         ("... host=h password='unterminated tail", "tail"),
-        # The SQL-literal spelling, every quote doubled, with no conninfo to
-        # match it against: masked by the pattern alone.
+        # The SQL-literal spelling, every quote doubled: masked by the pattern.
         ("... password=''p w\\''d\\\\'' host=''h'' ...", "d\\\\"),
     ],
 )
@@ -518,29 +552,15 @@ def test_the_scrubber_redacts_every_libpq_password_spelling(message, leak):
     assert "host=" in scrubbed, "the host diagnostic is what a user can act on"
 
 
-def test_the_dsn_is_redacted_whole_even_in_its_sql_literal_spelling():
-    # A binder error can echo the expression as written — every quote
-    # doubled — where no keyword=value scrub recognizes the value. The
-    # exact conninfo, in either spelling, is replaced outright.
-    expression = _postgres_scan(_SENTINEL)
-    literal = expression[len("postgres_scan('"):expression.index("', 'public'")]
-    message = f"Binder Error: no such table in {expression}"
-    scrubbed = _redact(message, _conninfo_spellings(expression))
-    assert literal not in scrubbed
-    assert "hunter2" not in scrubbed
-    assert "<dsn redacted>" in scrubbed
-
-
 def test_a_failed_attach_never_echoes_the_password():
     # The binding Aran emits since the attached-catalog read: the password
     # lives in the secret, the ATTACH is what dials the source, and its
     # error is the one a caller sees.
-    if not _postgres_extension_loads():
+    if not postgres_extension_loads():
         pytest.skip("DuckDB's postgres extension is not installable here")
+    expression, setup_sql = unreachable_postgres_binding(SENTINEL)
     with pytest.raises(ScanQueryError) as e:
-        ScanQueryExecutor(
-            _PG_UNREACHABLE_TABLE, setup_sql=_postgres_attach_setup(_SENTINEL),
-        )
+        ScanQueryExecutor(expression, setup_sql=setup_sql)
     message = str(e.value)
     assert "federated setup statement 3 (ATTACH) failed" in message
     assert "hunter2" not in message

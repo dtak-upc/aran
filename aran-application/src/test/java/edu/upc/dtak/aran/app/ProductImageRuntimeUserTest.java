@@ -2,7 +2,9 @@ package edu.upc.dtak.aran.app;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import edu.upc.dtak.aran.core.testing.RepoRoot;
 import edu.upc.dtak.aran.core.util.DuckDbSession;
+import edu.upc.dtak.aran.core.util.Names;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URISyntaxException;
@@ -56,12 +58,14 @@ class ProductImageRuntimeUserTest {
     void duckDbReachesTheExtensionLookup() throws Exception {
         ImageFromDockerfile image = new ImageFromDockerfile()
                 .withFileFromString("Dockerfile", runtimeStage(Files.readString(
-                        repositoryRoot().resolve("Dockerfile"), StandardCharsets.UTF_8)));
+                        RepoRoot.find().resolve("Dockerfile"), StandardCharsets.UTF_8)));
         Path driver = codeSource(Class.forName("org.duckdb.DuckDBDriver"));
 
         try (GenericContainer<?> probe = new GenericContainer<>(image)
                 .withCopyFileToContainer(MountableFile.forHostPath(driver), "/probe/duckdb.jar")
                 .withCopyToContainer(classFile(DuckDbSession.class), "/probe/classes/" + classPath(DuckDbSession.class))
+                // The session quotes its temporary directory with Names, which needs no class of its own.
+                .withCopyToContainer(classFile(Names.class), "/probe/classes/" + classPath(Names.class))
                 .withCopyToContainer(classFile(DuckDbExtensionInstallProbe.class),
                         "/probe/classes/" + classPath(DuckDbExtensionInstallProbe.class))
                 .withCommand("java", "-cp", "/probe/duckdb.jar:/probe/classes",
@@ -140,14 +144,5 @@ class ProductImageRuntimeUserTest {
 
     private static Path codeSource(Class<?> type) throws URISyntaxException {
         return Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI());
-    }
-
-    private static Path repositoryRoot() {
-        Path dir = Path.of(System.getProperty("user.dir")).toAbsolutePath();
-        while (dir != null && !Files.exists(dir.resolve("settings.gradle"))) {
-            dir = dir.getParent();
-        }
-        assertThat(dir).as("repository root above " + System.getProperty("user.dir")).isNotNull();
-        return dir;
     }
 }

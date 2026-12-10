@@ -3,6 +3,8 @@ package edu.upc.dtak.aran.operators.bootstrapping;
 import edu.upc.dtak.aran.core.domain.IcebergCatalogClient;
 import edu.upc.dtak.aran.core.domain.IcebergRestRepository;
 import edu.upc.dtak.aran.core.domain.IcebergTableExtractor;
+import edu.upc.dtak.aran.core.domain.ParquetExtract;
+import edu.upc.dtak.aran.core.net.OutboundAddressGuard;
 import edu.upc.dtak.aran.core.source.DuckDbHttpSecret;
 import edu.upc.dtak.aran.core.source.DuckDbS3Config;
 import edu.upc.dtak.aran.core.source.IcebergScanExpression;
@@ -15,6 +17,8 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import org.jspecify.annotations.NullMarked;
 import org.jspecify.annotations.Nullable;
@@ -40,26 +44,33 @@ import org.springframework.stereotype.Component;
 public final class DuckDbIcebergTableExtractor implements IcebergTableExtractor {
 
     private final @Nullable IcebergCatalogClient catalog;
+    private final OutboundAddressGuard addressGuard;
 
-    public DuckDbIcebergTableExtractor(Optional<IcebergCatalogClient> catalog) {
+    public DuckDbIcebergTableExtractor(Optional<IcebergCatalogClient> catalog,
+                                       OutboundAddressGuard addressGuard) {
         this.catalog = catalog.orElse(null);
+        this.addressGuard = addressGuard;
     }
 
     @Override
-    public Extracted extract(IcebergRestRepository repository, String tableIdentifier, long maxBytes) {
+    public ParquetExtract extract(IcebergRestRepository repository, String tableIdentifier, long maxBytes) {
         if (catalog == null) {
             throw new IllegalStateException(
                     "this build has no Iceberg catalog client on its classpath");
         }
-        String metadataLocation = catalog.loadTable(repository, tableIdentifier).metadataLocation();
+        // Both planes are dialled below and the stored hosts may have resolved to nothing when
+        // they were saved: screen them now, before the catalog call.
+        addressGuard.checkRepository(repository);
+        IcebergCatalogClient.IcebergTable table = catalog.loadTable(repository, tableIdentifier);
+        addressGuard.checkIcebergTable(tableIdentifier, table);
+        String metadataLocation = table.metadataLocation();
         String scanExpr = IcebergScanExpression.forMetadataLocation(metadataLocation);
-        DuckDbS3Config s3 = new DuckDbS3Config(repository.provider(), repository.endpoint(),
-                repository.accessKey(), repository.secretKey(), repository.region());
+        DuckDbS3Config s3 = DuckDbS3Config.from(repository);
 
-        Path parquet = null;
+        Path workDir = null;
         try {
-            parquet = Files.createTempFile("aran-iceberg-extract-", ".parquet");
-            String targetLiteral = Names.sqlLiteral(parquet.toAbsolutePath().toString());
+            workDir = Files.createTempDirectory("aran-iceberg-extract-");
+            Path parquet = workDir.resolve("copy.parquet");
 
             try (Connection conn = DuckDbSession.open();
                  Statement stmt = conn.createStatement()) {
@@ -77,41 +88,34 @@ public final class DuckDbIcebergTableExtractor implements IcebergTableExtractor 
                     throw new IllegalStateException(
                             "failed to bind S3 credentials for Iceberg table '" + tableIdentifier + "'");
                 }
-                // A catalog serving its files over HTTP (another Aran's produce surface does)
-                // authenticates file reads with the catalog's own bearer — the live path's rule
-                // (QueryEngineOperator.icebergReadExpression). Without it every read was a 401.
-                if (metadataLocation.startsWith("http")
-                        && repository.token() != null && !repository.token().isBlank()) {
+                if (IcebergScanExpression.needsBearer(metadataLocation, repository.token())) {
                     try {
-                        stmt.execute(DuckDbHttpSecret.createSecretSql(
-                                "aran_ice_extract_http", repository.token(), null));
+                        stmt.execute(DuckDbHttpSecret.createSecretSql("aran_ice_extract_http",
+                                repository.token(), IcebergScanExpression.httpScope(metadataLocation)));
                     } catch (SQLException e) {
                         throw new IllegalStateException("failed to bind the catalog's bearer"
                                 + " token for Iceberg table '" + tableIdentifier + "'");
                     }
                 }
 
-                Files.deleteIfExists(parquet);
+                stmt.execute(IcebergScanExpression.KEEP_FETCHED_METADATA);
+                lockDown(stmt, workDir, IcebergScanExpression.readPrefixes(table));
+                // Before the COPY binds the scan: a manifest the scan cannot read aborts the
+                // process on this engine, where the check fails the job naming the table.
+                IcebergScanExpression.checkManifestsReadable(sql -> {
+                    try (ResultSet row = stmt.executeQuery(sql)) {
+                        row.next();
+                    }
+                }, tableIdentifier, metadataLocation);
+
+                // scanExpr names the metadata location only — no credential.
                 try {
-                    stmt.execute("COPY (SELECT * FROM " + scanExpr + ") TO '" + targetLiteral
-                            + "' (FORMAT PARQUET)");
-                } catch (SQLException e) {
-                    // scanExpr names the metadata location only — no credential — so echoing the
-                    // message is safe and is the most useful thing when a location or key is wrong.
-                    throw new IllegalStateException(
-                            "failed to copy Iceberg table '" + tableIdentifier + "': "
-                            + e.getMessage(), e);
+                    return ParquetCopy.copy(stmt, scanExpr, parquet, maxBytes,
+                            "Iceberg table '" + tableIdentifier + "'", "table '" + tableIdentifier + "'");
+                } catch (IllegalStateException e) {
+                    String explained = IcebergScanExpression.explainRefusedRead(e.getMessage());
+                    throw explained.equals(e.getMessage()) ? e : new IllegalStateException(explained, e);
                 }
-
-                long sizeBytes = Files.size(parquet);
-                if (sizeBytes > maxBytes) {
-                    throw new IllegalStateException("table '" + tableIdentifier + "' produced "
-                            + sizeBytes + " bytes of parquet, over the " + maxBytes
-                            + "-byte import ceiling");
-                }
-
-                long rowCount = countRows(stmt, targetLiteral);
-                return new Extracted(Files.readAllBytes(parquet), rowCount);
             }
         } catch (SQLException e) {
             throw new IllegalStateException("DuckDB error copying Iceberg table: " + e.getMessage(), e);
@@ -119,9 +123,10 @@ public final class DuckDbIcebergTableExtractor implements IcebergTableExtractor 
             throw new IllegalStateException("failed to stage the Iceberg copy of '"
                     + tableIdentifier + "': " + e.getMessage(), e);
         } finally {
-            if (parquet != null) {
+            if (workDir != null) {
                 try {
-                    Files.deleteIfExists(parquet);
+                    Files.deleteIfExists(workDir.resolve("copy.parquet"));
+                    Files.deleteIfExists(workDir);
                 } catch (IOException ignored) {
                     // The bytes are already read; a leftover temp file is not worth failing an
                     // otherwise successful copy.
@@ -130,10 +135,25 @@ public final class DuckDbIcebergTableExtractor implements IcebergTableExtractor 
         }
     }
 
-    private static long countRows(Statement stmt, String targetLiteral) throws SQLException {
-        try (ResultSet rs = stmt.executeQuery(
-                "SELECT count(*) FROM read_parquet('" + targetLiteral + "')")) {
-            return rs.next() ? rs.getLong(1) : 0L;
+    /**
+     * Confines the scratch connection to its own directory and the table's remote prefixes before
+     * the copy reads a row, so a data file the table's manifests place on another host, or on this
+     * machine's disk, is refused by DuckDB rather than copied into the member's dataset. The same
+     * three statements, in the same order, as the query engine's lockdown, whose javadoc records
+     * what they were verified to do on the pinned engine; this module cannot call it. The
+     * {@code duckdb_secrets()} read starts the secret manager, which otherwise reads its directory
+     * under the home folder on first use and is refused there once locked.
+     */
+    private static void lockDown(Statement stmt, Path workDir, List<String> remotePrefixes)
+            throws SQLException {
+        stmt.execute("SELECT count(*) FROM duckdb_secrets()");
+        List<String> entries = new ArrayList<>();
+        entries.add("'" + Names.sqlLiteral(workDir.toAbsolutePath().toString()) + "'");
+        for (String prefix : remotePrefixes) {
+            entries.add("'" + Names.sqlLiteral(prefix) + "'");
         }
+        stmt.execute("SET allowed_directories=[" + String.join(", ", entries) + "]");
+        stmt.execute("SET enable_external_access=false");
+        stmt.execute("SET lock_configuration=true");
     }
 }

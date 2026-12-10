@@ -10,7 +10,6 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
 import java.time.Duration;
-import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.security.core.context.SecurityContextHolder;
@@ -104,16 +103,8 @@ public class RateLimitingFilter extends OncePerRequestFilter {
             .build();
 
     public RateLimitingFilter(Mode mode) {
-        this(mode, PRE_AUTH_TOKEN_REQUESTS_PER_MINUTE);
-    }
-
-    /**
-     * @param preAuthTokenPerMinute ceiling for the pre-auth {@code iptoken:} tier. Exists so a
-     *                              test can prove the flood cap trips without issuing thousands
-     *                              of requests; production always uses the default.
-     */
-    public RateLimitingFilter(Mode mode, int preAuthTokenPerMinute) {
-        this(mode, preAuthTokenPerMinute, ANON_REQUESTS_PER_MINUTE, AUTHED_REQUESTS_PER_MINUTE);
+        this(mode, PRE_AUTH_TOKEN_REQUESTS_PER_MINUTE, ANON_REQUESTS_PER_MINUTE,
+                AUTHED_REQUESTS_PER_MINUTE);
     }
 
     /** Every ceiling explicit; see the field javadoc for who overrides them and why. */
@@ -172,8 +163,7 @@ public class RateLimitingFilter extends OncePerRequestFilter {
             // client driving it — offers a user and a password, not a header. Without this a JDBC
             // session lands in the anonymous tier and 429s partway through a large result, since
             // one HTTP request is one fetched frame.
-            String authz = request.getHeader(HttpHeaders.AUTHORIZATION);
-            if (authz != null && (authz.startsWith("Bearer ") || authz.startsWith("Basic "))) {
+            if (AuthMethod.of(request) != null) {
                 return "iptoken:" + request.getRemoteAddr();
             }
             return "ip:" + request.getRemoteAddr();

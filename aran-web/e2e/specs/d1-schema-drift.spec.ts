@@ -14,21 +14,23 @@ test.describe.configure({ mode: 'serial' });
  *
  * The defect this guards: re-bootstrapping a dataset used to clear its named
  * graph and write the new one unconditionally (`clearGraph` then `addTriples`,
- * no question asked). Because `BootstrapEngine.sourceClassIri` interpolates the
- * dataset NAME into every class and property IRI, renaming a dataset and
- * re-bootstrapping re-minted the entire source graph while the file underneath
- * was untouched — orphaning every `ModelMapping` that referenced the old IRIs,
- * with no warning. The break surfaced much later, as a compile-time
- * "not an rdf:Property" or a DuckDB binder error at query time.
+ * no question asked), so a source whose columns moved orphaned every
+ * `ModelMapping` that referenced the old IRIs, with no warning. The break
+ * surfaced much later, as a compile-time "not an rdf:Property" or a DuckDB
+ * binder error at query time.
  *
- * Renaming is therefore not a contrived way to force drift here: it is the one
- * drift case a user can reach entirely through the UI today, and it is exactly
- * the case that was silently destructive.
+ * Until UI Tier C3 the drift trigger here was a dataset RENAME: the name seeded
+ * every IRI, so renaming re-minted the whole source graph. Since C3 (UI-OD8) the
+ * name is an immutable identifier and people rename the display label, which
+ * re-mints nothing — test 2 now asserts exactly that. The drift a user reaches
+ * through the UI is the real-world one instead (J2-F23): a new version of the
+ * file in which a mapped column was renamed. The new version is checked BEFORE
+ * it is attached and held for review, so the published schema keeps answering
+ * while a person decides.
  *
- * NEVER EXECUTED — written without a Docker daemon, like `s1-query-stress`.
- * Every assertion is reasoned from the code rather than observed. On the first
- * real run, treat a failure as "the test is probably wrong" until proven
- * otherwise, and check the notes on each test below first.
+ * Tests 2 and 3 were rewritten in UI Tier C3 without a live stack (the new-version flow and the
+ * label): their first `make e2e` run is their first observation, so treat a failure there as
+ * "the test is probably wrong" until proven otherwise, and check the notes on each step first.
  */
 
 /** `EXPECTED.acmTitles` is a readonly tuple under `as const`; copy to use `includes`. */
@@ -108,54 +110,60 @@ test('an unchanged source re-bootstraps without interrupting anyone', async ({
   });
 });
 
-test('renaming a dataset breaks its mappings, and the gate refuses to write', async ({
+test('a new label re-mints nothing; a new version that renames a mapped column is held for review', async ({
   datasets, drift, workbench,
 }) => {
-  await test.step('Rename the dataset behind the source', async () => {
+  await test.step('Give the dataset a display label', async () => {
     await datasets.goto();
-
-    // Re-mints every IRI in acm's source graph. Nothing about the FILE changes.
-    await drift.rename('acm', 'acm-renamed');
+    // UI-OD8: the label is what a person renames. The identifier — and every IRI minted from it
+    // — stays, so a re-read of the untouched file must find nothing to report.
+    await drift.relabel('acm', 'ACM papers (quarterly export)');
   });
 
-  await test.step('Re-read the source\'s schema and land in the review panel', async () => {
-    await drift.openLocalGraph('acm-renamed');
-    await drift.reBootstrapExpectingReview();
+  await test.step('Re-read the schema: a label changed no IRI, so nothing has drifted', async () => {
+    await drift.openLocalGraph('acm');
+    await drift.reBootstrapExpectingApply();
+    await drift.closeLocalGraph();
+    await drift.waitForStatus('acm', 'Ready');
   });
 
-  await test.step('Read the verdict: the rename would break what depends on it', async () => {
-    // The verdict has to name the severity, not merely report that something moved:
-    // the whole point of the impact analysis is that a change nobody mapped is INFO
-    // and this one is not.
+  await test.step('Upload a new version in which the mapped author_ref column is renamed', async () => {
+    // acm_papers_v2.csv is acm_papers.csv with author_ref renamed to author_id, row for row: the
+    // join to researchers uses author_ref, so applying this version would break it.
+    await drift.uploadNewVersion('acm', 'acm_papers_v2.csv');
+  });
+
+  await test.step('See the new version held for review, not applied and not failed', async () => {
+    // DRIFTED, not FAILED: nothing went wrong and there is nothing to retry — a decision waits.
+    await drift.waitForStatus('acm', 'SCHEMA DRIFT');
+  });
+
+  await test.step('Review the held version from the row: the rename would break what depends on it', async () => {
+    await drift.reviewChanges('acm');
+    // The verdict has to name the severity, not merely report that something moved: the whole
+    // point of the impact analysis is that a change nobody mapped is INFO and this one is not.
     expect(await drift.verdict()).toContain('BREAKING');
     expect(await drift.verdictReason()).toContain('break');
 
-    // A dataset rename is ONE finding, not one per column. The diff keys classes on
-    // their iterator precisely so this does not read as "every column dropped" —
-    // if CLASS_IRI_CHANGED is missing and COLUMN_REMOVED rows appear instead, the
-    // iterator-keying has regressed.
+    // One column gone and one arrived is ONE finding — a proposed rename — not a removal plus an
+    // addition. If COLUMN_RENAMED is missing and COLUMN_REMOVED appears, the 1:1 pairing (or the
+    // iterator keying that matches the classes first) has regressed.
     const kinds = await drift.impactKinds();
-    expect(kinds, `impact kinds were: ${kinds.join(', ')}`).toContain('CLASS_IRI_CHANGED');
+    expect(kinds, `impact kinds were: ${kinds.join(', ')}`).toContain('COLUMN_RENAMED');
     expect(kinds).not.toContain('COLUMN_REMOVED');
   });
 
-  await test.step('Decline the change and keep the current schema', async () => {
-    // Decline. This is the regression guard for the original defect.
+  await test.step('Decide later: the version stays held', async () => {
+    // The regression guard for the original defect: nothing was written, and declining writes
+    // nothing either.
     await drift.keepCurrentSchema();
-    await drift.closeLocalGraph();
-  });
-
-  await test.step('See the source flagged as drifted rather than failed', async () => {
-    // DRIFTED, not FAILED: nothing went wrong and there is nothing to retry.
-    expect(await drift.statusBadge('acm-renamed')).toBe('SCHEMA DRIFT');
+    expect(await drift.statusBadge('acm')).toBe('SCHEMA DRIFT');
   });
 
   const { acmClass, researchersClass } = await test.step('Confirm the published schema is still intact', async () => {
-    // And the part that actually mattered — the previous graph is still live, so
-    // the query that worked in test 1 still works. Before this change the graph
-    // would have been cleared and rewritten under new IRIs, and this query would
-    // fail. An assertion that only checked the badge would pass even if the write
-    // had gone ahead.
+    // And the part that actually mattered — the held version was never attached, so the query
+    // that worked in test 1 still reads the old copy through the old graph. An assertion that
+    // only checked the badge would pass even if the write had gone ahead.
     await workbench.goto();
     const classNames = await workbench.waitForCatalogClasses();
     const acmClass = classNames.find((n) => /acm/i.test(n));
@@ -173,49 +181,43 @@ test('renaming a dataset breaks its mappings, and the gate refuses to write', as
   });
 });
 
-test('repairing the rename repoints the mappings and lets the write through', async ({
+test('repairing the rename repoints the mappings and applies the held version', async ({
   datasets, drift,
 }) => {
-  await test.step('Re-read the renamed source\'s schema', async () => {
+  await test.step('Review the held version again', async () => {
     await datasets.goto();
-    await drift.openLocalGraph('acm-renamed');
-    await drift.reBootstrapExpectingReview();
+    await drift.reviewChanges('acm');
   });
 
   await test.step('See that the panel offers to repoint what the rename broke', async () => {
-    // A re-minted class IRI carries a replacement, so the panel must offer to
-    // repoint rather than only reporting the damage. If this is false the repair
-    // path is unreachable and the only remaining option is "apply anyway", which
-    // leaves the mappings dangling.
+    // A proposed column rename carries its replacement, so the panel must offer to repoint
+    // rather than only reporting the damage. If this is false the repair path is unreachable and
+    // the only remaining option is "apply anyway", which leaves the mappings dangling.
     expect(await drift.offersRepair()).toBe(true);
   });
 
-  await test.step('Repair the mappings and let the new schema through', async () => {
+  await test.step('Repair the mappings and apply the new version', async () => {
     await drift.repairAndApply();
-    await drift.closeLocalGraph();
   });
 
   await test.step('Wait for the source to come back to a ready graph', async () => {
-    // The candidate is now live, so the row leaves DRIFTED. It goes back through
-    // PENDING while the bootstrap job runs, which is why this waits rather than
-    // reading the badge once.
-    await drift.waitForStatus('acm-renamed', 'Ready');
+    // The held version is now attached and bootstrapped; the row leaves DRIFTED once the apply
+    // job lands, which is why this waits rather than reading the badge once.
+    await drift.waitForStatus('acm', 'Ready');
   });
 
   await test.step('Re-read the schema once more: nothing is left to repair', async () => {
-    // A second check now finds nothing: the repair advanced the baseline to the
-    // shape that is actually live. If the fingerprint had been recorded at check
-    // time rather than after applying, this would report drift against a schema
-    // that was never installed.
-    await drift.openLocalGraph('acm-renamed');
+    // A second check now finds nothing: applying advanced the baseline to the shape that is
+    // actually live. If the fingerprint had been recorded at check time rather than after
+    // applying, this would report drift against a schema that was never installed.
+    await drift.openLocalGraph('acm');
     await drift.reBootstrapExpectingApply();
     await drift.closeLocalGraph();
   });
 
-  // NOTE, deliberately not asserted here: the OQL query from tests 1 and 2 does
-  // NOT work at this point, and should not. Repair repoints the MAPPINGS, and
-  // flags the model `rebuildRequired`, but the promoted integrated graph still
-  // holds material derived from the old IRIs until it is recompiled. Asserting
-  // the query works here would be asserting a bug. The re-integrate/promote loop
-  // is B5's territory; what this test owns is that the repair happened at all.
+  // NOTE, deliberately not asserted here: the OQL query from tests 1 and 2 does NOT work at this
+  // point, and should not. Repair repoints the MAPPINGS, and flags the model `rebuildRequired`,
+  // but the promoted integrated graph still holds material derived from the old column until it
+  // is recompiled. Asserting the query works here would be asserting a bug. The
+  // re-integrate/promote loop is B5's territory; what this test owns is that the repair happened.
 });

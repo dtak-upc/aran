@@ -1,5 +1,8 @@
 package edu.upc.dtak.aran.app.web;
 
+import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
+import io.swagger.v3.oas.annotations.tags.Tag;
 import edu.upc.dtak.aran.app.identity.CurrentUserResolver;
 import edu.upc.dtak.aran.core.domain.DatasetRefresh;
 import edu.upc.dtak.aran.core.domain.Job;
@@ -31,6 +34,7 @@ import org.springframework.web.bind.annotation.RestController;
  * representation here at all, which is the honest wire shape for "an uploaded file cannot be
  * refreshed".
  */
+@Tag(name = "Datasets")
 @RestController
 @NullMarked
 @RequestMapping("/api/projects/{projectId}/repositories/{repositoryId}/datasets")
@@ -47,10 +51,12 @@ public class DatasetRefreshController {
     /**
      * Every refresh policy under this repository.
      *
-     * <p>Keyed by dataset id and returned as a list rather than merged into the dataset payload:
-     * most datasets have no entry, and adding a null-heavy block to every dataset response to say
-     * so would make "not refreshable" and "refreshable, never refreshed" look the same.
+     * <p>Keyed by dataset id. The dataset LIST routes carry the same shape per row as
+     * {@code refresh} (J2-F17: a list needs its freshness column without a read per repository),
+     * where "not refreshable" is a null {@code refresh} and "refreshable, never refreshed" is a
+     * {@code refresh} with a null {@code lastRefreshAt} — the two still never look the same.
      */
+    @Operation(operationId = "listRefreshPolicies")
     @GetMapping("/refresh-policies")
     public List<RefreshResponse> listPolicies(@PathVariable UUID projectId,
                                               @PathVariable UUID repositoryId) {
@@ -62,6 +68,9 @@ public class DatasetRefreshController {
     }
 
     /** This dataset's policy, or 404 if it has no upstream to refresh from. */
+    @Operation(operationId = "getRefreshPolicy")
+    @ApiResponse(responseCode = "404", description = "The dataset has no refresh policy (an empty body), or nothing the caller can "
+            + "read is at this address (a problem body).")
     @GetMapping("/{datasetId}/refresh-policy")
     public ResponseEntity<RefreshResponse> getPolicy(@PathVariable UUID projectId,
                                                      @PathVariable UUID repositoryId,
@@ -72,6 +81,7 @@ public class DatasetRefreshController {
                 .orElseGet(() -> ResponseEntity.notFound().build());
     }
 
+    @Operation(operationId = "setRefreshPolicy")
     @PutMapping("/{datasetId}/refresh-policy")
     public RefreshResponse setPolicy(@PathVariable UUID projectId,
                                      @PathVariable UUID repositoryId,
@@ -84,6 +94,10 @@ public class DatasetRefreshController {
     }
 
     /** Refresh now. Returns the job doing the work — the copy and bootstrap take a while. */
+    @Operation(operationId = "refreshDataset")
+    @ApiResponse(responseCode = "202", description = "The job started; follow it with GET /api/jobs/{jobId}.")
+    @ApiResponse(responseCode = "409", description = "The dataset has no source to refresh from, or a copy of it is already being "
+            + "made.")
     @PostMapping("/{datasetId}/refresh")
     public ResponseEntity<RefreshStartedResponse> refreshNow(@PathVariable UUID projectId,
                                                              @PathVariable UUID repositoryId,
@@ -135,7 +149,7 @@ public class DatasetRefreshController {
             @Nullable Long stalenessSeconds,
             @Nullable String lastError) {
 
-        static RefreshResponse from(DatasetRefresh refresh, Instant now) {
+        public static RefreshResponse from(DatasetRefresh refresh, Instant now) {
             boolean scheduled = refresh.policy() instanceof RefreshPolicy.Every;
             return new RefreshResponse(
                     refresh.datasetId(),

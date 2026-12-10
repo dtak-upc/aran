@@ -12,25 +12,22 @@ import lombok.AllArgsConstructor;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
-import org.hibernate.annotations.Filter;
 
 /**
  * JPA entity for a project's integration model — counterpart of
  * {@code edu.upc.dtak.aran.core.domain.IntegrationModel}. One row per
- * {@code (tenant, project)} (V16 unique constraint). Tenant-filtered like the
- * dataset/job entities.
+ * {@code (tenant, project)} (V16 unique constraint).
  */
 @Entity
 @Table(name = "integration_model",
         uniqueConstraints = @UniqueConstraint(
                 name = "uq_integration_model_tenant_project",
                 columnNames = {"tenant_id", "project_id"}))
-@Filter(name = "tenantFilter", condition = "tenant_id = :tenantId")
 @Getter
 @Setter
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
 @AllArgsConstructor
-public class IntegrationModelEntity {
+public class IntegrationModelEntity implements TenantOwned {
 
     @Id
     @Column(nullable = false, updatable = false)
@@ -52,7 +49,15 @@ public class IntegrationModelEntity {
     @Column(name = "active_integration_run_id")
     private UUID activeIntegrationRunId;
 
-    /** Set when integrated material is edited under an incremental baseline. */
-    @Column(name = "rebuild_required", nullable = false)
+    /**
+     * Set when integrated material is edited under an incremental baseline. Written only by the
+     * repository's update statements, never by saving this entity: an entity loaded before an
+     * edit and saved after it would put the old value back.
+     */
+    @Column(name = "rebuild_required", nullable = false, updatable = false)
     private boolean rebuildRequired;
+
+    /** How many edits could have marked the model; same write rule as {@code rebuildRequired}. */
+    @Column(name = "rebuild_seq", nullable = false, updatable = false)
+    private long rebuildSeq;
 }

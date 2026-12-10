@@ -1,5 +1,6 @@
 package edu.upc.dtak.aran.core.source;
 
+import edu.upc.dtak.aran.core.domain.NxVocab;
 import org.apache.jena.rdf.model.Model;
 import org.apache.jena.rdf.model.RDFNode;
 import org.apache.jena.rdf.model.Resource;
@@ -9,11 +10,14 @@ import org.apache.jena.vocabulary.RDFS;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Locale;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * The contract every {@link SourceConnector} must satisfy, whoever wrote it.
@@ -233,6 +237,28 @@ public abstract class SourceConnectorContract {
     }
 
     @Test
+    @DisplayName("a file source given only as a file on disk yields the same graph as its bytes")
+    void aFileOnDiskReadsAsItsBytes() throws Exception {
+        // Bootstrap hands a downloaded snapshot over as a file, never as an array: a lake import
+        // can exceed both the heap and the 2 GiB an array holds. Live sources have no bytes.
+        SourceDescriptor inMemory = validSource();
+        byte[] bytes = inMemory.bytes();
+        assumeTrue(bytes != null, "not a file source");
+        Path file = Files.createTempFile("aran-contract-", ".data");
+        try {
+            Files.write(file, bytes);
+            SourceDescriptor onDisk = SourceDescriptor.ofSnapshotFile(inMemory.datasetId(),
+                    inMemory.datasetName(), inMemory.snapshotId(), inMemory.contentType(),
+                    inMemory.filenameHint(), inMemory.explicitKind(), file);
+
+            assertThat(connector().introspect(onDisk).rdfs()
+                    .isIsomorphicWith(connector().introspect(inMemory).rdfs())).isTrue();
+        } finally {
+            Files.deleteIfExists(file);
+        }
+    }
+
+    @Test
     @DisplayName("a source it does not claim is refused rather than half-introspected")
     void refusesForeignSources() {
         // Not a hypothetical: the operator picks a connector by supports(), but an explicit format
@@ -245,14 +271,11 @@ public abstract class SourceConnectorContract {
 
     // ── helpers ──────────────────────────────────────────────────────────────
 
-    /** The wrapper vocabulary lives in aran-operators, which aran-core must not depend on. */
-    private static final String NX = "http://www.essi.upc.edu/DTIM/NextiaDI/";
-
     private static org.apache.jena.rdf.model.Property property(String local) {
-        return org.apache.jena.rdf.model.ResourceFactory.createProperty(NX + local);
+        return org.apache.jena.rdf.model.ResourceFactory.createProperty(NxVocab.NS + local);
     }
 
     private static org.apache.jena.rdf.model.Property sourceRef() {
-        return property("sourceRef");
+        return org.apache.jena.rdf.model.ResourceFactory.createProperty(NxVocab.SOURCE_REF);
     }
 }

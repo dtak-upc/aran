@@ -4,9 +4,10 @@ FastAPI application factory.
 Lifespan responsibilities:
 
 * Initialize the async DB engine (sized for the process).
-* Start the in-process job worker.
-* On shutdown: stop the worker (drain in-flight jobs cleanly), dispose
-  the engine.
+* Start the in-process job worker, after failing every job a previous run
+  left RUNNING.
+* On shutdown: stop the worker, which fails the job it was running rather
+  than finishing it, and dispose the engine.
 
 Tests construct the app via :func:`create_app` with overridden settings
 (notably the database URL, pointing at a Testcontainers Postgres).
@@ -26,6 +27,8 @@ from aran_lake import __version__
 from aran_lake.api import health, imports, jobs, query, snapshots, storage
 from aran_lake.catalog.session import dispose_engine, init_engine
 from aran_lake.config import Settings, get_settings
+from aran_lake.correlation import HEADER as CORRELATION_HEADER
+from aran_lake.correlation import CorrelationIdMiddleware, normalize
 from aran_lake.jobs.runner import JobWorker
 
 
@@ -85,6 +88,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         openapi_url="/openapi.json",
     )
 
+    app.add_middleware(CorrelationIdMiddleware)
+
     # --- routers ---
     app.include_router(health.router)
     app.include_router(snapshots.router)
@@ -95,10 +100,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     # --- catch-all exception handler ---
     @app.exception_handler(Exception)
-    async def _unhandled(_request: Request, exc: Exception) -> JSONResponse:
+    async def _unhandled(request: Request, exc: Exception) -> JSONResponse:
         # In v0.1 we surface the exception type for developer ergonomics.
         # Production should sanitize this to "internal error" + a request id.
-        log.exception("unhandled exception", exc_type=type(exc).__name__)
+        # Starlette runs this handler outside every added middleware, after
+        # CorrelationIdMiddleware has unbound the id, so the line names it itself.
+        correlation_id = normalize(request.headers.get(CORRELATION_HEADER))
+        log.exception(
+            "unhandled exception",
+            exc_type=type(exc).__name__,
+            **({"correlation_id": correlation_id} if correlation_id else {}),
+        )
         return JSONResponse(
             status_code=500,
             content={"detail": f"internal error: {type(exc).__name__}"},

@@ -15,6 +15,8 @@ import edu.upc.dtak.aran.core.domain.GraphStore;
 import edu.upc.dtak.aran.core.domain.LakeClient;
 import edu.upc.dtak.aran.core.domain.MappingKinds;
 import edu.upc.dtak.aran.core.domain.ModelMapping;
+import edu.upc.dtak.aran.core.domain.PendingDatasetVersion;
+import edu.upc.dtak.aran.core.domain.PendingDatasetVersionRepository;
 import edu.upc.dtak.aran.core.domain.drift.DriftImpact;
 import edu.upc.dtak.aran.core.domain.drift.DriftImpactAnalyzer;
 import edu.upc.dtak.aran.core.domain.drift.DriftReport;
@@ -59,6 +61,7 @@ class BootstrappingDriftGateTest {
     @Mock edu.upc.dtak.aran.core.domain.DataRepositoryRepository dataRepositoryRepository;
     @Mock SchemaDriftService driftService;
     @Mock edu.upc.dtak.aran.core.domain.IntegrationModelRepository integrationModels;
+    @Mock PendingDatasetVersionRepository pendingVersions;
 
     private BootstrappingOperator operator;
 
@@ -68,7 +71,7 @@ class BootstrappingDriftGateTest {
                 new SourceConnectors(List.of(new CsvConnector(), new JsonConnector(),
                         new ParquetConnector())),
                 dataRepositoryRepository, driftService, integrationModels, new ObjectMapper(),
-                new edu.upc.dtak.aran.core.net.OutboundAddressGuard(false));
+                new edu.upc.dtak.aran.core.net.OutboundAddressGuard(false), pendingVersions);
 
         // Lenient because one test deliberately never reaches this fixture: the unknown-dataset
         // case bails before any snapshot is fetched, which is precisely what it asserts.
@@ -76,10 +79,8 @@ class BootstrappingDriftGateTest {
                 SNAPSHOT, List.of(), null, DatasetStatus.READY);
         org.mockito.Mockito.lenient()
                 .when(datasetRepository.findById(any(), eq(DATASET))).thenReturn(Optional.of(dataset));
-        org.mockito.Mockito.lenient()
-                .when(lakeClient.downloadSnapshot(any(), eq(SNAPSHOT))).thenReturn(
-                        new LakeClient.SnapshotBytes(
-                                "title,venue\nA,VLDB\n".getBytes(StandardCharsets.UTF_8), "text/csv"));
+        LakeStubs.servesOnlyAsAFile(lakeClient, SNAPSHOT,
+                "title,venue\nA,VLDB\n".getBytes(StandardCharsets.UTF_8), "text/csv");
     }
 
     private OperatorRequest request(String operation, Map<String, String> params) {
@@ -192,6 +193,102 @@ class BootstrappingDriftGateTest {
                 .extracting(p -> p.sourceRef())
                 .containsExactlyInAnyOrder("title", "venue");
         verify(graphStore, never()).query(any(), any());
+    }
+
+    @Test
+    @DisplayName("drift-check with candidateSnapshotId reads the HELD version's bytes, and a BREAKING verdict keeps the attached copy (J2-F23)")
+    void driftCheckReadsAHeldVersion() {
+        LakeStubs.servesOnlyAsAFile(lakeClient, "snap-held",
+                "title,conference\nA,VLDB\n".getBytes(StandardCharsets.UTF_8), "text/csv");
+        when(driftService.check(any(), eq(DATASET), any(), any())).thenReturn(breakingReport());
+
+        OperatorResult result = operator.execute(request("drift-check",
+                Map.of("datasetId", DATASET.toString(), "candidateSnapshotId", "snap-held")));
+
+        assertThat(result.data().get("driftVerdict")).isEqualTo("BREAKING");
+        ArgumentCaptor<edu.upc.dtak.aran.core.domain.drift.SchemaFingerprint> captured =
+                ArgumentCaptor.forClass(edu.upc.dtak.aran.core.domain.drift.SchemaFingerprint.class);
+        verify(driftService).check(any(), eq(DATASET), captured.capture(), any());
+        assertThat(captured.getValue().classes().get(0).properties())
+                .extracting(p -> p.sourceRef())
+                .as("the new file's columns, not the attached copy's")
+                .containsExactlyInAnyOrder("title", "conference");
+        verify(lakeClient, never()).downloadSnapshotTo(any(), eq(SNAPSHOT), any());
+        ArgumentCaptor<Dataset> saved = ArgumentCaptor.forClass(Dataset.class);
+        verify(datasetRepository).save(any(), saved.capture());
+        assertThat(saved.getValue().bootstrapStatus()).isEqualTo(DatasetStatus.DRIFTED);
+        assertThat(saved.getValue().snapshotId()).as("queries keep reading the attached copy").isEqualTo(SNAPSHOT);
+    }
+
+    @Test
+    @DisplayName("candidateSnapshotId is internal to drift-check: declared so the public API refuses it, and not published in the manifest (C3 review)")
+    void theCandidateIsInternal() {
+        assertThat(operator.internalParameters("drift-check")).containsExactly("candidateSnapshotId");
+        assertThat(operator.internalParameters("bootstrap")).isEmpty();
+        assertThat(operator.manifest().operations())
+                .filteredOn(op -> op.name().equals("drift-check"))
+                .singleElement()
+                .satisfies(op -> assertThat(op.parameters()).extracting(p -> p.name())
+                        .doesNotContain("candidateSnapshotId"));
+    }
+
+    @Test
+    @DisplayName("bootstrap ignores candidateSnapshotId — a held version is applied by attaching it, never by writing its graph over another copy")
+    void bootstrapIgnoresTheCandidate() {
+        when(driftService.check(any(), eq(DATASET), any(), any()))
+                .thenReturn(DriftReport.baseline(DATASET, "candidate-hash"));
+
+        operator.execute(request("bootstrap",
+                Map.of("datasetId", DATASET.toString(), "candidateSnapshotId", "snap-held")));
+
+        verify(lakeClient, never()).downloadSnapshotTo(any(), eq("snap-held"), any());
+    }
+
+    @Test
+    @DisplayName("a bootstrap of the copy a dataset serves while a new version is held leaves it DRIFTED, not READY — the decision still waits (C3 review)")
+    void aPlainBootstrapKeepsAHeldVersionReachable() {
+        // A client acting on a drift check that read the HELD version, or a caller of the operator
+        // API, re-reads the CURRENT copy. READY here hid the held version: a READY row offers no
+        // review, so it could be neither applied nor discarded.
+        when(pendingVersions.find(any(), eq(DATASET))).thenReturn(Optional.of(new PendingDatasetVersion(
+                DATASET, UUID.fromString(TENANT), "snap-held", "papers_v2.csv", Instant.now(), null)));
+        when(driftService.check(any(), eq(DATASET), any(), any()))
+                .thenReturn(DriftReport.baseline(DATASET, "candidate-hash"));
+
+        OperatorResult result = operator.execute(request("bootstrap", Map.of("datasetId", DATASET.toString())));
+
+        assertThat(result.data().get("applied")).isEqualTo("true");
+        ArgumentCaptor<Dataset> saved = ArgumentCaptor.forClass(Dataset.class);
+        verify(datasetRepository).save(any(), saved.capture());
+        assertThat(saved.getValue().bootstrapStatus()).isEqualTo(DatasetStatus.DRIFTED);
+        assertThat(saved.getValue().snapshotId()).isEqualTo(SNAPSHOT);
+    }
+
+    @Test
+    @DisplayName("a bootstrap of the held version's own bytes (its apply) reads READY")
+    void applyingTheHeldVersionReadsReady() {
+        when(pendingVersions.find(any(), eq(DATASET))).thenReturn(Optional.of(new PendingDatasetVersion(
+                DATASET, UUID.fromString(TENANT), SNAPSHOT, "papers_v2.csv", Instant.now(), null)));
+        when(driftService.check(any(), eq(DATASET), any(), any())).thenReturn(breakingReport());
+
+        operator.execute(request("bootstrap", Map.of("datasetId", DATASET.toString(), "force", "true")));
+
+        ArgumentCaptor<Dataset> saved = ArgumentCaptor.forClass(Dataset.class);
+        verify(datasetRepository).save(any(), saved.capture());
+        assertThat(saved.getValue().bootstrapStatus()).isEqualTo(DatasetStatus.READY);
+    }
+
+    @Test
+    @DisplayName("a bootstrap with nothing held reads READY")
+    void nothingHeldReadsReady() {
+        when(driftService.check(any(), eq(DATASET), any(), any()))
+                .thenReturn(DriftReport.baseline(DATASET, "candidate-hash"));
+
+        operator.execute(request("bootstrap", Map.of("datasetId", DATASET.toString())));
+
+        ArgumentCaptor<Dataset> saved = ArgumentCaptor.forClass(Dataset.class);
+        verify(datasetRepository).save(any(), saved.capture());
+        assertThat(saved.getValue().bootstrapStatus()).isEqualTo(DatasetStatus.READY);
     }
 
     @Test

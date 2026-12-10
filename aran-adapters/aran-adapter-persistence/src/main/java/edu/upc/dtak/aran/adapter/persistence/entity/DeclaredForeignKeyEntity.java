@@ -31,7 +31,7 @@ import org.hibernate.type.SqlTypes;
 @Setter
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
 @AllArgsConstructor
-public class DeclaredForeignKeyEntity {
+public class DeclaredForeignKeyEntity implements TenantOwned {
 
     @Id
     @Column(nullable = false, updatable = false)

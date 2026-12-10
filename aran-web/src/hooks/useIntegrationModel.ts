@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import { suggestOutcome, type SuggestOutcome } from '@/lib/suggestOutcome';
 import { api } from '@/services/api';
-import type { IntegrationModelBundle, IntegrationModelInfo, MappingKind } from '@/services/types';
+import { announceServerChange } from '@/services/serverChanges';
+import type { IntegrationModelBundle, IntegrationModelInfo, MappingKind, PromotedRun } from '@/services/types';
 import { errorMessage } from '@/lib/errors';
+import { enrolEach, type ModelEnrolStep } from '@/lib/modelEnrolment';
 
 /**
  * Which integration actions the model currently allows.
@@ -36,21 +38,20 @@ export function integrationCapabilities(
   };
 }
 
-/**
- * The project's durable integration model, loaded from and written to the server.
- *
- * This is the single source of truth for enrolled sources, alignments (accepted +
- * the suggestion review queue) and constraints — the alignments view keeps none of
- * it in React state. Each action performs its write and then re-reads the bundle, so
- * the view always renders exactly what the server holds (a hard refresh loses
- * nothing). Deliberately plain `useState`/`useEffect`: no React Query, no Redux.
- */
 export interface IntegrationModelActions {
   addSource: (datasetId: string) => Promise<void>;
+  /**
+   * Enrol several datasets one after another and read the model once at the end. Each one's step
+   * is reported to `onEach`; nothing more is sent, and the model is not read, once `stillCurrent`
+   * says the run is no longer wanted (the person left the project).
+   */
+  addSources: (
+    datasetIds: readonly string[],
+    onEach: (datasetId: string, step: ModelEnrolStep) => void,
+    stillCurrent: () => boolean,
+  ) => Promise<void>;
   removeSource: (datasetId: string) => Promise<void>;
   addMapping: (body: { kind: MappingKind; sourceIri: string; targetIri: string; label?: string; comment?: string }) => Promise<void>;
-  accept: (mappingId: string) => Promise<void>;
-  reject: (mappingId: string) => Promise<void>;
   remove: (mappingId: string) => Promise<void>;
   /** Resolves with what the run added, so the page can say it (J3-F17); null with no project. */
   suggest: (leftDatasetId: string, rightDatasetId: string) => Promise<SuggestOutcome | null>;
@@ -62,7 +63,7 @@ export interface IntegrationModelActions {
   /** Model-aware promotion of a run's draft: records the run as PROMOTED, points the model at it
    *  and clears `rebuildRequired` after a rebuild — which is what establishes the baseline every
    *  later incremental add needs. Refused 409 when it would remove another project's classes. */
-  promoteRun: (runId: string) => Promise<void>;
+  promoteRun: (runId: string) => Promise<PromotedRun>;
 }
 
 export interface UseIntegrationModel {
@@ -83,6 +84,15 @@ export interface UseIntegrationModel {
   staleBaseline: boolean;
 }
 
+/**
+ * The project's durable integration model, loaded from and written to the server.
+ *
+ * This is the single source of truth for enrolled sources, alignments (accepted +
+ * the suggestion review queue) and constraints — the alignments view keeps none of
+ * it in React state. Each action performs its write and then re-reads the bundle, so
+ * the view always renders exactly what the server holds (a hard refresh loses
+ * nothing). Deliberately plain `useState`/`useEffect`: no React Query, no Redux.
+ */
 export function useIntegrationModel(projectId: string | null): UseIntegrationModel {
   const [bundle, setBundle] = useState<IntegrationModelBundle | null>(null);
   const [loading, setLoading] = useState(false);
@@ -112,37 +122,32 @@ export function useIntegrationModel(projectId: string | null): UseIntegrationMod
     void refresh();
   }, [refresh]);
 
+  const writeThenRefresh = async (write: (pid: string) => Promise<unknown>) => {
+    if (!projectId) return;
+    await write(projectId);
+    await refresh();
+  };
+
   const actions: IntegrationModelActions = {
-    addSource: async (datasetId) => {
+    addSource: (datasetId) => writeThenRefresh((pid) => api.addModelSource(pid, datasetId)),
+    addSources: async (datasetIds, onEach, stillCurrent) => {
       if (!projectId) return;
-      await api.addModelSource(projectId, datasetId);
-      await refresh();
+      const pid = projectId;
+      // One announcement for the run, not one per dataset: each re-read of the dataset list it
+      // causes costs the server a graph read per project. Made even when the person left the
+      // project, since what was enrolled before they left is changed all the same.
+      let current: boolean;
+      try {
+        current = await enrolEach(datasetIds, (id) => api.addModelSource(pid, id, { announce: false }), onEach, stillCurrent);
+      } finally {
+        announceServerChange('sources');
+      }
+      // Reading the model of a project the person has left would paint it under the new one.
+      if (current) await refresh();
     },
-    removeSource: async (datasetId) => {
-      if (!projectId) return;
-      await api.removeModelSource(projectId, datasetId);
-      await refresh();
-    },
-    addMapping: async (body) => {
-      if (!projectId) return;
-      await api.addMapping(projectId, body);
-      await refresh();
-    },
-    accept: async (mappingId) => {
-      if (!projectId) return;
-      await api.patchMapping(projectId, mappingId, 'ACCEPTED');
-      await refresh();
-    },
-    reject: async (mappingId) => {
-      if (!projectId) return;
-      await api.patchMapping(projectId, mappingId, 'REJECTED');
-      await refresh();
-    },
-    remove: async (mappingId) => {
-      if (!projectId) return;
-      await api.deleteMapping(projectId, mappingId);
-      await refresh();
-    },
+    removeSource: (datasetId) => writeThenRefresh((pid) => api.removeModelSource(pid, datasetId)),
+    addMapping: (body) => writeThenRefresh((pid) => api.addMapping(pid, body)),
+    remove: (mappingId) => writeThenRefresh((pid) => api.deleteMapping(pid, mappingId)),
     suggest: async (leftDatasetId, rightDatasetId) => {
       if (!projectId) return null;
       // What the run added is the difference from what the model held before it. With no model
@@ -167,8 +172,9 @@ export function useIntegrationModel(projectId: string | null): UseIntegrationMod
     },
     promoteRun: async (runId) => {
       if (!projectId) throw new Error('no project selected');
-      await api.promoteModelRun(projectId, runId);
+      const promoted = await api.promoteModelRun(projectId, runId);
       await refresh();
+      return promoted;
     },
   };
 

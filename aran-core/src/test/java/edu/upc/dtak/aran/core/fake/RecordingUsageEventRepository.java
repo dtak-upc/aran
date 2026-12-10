@@ -45,4 +45,10 @@ public final class RecordingUsageEventRepository implements UsageEventRepository
         throw new UnsupportedOperationException(
                 "aggregation is native SQL — test it against the real repository");
     }
+
+    @Override
+    public ProductUsage productUsage(UUID tenantId, UUID productId, Instant since) {
+        throw new UnsupportedOperationException(
+                "aggregation is native SQL — test it against the real repository");
+    }
 }

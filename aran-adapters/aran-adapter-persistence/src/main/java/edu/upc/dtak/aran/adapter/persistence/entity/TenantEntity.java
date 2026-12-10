@@ -17,7 +17,7 @@ import lombok.Setter;
  * {@code edu.upc.dtak.aran.core.domain.Tenant}.
  *
  * <p>The tenant is the isolation boundary itself, so this entity is not
- * tenant-filtered: it <em>defines</em> tenants rather than belonging to one.
+ * tenant-scoped: it <em>defines</em> tenants rather than belonging to one.
  */
 @Entity
 @Table(name = "tenant")

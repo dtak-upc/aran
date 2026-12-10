@@ -114,6 +114,30 @@ class LicenseServiceTest {
         }
 
         @Test
+        @DisplayName("J7-F12: the read-only refusal says why — SUSPENDED, or EXPIRED with the moment it lapsed")
+        void refusal_carries_its_standing_and_expiry() {
+            Instant lapsed = Instant.parse("2026-09-30T00:00:00Z");
+            when(provider.findFor(TENANT_ID)).thenReturn(Optional.of(new LicenseEntitlements(
+                    TENANT_ID, LicensePlan.PRO, LicenseStatus.ACTIVE, 10, 10, null, null, Set.of(), lapsed)));
+
+            assertThatThrownBy(() -> licenseService.requireMutationsAllowed(caller(TenantRole.OWNER)))
+                    .isInstanceOfSatisfying(LicenseExpiredException.class, e -> {
+                        org.assertj.core.api.Assertions.assertThat(e.standing()).isEqualTo("EXPIRED");
+                        org.assertj.core.api.Assertions.assertThat(e.expiresAt()).isEqualTo(lapsed);
+                    });
+
+            licenseService.invalidate(TENANT_ID);
+            when(provider.findFor(TENANT_ID)).thenReturn(Optional.of(new LicenseEntitlements(
+                    TENANT_ID, LicensePlan.PRO, LicenseStatus.SUSPENDED, 10, 10, null, null, Set.of(), null)));
+
+            assertThatThrownBy(() -> licenseService.requireMutationsAllowed(caller(TenantRole.OWNER)))
+                    .isInstanceOfSatisfying(LicenseExpiredException.class, e -> {
+                        org.assertj.core.api.Assertions.assertThat(e.standing()).isEqualTo("SUSPENDED");
+                        org.assertj.core.api.Assertions.assertThat(e.expiresAt()).isNull();
+                    });
+        }
+
+        @Test
         @DisplayName("passes when license has a future expiresAt")
         void passes_when_not_yet_expired() {
             var future = new LicenseEntitlements(
@@ -124,6 +148,21 @@ class LicenseServiceTest {
             assertThatCode(() -> licenseService.requireMutationsAllowed(caller(TenantRole.OWNER)))
                     .doesNotThrowAnyException();
         }
+    }
+
+    @Test
+    @DisplayName("J7-F12: the egress a summary reports is measured over the window the gate uses")
+    void egress_in_window_uses_the_gate_window() {
+        Instant before = Instant.now();
+        when(usage.egressBytesSince(eq(TENANT_ID), any(Instant.class))).thenAnswer(inv -> {
+            Instant since = inv.getArgument(1);
+            org.assertj.core.api.Assertions.assertThat(since)
+                    .isBetween(before.minus(LicenseService.EGRESS_WINDOW).minusSeconds(5),
+                            Instant.now().minus(LicenseService.EGRESS_WINDOW).plusSeconds(5));
+            return 42L;
+        });
+
+        org.assertj.core.api.Assertions.assertThat(licenseService.egressBytesInWindow(TENANT_ID)).isEqualTo(42L);
     }
 
     @Nested

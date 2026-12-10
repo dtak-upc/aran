@@ -7,7 +7,8 @@
 #  container on every `up`, and shutdown.sh does not remove volumes.
 #
 #  1. Assigns the single node into a "dev" layout (applying only what is staged)
-#  2. Creates the dev access key with known credentials (if missing)
+#  2. Imports the access key the lake presents (if missing): ARAN_LAKE_S3_ACCESS_KEY and
+#     ARAN_LAKE_S3_SECRET_KEY, defaulting to the fixed development pair
 #  3. Creates the "aran-lake" bucket (if missing)
 #  4. Grants the access key read+write on the bucket
 # =============================================================================
@@ -15,6 +16,11 @@
 set -e
 
 GARAGE="/garage -c /etc/garage.toml"
+
+# The lake reads the same two variables, so an override reaches both sides. Garage imports only
+# its own key shape: "GK" and 24 hex digits, and a 64-hex-digit secret (`openssl rand -hex 32`).
+ACCESS_KEY="${ARAN_LAKE_S3_ACCESS_KEY:-GK000000000000000000000000}"
+SECRET_KEY="${ARAN_LAKE_S3_SECRET_KEY:-0000000000000000000000000000000000000000000000000000000000000000}"
 
 echo "[init] waiting for garage to be ready..."
 # Bounded, because an unreachable rpc_public_addr is a configuration error, not a
@@ -56,14 +62,13 @@ else
 fi
 
 # Step 2 — access key
-if ! $GARAGE key info GK000000000000000000000000 >/dev/null 2>&1; then
-    echo "[init] creating dev access key..."
-    $GARAGE key import \
-        --yes \
-        GK000000000000000000000000 \
-        0000000000000000000000000000000000000000000000000000000000000000
+if ! $GARAGE key info "$ACCESS_KEY" >/dev/null 2>&1; then
+    echo "[init] importing access key $ACCESS_KEY..."
+    # The import echoes the key back, secret included, and this log is what `docker compose
+    # up` prints and what people paste into bug reports. Its errors go to stderr and stay.
+    $GARAGE key import --yes "$ACCESS_KEY" "$SECRET_KEY" >/dev/null
 else
-    echo "[init] dev access key already exists"
+    echo "[init] access key $ACCESS_KEY already exists"
 fi
 
 # Step 3 — bucket
@@ -76,6 +81,6 @@ fi
 
 # Step 4 — permissions
 echo "[init] granting key read+write on aran-lake bucket..."
-$GARAGE bucket allow --read --write --owner aran-lake --key GK000000000000000000000000
+$GARAGE bucket allow --read --write --owner aran-lake --key "$ACCESS_KEY"
 
 echo "[init] done."

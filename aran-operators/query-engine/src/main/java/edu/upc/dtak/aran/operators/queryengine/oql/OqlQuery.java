@@ -85,25 +85,14 @@ public final class OqlQuery {
 
     // ── WHERE / HAVING ────────────────────────────────────────────────────────
 
-    public enum Op {
-        EQ("="), NE("<>"), LT("<"), LE("<="), GT(">"), GE(">="),
-        IS_NULL("IS NULL"), IS_NOT_NULL("IS NOT NULL");
-        private final String sql;
-        Op(String sql) { this.sql = sql; }
-        public String sql() { return sql; }
-    }
+    public enum Op { EQ, NE, LT, LE, GT, GE, IS_NULL, IS_NOT_NULL }
 
     /**
      * A WHERE filter: {@code ClassName.property OP literal}.
      * {@code or=true} means this filter starts a new OR group (it is OR'd with
      * the preceding AND-group rather than AND'd into it).
      */
-    public record Filter(String className, String property, Op op, String literal, boolean or) {
-        /** Backward-compatible constructor: or=false (AND with previous). */
-        Filter(String className, String property, Op op, String literal) {
-            this(className, property, op, literal, false);
-        }
-    }
+    public record Filter(String className, String property, Op op, String literal, boolean or) {}
 
     /**
      * A HAVING predicate. Two forms:

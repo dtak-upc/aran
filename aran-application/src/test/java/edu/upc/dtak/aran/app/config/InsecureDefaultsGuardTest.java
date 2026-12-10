@@ -25,7 +25,7 @@ class InsecureDefaultsGuardTest {
         env.setProperty("aran.identity.keycloak.client-secret", "another-real-one");
         env.setProperty("aran.lake.secret", "not-the-default");
         env.setProperty("aran.freyja.secret", "not-the-default-either");
-        env.setProperty("aran.fuseki.username", "aran-service");
+        env.setProperty("aran.fuseki.username", "graph-operator");
         env.setProperty("aran.fuseki.password", "fuseki-real-password");
         env.setProperty("aran.security.allowed-origins", "https://aran.example.org");
         return env;
@@ -46,12 +46,11 @@ class InsecureDefaultsGuardTest {
                 "aran.identity.keycloak.client-secret", "dev-backend-secret-change-in-prod",
                 "aran.lake.secret", "dev-shared-secret-change-in-prod",
                 "aran.freyja.secret", "dev-freyja-secret-change-in-prod",
-                "aran.fuseki.username", "admin",
                 "aran.fuseki.password", "admin",
                 "aran.security.allowed-origins", "*",
                 "ARAN_ENCRYPTION_KEY", "standalone-encryption-key-change-me");
 
-        // Asserted one at a time: a loop over all nine would still pass if the guard only
+        // Asserted one at a time: a loop over all eight would still pass if the guard only
         // ever noticed the first.
         defaults.forEach((property, insecureValue) -> {
             var env = secureEnvironment();
@@ -62,6 +61,16 @@ class InsecureDefaultsGuardTest {
                     .isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining(property);
         });
+    }
+
+    @Test
+    @DisplayName("Fuseki's username admin starts: it is the only user the shipped Fuseki image creates")
+    void fusekiAdminUsernamePasses() {
+        var env = secureEnvironment();
+        env.setProperty("aran.fuseki.username", "admin");
+
+        assertThat(InsecureDefaultsGuard.findOffenders(env)).isEmpty();
+        assertThatCode(() -> new InsecureDefaultsGuard(env)).doesNotThrowAnyException();
     }
 
     @Test

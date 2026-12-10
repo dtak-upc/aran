@@ -2,12 +2,20 @@ import React from 'react';
 import { Network, Loader2, RotateCcw, ZoomIn, ZoomOut, Maximize2, X } from 'lucide-react';
 import { SchemaGraphCanvas } from '@/components/SchemaGraphCanvas';
 import type { GraphNode, GraphEdge, Dataset } from '@/services/types';
+import { datasetShownName } from '@/lib/datasetName';
 import type { SchemaGraphInstance } from '@/lib/schema-graph';
+import { Dialog } from '@/components/ui/Dialog';
+import { ReadOnlyNote } from '@/components/ReadOnlyNote';
+import { readOnlyProps } from '@/lib/projectAccess';
 
+import { Chip } from '@/components/ui/Chip';
 /**
  * Full-screen viewer for a dataset's local source graph (G_S): D3 canvas,
  * node inspector, legend, zoom controls, and re-bootstrap. Extracted from
  * DatasetsListView; all state stays with the parent.
+ *
+ * On the one Dialog (UI audit J8-F20): it was a role="button" backdrop at its own z-index, which a
+ * screen reader read as one huge button, with no Escape and no focus moved in or back.
  */
 interface LocalGraphModalProps {
   dataset: Dataset;
@@ -20,37 +28,37 @@ interface LocalGraphModalProps {
   onReBootstrap: () => void;
   onClose: () => void;
   isDark: boolean;
+  /**
+   * Why the caller reads this dataset's project and may not change it. Viewing the graph is a
+   * read; re-reading the source schema starts a bootstrap, which changes the project.
+   */
+  readOnlyReason?: string | null;
 }
+
+const LOCAL_GRAPH_READ_ONLY_NOTE = 'local-graph-read-only';
 
 export const LocalGraphModal: React.FC<LocalGraphModalProps> = ({
   dataset, graphData, selectedNode, onNodeSelect, instanceRef,
-  graphLoading, bootstrapLoading, onReBootstrap, onClose, isDark,
+  graphLoading, bootstrapLoading, onReBootstrap, onClose, isDark, readOnlyReason = null,
 }) => (
-  <div
-    className="fixed inset-0 z-[55] flex items-center justify-center bg-black/85 backdrop-blur-sm"
-    onClick={onClose}
-    role="button"
-    tabIndex={0}
-    onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') onClose(); }}
+  <Dialog
+    open
+    onClose={onClose}
+    label={`Local source graph — ${datasetShownName(dataset)}`}
+    maxWidth="max-w-7xl"
+    testId="local-graph"
+    className={`h-[90vh] flex flex-col ${isDark ? 'border-primary/30' : ''}`}
   >
-    <div
-      className={`w-full max-w-7xl h-[90vh] mx-4 rounded border shadow-2xl overflow-hidden flex flex-col ${
-        isDark ? 'border-violet-500/30 bg-[#0F0F16]' : 'border-border bg-card'
-      }`}
-      onClick={(e) => e.stopPropagation()}
-      role="presentation"
-      onKeyDown={(e) => e.stopPropagation()}
-    >
       <div className={`flex items-center justify-between border-b px-5 py-3 shrink-0 ${
-        isDark ? 'border-violet-500/20 bg-violet-500/5' : 'border-border bg-muted/25'
+        isDark ? 'border-primary/20 bg-primary/5' : 'border-border bg-muted/25'
       }`}>
         <div className="flex items-center gap-3">
-          <Network size={16} className={isDark ? 'text-violet-400' : 'text-primary'} />
+          <Network size={16} className="text-primary" />
           <div>
             <h2 className={`font-mono text-xs uppercase tracking-widest font-semibold ${
-              isDark ? 'text-violet-300' : 'text-foreground'
+              isDark ? 'text-primary' : 'text-foreground'
             }`}>
-              local source graph — {dataset.name}
+              local source graph — {datasetShownName(dataset)}
             </h2>
             {graphData && (
               <p className="font-mono text-[10px] text-muted-foreground mt-0.5">
@@ -63,12 +71,13 @@ export const LocalGraphModal: React.FC<LocalGraphModalProps> = ({
           <button
             type="button"
             data-testid="local-graph-rebootstrap"
-            title="Re-read the source's schema; anything that would break an existing mapping is shown for review before it is applied"
+            title="Re-read the source's schema; anything that would break an existing alignment is shown for review before it is applied"
             disabled={!!bootstrapLoading}
+            {...readOnlyProps(readOnlyReason, LOCAL_GRAPH_READ_ONLY_NOTE)}
             onClick={onReBootstrap}
             className={`flex items-center gap-1.5 px-3 py-1.5 rounded font-mono text-[10px] uppercase tracking-wider transition-colors disabled:opacity-40 border ${
               isDark
-                ? 'border-violet-500/30 bg-violet-500/10 text-violet-400 hover:bg-violet-500/20'
+                ? 'border-primary/30 bg-primary/10 text-primary hover:bg-primary/20'
                 : 'border-border bg-primary/5 text-primary hover:bg-primary/10'
             }`}
           >
@@ -76,16 +85,22 @@ export const LocalGraphModal: React.FC<LocalGraphModalProps> = ({
             Re-read source schema
           </button>
           <button
+            type="button"
+            aria-label="Zoom in"
             onClick={() => instanceRef.current?.zoomBy(1.3)}
             className="p-1.5 rounded border border-border/50 bg-muted/10 text-muted-foreground hover:text-foreground transition-colors"
             title="Zoom in"
           ><ZoomIn size={12} /></button>
           <button
+            type="button"
+            aria-label="Zoom out"
             onClick={() => instanceRef.current?.zoomBy(0.75)}
             className="p-1.5 rounded border border-border/50 bg-muted/10 text-muted-foreground hover:text-foreground transition-colors"
             title="Zoom out"
           ><ZoomOut size={12} /></button>
           <button
+            type="button"
+            aria-label="Fit to viewport"
             onClick={() => instanceRef.current?.fit()}
             className="p-1.5 rounded border border-border/50 bg-muted/10 text-muted-foreground hover:text-foreground transition-colors"
             title="Fit to viewport (also: dbl-click canvas)"
@@ -93,19 +108,21 @@ export const LocalGraphModal: React.FC<LocalGraphModalProps> = ({
           <button
             type="button"
             data-testid="local-graph-close"
+            aria-label="Close the local graph"
             onClick={onClose}
             className="text-muted-foreground hover:text-foreground transition-colors ml-1"
           ><X size={16} /></button>
         </div>
       </div>
 
+      <ReadOnlyNote id={LOCAL_GRAPH_READ_ONLY_NOTE} reason={readOnlyReason} className="mx-5 mt-3 shrink-0" />
       <div className="flex flex-1 min-h-0 overflow-hidden">
         <div className="flex-1 relative min-h-0">
           {(graphLoading || bootstrapLoading) && (
             <div className={`absolute inset-0 flex flex-col items-center justify-center gap-3 z-10 ${
               isDark ? 'bg-[#0F0F16]' : 'bg-card'
             }`}>
-              <Network size={32} className={`animate-pulse ${isDark ? 'text-violet-400' : 'text-primary'}`} />
+              <Network size={32} className="animate-pulse text-primary" />
               <span className="font-mono text-xs text-muted-foreground">
                 {bootstrapLoading ? 'bootstrapping…' : 'loading graph…'}
               </span>
@@ -113,7 +130,7 @@ export const LocalGraphModal: React.FC<LocalGraphModalProps> = ({
           )}
           {graphData && graphData.nodes.length === 0 && !graphLoading && (
             <div className="absolute inset-0 flex flex-col items-center justify-center gap-3">
-              <Network size={32} className="text-muted-foreground/40" />
+              <Network size={32} className="text-muted-foreground opacity-40" aria-hidden="true" />
               <span className="font-mono text-xs text-muted-foreground">Graph is empty — no schema extracted.</span>
             </div>
           )}
@@ -125,7 +142,7 @@ export const LocalGraphModal: React.FC<LocalGraphModalProps> = ({
         </div>
 
         <div className={`w-72 shrink-0 border-l flex flex-col overflow-hidden ${
-          isDark ? 'border-violet-500/15 bg-[#0F0F16]' : 'border-border bg-card'
+          isDark ? 'border-primary/15 bg-[#0F0F16]' : 'border-border bg-card'
         }`}>
           <div className={`px-4 py-3 border-b font-mono text-[10px] uppercase tracking-widest text-muted-foreground shrink-0 ${
             isDark ? 'border-border/30 bg-muted/5' : 'border-border bg-muted/10'
@@ -135,19 +152,15 @@ export const LocalGraphModal: React.FC<LocalGraphModalProps> = ({
             <div className="flex-1 overflow-y-auto p-4 space-y-4 font-mono text-xs">
               <div className="flex items-center justify-between">
                 <span className="text-muted-foreground uppercase text-[10px]">Type</span>
-                <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase border ${
-                  selectedNode.type === 'class'
-                    ? 'bg-violet-500/10 text-violet-400 border-violet-500/25'
-                    : selectedNode.type === 'integrated'
-                    ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/25'
-                    : selectedNode.type === 'object'
-                    ? 'bg-sky-500/10 text-sky-400 border-sky-500/25'
-                    : selectedNode.type === 'xsd'
-                    ? 'bg-orange-500/10 text-orange-400 border-orange-500/25'
-                    : 'bg-pink-500/10 text-pink-400 border-pink-500/25'
-                }`}>
+                <Chip tone={
+                  selectedNode.type === 'class' ? 'primary'
+                    : selectedNode.type === 'integrated' ? 'success'
+                    : selectedNode.type === 'object' ? 'info'
+                    : selectedNode.type === 'xsd' ? 'warning'
+                    : 'neutral'
+                }>
                   {selectedNode.type}
-                </span>
+                </Chip>
               </div>
               <div className="space-y-1">
                 <div className="text-[10px] uppercase text-muted-foreground">Local Name</div>
@@ -161,15 +174,15 @@ export const LocalGraphModal: React.FC<LocalGraphModalProps> = ({
                   {selectedNode.iri}
                 </div>
               </div>
-              <div className="text-[10px] text-muted-foreground/60 pt-2 border-t border-border/20">
+              <div className="text-[10px] text-muted-foreground pt-2 border-t border-border/20">
                 Right-click a node to release its pinned position.<br />
                 Double-click canvas to re-fit.
               </div>
             </div>
           ) : (
             <div className="flex-1 flex flex-col items-center justify-center gap-2 text-center px-4">
-              <Network size={28} className="text-muted-foreground/25" />
-              <p className="font-mono text-[11px] text-muted-foreground/60">
+              <Network size={28} className="text-muted-foreground opacity-25" aria-hidden="true" />
+              <p className="font-mono text-[11px] text-muted-foreground">
                 Click a node to inspect its IRI and type.
               </p>
             </div>
@@ -192,6 +205,5 @@ export const LocalGraphModal: React.FC<LocalGraphModalProps> = ({
           </div>
         </div>
       </div>
-    </div>
-  </div>
+  </Dialog>
 );

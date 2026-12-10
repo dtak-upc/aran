@@ -49,12 +49,30 @@
   --color-success: var(--success);
   --color-warning: var(--warning);
   --color-error: var(--error);
+  --color-info: var(--info);
+}
+
+/* The declared minimum width (D1, `APP_MIN_WIDTH` in lib/layout.ts, asserted equal by layout.test.ts):
+   WCAG 2.2 1.4.10 Reflow's reference width. Down to it the shell and every page work without
+   page-level sideways scrolling; below it the shell stops shrinking and the page scrolls. The
+   property itself is declared with the tokens below, in the first `:root` block. */
+body {
+  min-width: var(--app-min-width);
 }
 
 @layer base {
   /* Graphite — the system's dark mode: warm graphite ground, surface fills over
-     hairlines, lavender primary for contrast (design canvas, "Chosen system"). */
+     hairlines, lavender primary for contrast (design canvas, "Chosen system").
+
+     Every text token below reaches WCAG AA (4.5:1) on the surfaces it is drawn on in BOTH skins —
+     on --background, --card, --muted and --secondary, and for the status tokens on their own
+     10 % and 15 % tint over card and background (the chip). `src/lib/tokenContrast.test.ts` reads
+     this file and fails the build when a palette edit drops a pair; the light skin's status
+     tokens were darkened from #1F8A5B / #B45309 / #B83A2F (4.3 / 4.3 / 4.9:1 on card, less on a
+     tint) for it (UI audit J8-F11, D2). --info is the fourth status colour: blue, for what is in
+     progress or informational, where --primary (violet) is the brand. */
   :root {
+    --app-min-width: 320px;
     --background: #191A1E;
     --foreground: #E8E9ED;
     --card: #202126;
@@ -73,7 +91,8 @@
     --ring: #A78BFA;
     --success: #56C596;
     --warning: #E8B45C;
-    --error: #E8736B;
+    --error: #E97B74;
+    --info: #5BA8F5;
   }
 
   /* Field Notes — the light DEFAULT: warm paper ground, white cards, brand purple. */
@@ -89,14 +108,15 @@
     --primary-foreground: #FFFFFF;
     --secondary: #F1EDE4;
     --secondary-foreground: #211E19;
-    --accent: #B45309;
+    --accent: #9E4908;
     --accent-foreground: #FFFFFF;
     --destructive: #FCE8E6;
     --destructive-foreground: #9B2C22;
     --ring: #6D28D9;
-    --success: #1F8A5B;
-    --warning: #B45309;
-    --error: #B83A2F;
+    --success: #19704A;
+    --warning: #9E4908;
+    --error: #AF372D;
+    --info: #2158D1;
   }
 
   * {
@@ -138,16 +158,6 @@
   background: rgba(255, 255, 255, 0.88);
   border: 1px solid var(--border);
 }
-.glass-card {
-  background: rgba(38, 39, 45, 0.6);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-  border: 1px solid var(--border);
-}
-.light .glass-card {
-  background: rgba(255, 255, 255, 0.6);
-  border: 1px solid var(--border);
-}
 
 /* Animations */
 @keyframes fade-in {
@@ -175,4 +185,13 @@
 /* Caret blink — used by LoginView CLI side panel */
 @keyframes caret-blink {
   50% { opacity: 0; }
+}
+
+/* The page-loading bar (AppLayout): a sliver that crosses the top edge while a page's code loads. */
+@keyframes page-loading {
+  from { transform: translateX(-100%); }
+  to   { transform: translateX(300%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-testid="page-loading"] > div { animation: none !important; width: 100%; opacity: 0.6; }
 }

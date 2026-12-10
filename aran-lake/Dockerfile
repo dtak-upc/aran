@@ -1,4 +1,8 @@
 # syntax=docker/dockerfile:1.7
+#
+#   docker build --build-context project=. -t aran-lake:dev aran-lake/
+#
+# Run from the repository root: the `project` context supplies the root LICENSE and NOTICE.
 
 # ---------- builder ----------
 FROM python:3.12-slim AS builder
@@ -19,6 +23,20 @@ COPY src/ ./src/
 RUN uv venv /opt/venv \
     && uv pip install --python /opt/venv/bin/python .
 
+# The third-party notices for what the step above installed: each package's licence, and its
+# licence and NOTICE texts where it ships them. pip-licenses runs from a venv of its own, which
+# the runtime stage does not copy, so it is not part of the image it describes. It misses the
+# texts of wheels whose metadata does not point at them (duckdb, pyarrow), which
+# python-notices.py, run by the described environment's interpreter, reads from the installed
+# dist-info instead. The lake's own package is covered by the project's LICENSE.
+COPY --from=project scripts/python-notices.py /build/python-notices.py
+RUN python -m venv /opt/notices \
+    && /opt/notices/bin/pip install pip-licenses==6.0.1 \
+    && /opt/notices/bin/pip-licenses --python /opt/venv/bin/python --from=mixed --with-urls \
+       --with-license-files --with-notice-files --with-legacy-files --ignore-packages aran-lake --format=json \
+       --output-file /build/licenses.json \
+    && /opt/venv/bin/python /build/python-notices.py /build/licenses.json > /build/THIRD-PARTY-NOTICES.txt
+
 # ---------- runtime ----------
 FROM python:3.12-slim AS runtime
 
@@ -36,6 +54,11 @@ COPY --from=builder /opt/venv /opt/venv
 COPY --chown=aran:aran src/ ./src/
 COPY --chown=aran:aran alembic.ini ./
 COPY --chown=aran:aran alembic/ ./alembic/
+
+# What a redistributor of this image must pass on: the project's LICENSE and NOTICE (from the
+# `project` build context, the repository root) and the notices of every package installed above.
+COPY --from=project LICENSE NOTICE /licenses/
+COPY --from=builder /build/THIRD-PARTY-NOTICES.txt /licenses/
 
 USER aran
 

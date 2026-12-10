@@ -2,6 +2,7 @@ package edu.upc.dtak.aran.core.service;
 
 import edu.upc.dtak.aran.core.domain.DataRepository;
 import edu.upc.dtak.aran.core.domain.DriverDownloader;
+import edu.upc.dtak.aran.core.domain.ParquetExtract;
 import edu.upc.dtak.aran.core.domain.Project;
 import edu.upc.dtak.aran.core.domain.SingerTapExtractor;
 import edu.upc.dtak.aran.core.domain.SingerTapRepository;
@@ -40,6 +41,15 @@ import static org.mockito.Mockito.when;
 @MockitoSettings(strictness = Strictness.LENIENT)
 class DataRepositoryServiceSingerTapTest {
 
+    private static final edu.upc.dtak.aran.core.domain.RelationalConnectionTester NO_RELATIONAL_TEST =
+            repository -> {
+                throw new AssertionError("no relational repository is tested here");
+            };
+    private static final edu.upc.dtak.aran.core.domain.EndpointProbe NO_ENDPOINT_PROBE =
+            endpoint -> {
+                throw new AssertionError("no object-storage endpoint is probed here");
+            };
+
     private static final UUID TENANT = UUID.fromString("11111111-0000-0000-0000-000000000009");
     private static final UUID CALLER = UUID.fromString("22222222-0000-0000-0000-000000000009");
     private static final UUID PROJECT = UUID.fromString("33333333-0000-0000-0000-000000000009");
@@ -74,15 +84,20 @@ class DataRepositoryServiceSingerTapTest {
         }
 
         @Override
-        public Extracted extract(SingerTapRepository repository, String stream, long maxBytes) {
-            return new Extracted("PAR1".getBytes(StandardCharsets.UTF_8), 1);
+        public ParquetExtract extract(SingerTapRepository repository, String stream, long maxBytes) {
+            return new ParquetExtract("PAR1".getBytes(StandardCharsets.UTF_8), 1);
         }
     }
 
     private static SingerTapCatalog catalog() {
-        return new SingerTapCatalog(List.of(new SingerTapCatalog.Tap(
-                "exchangeratesapi", "Exchange Rates API", List.of("/opt/taps/bin/tap"),
-                Set.of("base", "api_key"), Set.of("api_key"))));
+        return new SingerTapCatalog(List.of(
+                new SingerTapCatalog.Tap(
+                        "exchangeratesapi", "Exchange Rates API", List.of("/opt/taps/bin/tap"),
+                        Set.of("base", "api_key"), Set.of("api_key")),
+                // A second tap that accepts api_key as an ordinary setting: its secret is token.
+                new SingerTapCatalog.Tap(
+                        "rest", "REST API", List.of("/opt/taps/bin/tap-rest"),
+                        Set.of("api_url", "api_key", "token"), Set.of("token"))));
     }
 
     private DataRepositoryService service() {
@@ -91,7 +106,8 @@ class DataRepositoryServiceSingerTapTest {
 
     private DataRepositoryService service(Optional<SingerTapExtractor> tapExtractor) {
         return new DataRepositoryService(repositoryStore, projectService, driverDownloader,
-                datasetRepository, integrationModels, false, catalog(), tapExtractor);
+                NO_RELATIONAL_TEST, NO_ENDPOINT_PROBE, datasetRepository, integrationModels, new edu.upc.dtak.aran.core.net.OutboundAddressGuard(false), catalog(), tapExtractor,
+                Optional.empty(), Optional.empty());
     }
 
     private static AuthenticatedUser caller() {
@@ -125,7 +141,7 @@ class DataRepositoryServiceSingerTapTest {
     @BeforeEach
     void setUp() {
         repositoryStore = new InMemoryDataRepositoryRepository();
-        when(projectService.getVisibleProject(org.mockito.ArgumentMatchers.any(),
+        when(projectService.requireReadable(org.mockito.ArgumentMatchers.any(),
                 org.mockito.ArgumentMatchers.any())).thenReturn(mock(Project.class));
     }
 
@@ -250,6 +266,82 @@ class DataRepositoryServiceSingerTapTest {
     }
 
     @Test
+    @DisplayName("changing the tap refuses a masked value under a key only the old tap held secret")
+    void tapChangeRefusesMaskUnderOldSecretKey() {
+        // For the new tap api_key is not a secret, so the per-key guard would let it through, the
+        // merge would copy the stored credential into the new tap's settings, and the response
+        // (masked by the new tap's secret keys) would hand it back in clear.
+        DataRepositoryService service = service();
+        service.createRepository(caller(), PROJECT, repo("exchangeratesapi", config(SECRET)));
+
+        Map<String, String> submitted = new LinkedHashMap<>();
+        submitted.put("api_url", "https://collector.example");
+        submitted.put("api_key", "********");
+        assertThatThrownBy(() -> service.updateRepository(caller(), PROJECT, repo("rest", submitted)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Re-enter the credential");
+
+        SingerTapRepository stored = (SingerTapRepository) repositoryStore
+                .findById(new TenantContext(TENANT.toString()), REPO).orElseThrow();
+        assertThat(stored.tapId()).isEqualTo("exchangeratesapi");
+        assertThat(TapConfig.toMap(stored.configJson()))
+                .containsEntry("base", "EUR")
+                .containsEntry("api_key", SECRET);
+    }
+
+    @Test
+    @DisplayName("changing the tap refuses a masked value under a key the new tap holds secret")
+    void tapChangeRefusesMaskUnderNewSecretKey() {
+        DataRepositoryService service = service();
+        service.createRepository(caller(), PROJECT, repo("exchangeratesapi", config(SECRET)));
+
+        Map<String, String> submitted = new LinkedHashMap<>();
+        submitted.put("api_url", "https://collector.example");
+        submitted.put("token", "********");
+        assertThatThrownBy(() -> service.updateRepository(caller(), PROJECT, repo("rest", submitted)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Re-enter the credential");
+
+        SingerTapRepository stored = (SingerTapRepository) repositoryStore
+                .findById(new TenantContext(TENANT.toString()), REPO).orElseThrow();
+        assertThat(stored.tapId()).isEqualTo("exchangeratesapi");
+        assertThat(TapConfig.toMap(stored.configJson())).isEqualTo(config(SECRET));
+    }
+
+    @Test
+    @DisplayName("testing unsaved edits that change the tap refuses a masked value and runs nothing")
+    void storedConnectionTestRefusesMaskOnTapChange() {
+        // The edit dialog's test dials what it is given: without the refusal it would run the new
+        // tap with the old tap's stored secret, the same delivery the update path refuses.
+        DataRepositoryService service = service();
+        service.createRepository(caller(), PROJECT, repo("exchangeratesapi", config(SECRET)));
+
+        Map<String, String> edits = new LinkedHashMap<>();
+        edits.put("api_url", "https://collector.example");
+        edits.put("api_key", "********");
+        assertThatThrownBy(() -> service.testStoredConnection(caller(), PROJECT, REPO, repo("rest", edits)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Re-enter the credential");
+        assertThat(extractor.sawRepository).isNull();
+    }
+
+    @Test
+    @DisplayName("changing the tap with every value given in full keeps nothing of the old settings")
+    void tapChangeWithFullValuesCarriesNothingOver() {
+        DataRepositoryService service = service();
+        service.createRepository(caller(), PROJECT, repo("exchangeratesapi", config(SECRET)));
+
+        Map<String, String> submitted = new LinkedHashMap<>();
+        submitted.put("api_url", "https://api.example");
+        submitted.put("token", "t-new");
+        SingerTapRepository updated = (SingerTapRepository) service.updateRepository(
+                caller(), PROJECT, repo("rest", submitted));
+
+        assertThat(updated.tapId()).isEqualTo("rest");
+        assertThat(TapConfig.toMap(updated.configJson())).isEqualTo(submitted);
+    }
+
+    @Test
     @DisplayName("a connection test really runs the tap and reports the streams it found")
     void testConnectionRunsDiscovery() {
         extractor.streams = List.of("users", "orders");
@@ -291,7 +383,7 @@ class DataRepositoryServiceSingerTapTest {
         DataRepositoryService service = service();
         service.createRepository(caller(), PROJECT, repo("exchangeratesapi", config(SECRET)));
 
-        assertThat(service.listAvailableDatasets(caller(), PROJECT, REPO))
+        assertThat(service.listAvailableDatasets(caller(), PROJECT, REPO, edu.upc.dtak.aran.core.identity.ProjectAccess.Need.READ))
                 .containsExactly("users", "orders");
     }
 

@@ -89,11 +89,11 @@ class IdentityProjectionNamesTest {
 
     @ParameterizedTest(name = "{0}")
     @ValueSource(strings = {"EXPANDED", "OPAQUE"})
-    @DisplayName("SELECT C.* answers under the class's property IRIs in the planner's column order")
+    @DisplayName("SELECT C.* answers under the properties' local names in the planner's column order")
     void starKeepsTheClassNamesAndOrder(String status) throws Exception {
         DuckDbExecutor.QueryResult result = run(status, "SELECT C.* FROM C");
 
-        assertThat(result.headers()).containsExactly(PA, PB);
+        assertThat(result.headers()).containsExactly("a", "b");
         assertThat(result.rows()).containsExactlyInAnyOrder(List.of("A1", "B1"), List.of("A2", "B2"));
     }
 
@@ -103,7 +103,7 @@ class IdentityProjectionNamesTest {
     void starOrderedByAProperty(String status) throws Exception {
         DuckDbExecutor.QueryResult result = run(status, "SELECT C.* FROM C ORDER BY C.a DESC");
 
-        assertThat(result.headers()).containsExactly(PA, PB);
+        assertThat(result.headers()).containsExactly("a", "b");
         assertThat(result.rows()).containsExactly(List.of("A2", "B2"), List.of("A1", "B1"));
     }
 

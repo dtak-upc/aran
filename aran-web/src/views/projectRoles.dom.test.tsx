@@ -95,7 +95,7 @@ afterEach(() => {
 describe.each(CASES)('as $standing of the second project', ({ standing, owner, reason }) => {
   it('Repositories: its repository\'s edit and delete follow the role; the other project\'s stay', async () => {
     stand(standing, owner)
-    renderAt('/repositories', [['/repositories', <RepositoriesListView />]])
+    renderAt('/repositories?scope=all', [['/repositories', <RepositoriesListView />]])
     const remove = await screen.findByTestId('repos-delete-Trial Registry', {}, { timeout: 5000 })
     expectRefused(remove, reason)
     expectRefused(screen.getByRole('button', { name: 'Edit Trial Registry' }), reason)
@@ -108,7 +108,7 @@ describe.each(CASES)('as $standing of the second project', ({ standing, owner, r
 
   it('Datasets: its dataset\'s edit and remove follow the role; the other project\'s stay', async () => {
     stand(standing, owner)
-    renderAt('/datasets', [['/datasets', <DatasetsListView />]])
+    renderAt('/datasets?scope=all', [['/datasets', <DatasetsListView />]])
     const edit = await screen.findByTestId('datasets-edit-trials.csv', {}, { timeout: 5000 })
     expectRefused(edit, reason)
     expectRefused(screen.getByTestId('datasets-delete-trials.csv'), reason)
@@ -160,10 +160,9 @@ describe.each(CASES)('as $standing of the second project', ({ standing, owner, r
     fillEditor('SELECT IPaper.title FROM IPaper')
     await user.click(screen.getByTestId('oql-run'))
     await screen.findByTestId('oql-results', {}, { timeout: 5000 })
-    // The workbench's project switcher says the standing in a project the person only reads.
+    // The worksheets pane names the working project with the person's standing in it.
     const label = { EDITOR: '', VIEWER: ' (viewer)', OWNER_NOT_MEMBER: ' (not a member)' }[standing as string]
-    const options = Array.from(screen.getByTestId('wb-ws-project').querySelectorAll('option')).map((o) => o.textContent)
-    expect(options).toContain(`${DEMO_VIEWER_PROJECT.name}${label}`)
+    expect(screen.getByTestId('wb-ws-project')).toHaveTextContent(`${DEMO_VIEWER_PROJECT.name}${label}`)
     const save = screen.getByTestId('oql-save-product')
     if (reason === null) {
       expect(save).toBeEnabled()
@@ -285,7 +284,7 @@ describe('a viewer of every project', () => {
 
   it('Repositories: Register and Test all point at the project note, and the reason is not said twice', async () => {
     viewEverything()
-    renderAt('/repositories', [['/repositories', <RepositoriesListView />]])
+    renderAt('/repositories?scope=all', [['/repositories', <RepositoriesListView />]])
     await screen.findByTestId('repos-delete-Trial Registry', {}, { timeout: 5000 })
     expectRefused(screen.getByTestId('repos-new-button'), VIEWER_REASON)
     expect(document.getElementById('repos-register-reason')).toBeEmptyDOMElement()
@@ -299,7 +298,7 @@ describe('a viewer of every project', () => {
 
   it('Datasets: Add datasets points at the project note, and the reason is not said twice', async () => {
     viewEverything()
-    renderAt('/datasets', [['/datasets', <DatasetsListView />]])
+    renderAt('/datasets?scope=all', [['/datasets', <DatasetsListView />]])
     await screen.findByTestId('datasets-edit-trials.csv', {}, { timeout: 5000 })
     expectRefused(screen.getByTestId('datasets-register-button'), VIEWER_REASON)
     expect(document.getElementById('datasets-register-reason')).toBeEmptyDOMElement()

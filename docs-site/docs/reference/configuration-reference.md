@@ -54,12 +54,13 @@ exactly, so a real password that resembles a default passes.
 | --- | --- | --- |
 | `ARAN_DB_USER` | `aran` | |
 | `ARAN_DB_PASSWORD` | ⚠ `aran` | |
+| `ARAN_DB_PORT` | `5432` | The port of the database on `localhost`. The development Compose file publishes Aran's Postgres on this port. `./aran start` selects a free port when you do not set it and port 5432 is in use |
 | `ARAN_DB_POOL_SIZE` | `20` | Hikari `maximum-pool-size` |
 | `ARAN_DB_CONNECTION_TIMEOUT_MS` | `10000` | Hikari `connection-timeout`, milliseconds |
 | `ARAN_SINGLE_INSTANCE_ENFORCE` | `true` | `aran.single-instance.enforce`. Refuse to start while another backend runs against the same database. Leave it on |
 
 The JDBC URL itself is not an environment variable in `application.yml`. It
-defaults to `jdbc:postgresql://localhost:5432/aran`. Override it with the
+defaults to `jdbc:postgresql://localhost:${ARAN_DB_PORT}/aran`. Override it with the
 standard Spring property `SPRING_DATASOURCE_URL`.
 
 This release runs one backend per database. At startup, before it migrates

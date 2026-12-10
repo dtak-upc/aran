@@ -12,7 +12,24 @@ which share one version. The Python SDK (`aran-client`) and the MCP sidecar
 
 ## [Unreleased]
 
-Nothing yet.
+### Added
+
+- A project switcher in the top bar names the working project on every page and changes it from
+  any page. Repositories and Datasets list the working project's rows, with "All projects" beside
+  it (`?scope=all`).
+- The development stack gives the `demo` account a sample project, built through the API by
+  `scripts/dev-sample-data.py`: the seminar files and the demo Postgres (one schema read live,
+  one table copied), integrated, with rules and products.
+- `ARAN_DB_PORT` moves the development Postgres off port 5432. `./aran start` picks a free port
+  when another Postgres holds 5432.
+
+### Changed
+
+- Alignments, Products and the workbench's worksheets pane no longer have a project chooser of
+  their own: they read the working project from the top bar.
+- `./aran start` starts the demo source Postgres (port 5434) and makes `demo` an owner of the
+  development organization.
+- CI runs on `ubuntu-24.04` instead of `ubuntu-latest`.
 
 ## [0.1.0] — 2026-12-10
 

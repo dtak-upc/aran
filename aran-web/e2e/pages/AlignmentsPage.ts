@@ -1,4 +1,5 @@
 import type { Locator, Page } from '@playwright/test';
+import { chooseWorkingProject } from './ProjectSwitcher';
 import { expect } from '@playwright/test';
 
 /**
@@ -42,7 +43,7 @@ export class AlignmentsPage {
 
   async goto(): Promise<void> {
     await this.page.goto('/alignments');
-    await expect(this.page.getByTestId('align-project-select')).toBeVisible();
+    await expect(this.page.getByTestId('project-switcher')).toBeVisible({ timeout: 30_000 });
   }
 
   /** Open one stage of the layout (its tab), and wait for its panel. */
@@ -65,7 +66,7 @@ export class AlignmentsPage {
   }
 
   async selectProject(name: string): Promise<void> {
-    await this.page.getByTestId('align-project-select').selectOption({ label: name });
+    await chooseWorkingProject(this.page, name);
     await this.openStage('align');
     // Changing the project kicks off an async repo+dataset listing fetch; the
     // left/right dataset selects hold only the placeholder option until it resolves.

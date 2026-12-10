@@ -154,7 +154,11 @@ checks the development prerequisites and sets itself up as a shell command with 
 | Fuseki | http://localhost:3030 |
 
 The development realm signs you in as `alice` / `aran`, and Keycloak's own console uses
-`admin` / `admin`. Both are published in this repository and are for local development only.
+`admin` / `admin`. A stack started with `make all` or `./aran start` also makes `demo` / `demo`
+an owner of alice's organization and gives it a sample project, `Research publications`, built
+from `demo/seminar` through the API (`scripts/dev-sample-data.py`): three files, and a demo
+Postgres on port 5434 read live. These passwords are published
+in this repository and are for local development only.
 The standalone install (`compose.standalone.yml`) generates its owner's password instead, prints
 it once to the server log, and says so on its sign-in page until a member has signed in — see
 [Standalone](docs-site/docs/run/standalone.md).

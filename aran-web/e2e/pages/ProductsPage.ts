@@ -1,4 +1,5 @@
 import type { Locator, Page } from '@playwright/test';
+import { chooseWorkingProject } from './ProjectSwitcher';
 import { expect } from '@playwright/test';
 
 /**
@@ -80,7 +81,7 @@ export class ProductsPage {
 
   async goto(project: string): Promise<void> {
     await this.page.goto('/products');
-    await this.page.locator('#tour-products-project').selectOption({ label: project });
+    await chooseWorkingProject(this.page, project);
   }
 
   row(name: string) {

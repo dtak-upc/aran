@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { screen, waitFor, within } from '@testing-library/react'
+import { act, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { http, HttpResponse } from 'msw'
 import { AlignmentsView } from './AlignmentsView'
@@ -322,7 +322,8 @@ describe('Enroll: several datasets in one gesture', () => {
     await user.click(screen.getByRole('button', { name: 'Enroll selected (2)' }))
     await waitFor(() => expect(world.enrolled).toEqual(['d1']))
 
-    await user.selectOptions(screen.getByTestId('align-project-select'), 'p2')
+    // The top bar's switcher moves the working project; the page follows it.
+    act(() => useProjectsStore.getState().setActiveProject('p2'))
     release()
 
     await waitFor(() => expect(screen.queryByTestId('align-enrol-results')).toBeNull())
@@ -920,7 +921,7 @@ describe('the project the page opens on', () => {
     ])))
     renderView()
     expect(await screen.findByTestId('align-choose-project')).toHaveTextContent('Choose a project: each project has a schema of its own.')
-    expect((screen.getByTestId('align-project-select') as HTMLSelectElement).value).toBe('')
+    expect(screen.getByTestId('align-no-project')).toHaveTextContent('Choose a working project in the top bar')
     expect(screen.queryByTestId('align-stepper')).toBeNull()
     expect(useProjectsStore.getState().activeProjectId).toBeNull()
   })
@@ -928,7 +929,8 @@ describe('the project the page opens on', () => {
   it('with one project, that one is opened', async () => {
     renderView()
     await screen.findByTestId('align-stepper')
-    expect((screen.getByTestId('align-project-select') as HTMLSelectElement).value).toBe('p1')
+    expect(useProjectsStore.getState().activeProjectId).toBe('p1')
+    expect(screen.queryByTestId('align-no-project')).toBeNull()
     expect(screen.queryByTestId('align-choose-project')).toBeNull()
   })
 })

@@ -37,7 +37,7 @@ jobs:
     name: Java (validate.sh --java)
     # Skip a pull request from this repository's own branch: the push already ran this.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # Unmeasured: the full Java suite with its Testcontainers ITs has never run in Actions (V15).
     # Replace with the first green run's duration plus a margin.
     timeout-minutes: 60
@@ -94,7 +94,7 @@ jobs:
   web:
     name: Web (validate.sh --web)
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
 
     steps:
@@ -136,7 +136,7 @@ jobs:
   python:
     name: Python (validate.sh --python)
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
 
     steps:
@@ -166,7 +166,7 @@ jobs:
   supply-chain:
     name: Supply Chain
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
@@ -211,7 +211,7 @@ jobs:
   # --------------------------------------------------------------------------
   standalone:
     name: Standalone install
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # Unmeasured: this job has never run in Actions. The product image compiles the whole
     # Gradle build, which is most of the time.
     timeout-minutes: 60
@@ -240,7 +240,7 @@ jobs:
   # --------------------------------------------------------------------------
   images:
     name: Image (${{ matrix.image }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     # supply-chain too: the freyja image ships model.pkl, so a failed pickle scan must not publish.
     needs: [java, web, python, supply-chain]

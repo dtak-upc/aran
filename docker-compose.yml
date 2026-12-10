@@ -45,7 +45,10 @@ services:
       # ⚠ DEV-ONLY — override via POSTGRES_PASSWORD env var in production
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-aran}
     ports:
-      - "${ARAN_DEV_BIND:-127.0.0.1}:5432:5432"
+      # The host port follows ARAN_DB_PORT, which the backend's datasource URL reads too, so a
+      # Postgres already on 5432 (Postgres.app, Homebrew) can keep it. scripts/startup.sh picks a
+      # free port when 5432 is taken and the variable is unset.
+      - "${ARAN_DEV_BIND:-127.0.0.1}:${ARAN_DB_PORT:-5432}:5432"
     volumes:
       - aran-postgres-data:/var/lib/postgresql/data
     healthcheck:

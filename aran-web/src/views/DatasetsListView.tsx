@@ -4,6 +4,8 @@ import { useStore } from 'zustand';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { cachedImpactSources } from '@/services/impactSources';
 import useProjectsStore, { preferredProjectId } from '@/stores/projectsStore';
+import { ProjectScopeFilter } from '@/components/ProjectScopeFilter';
+import { useProjectScope } from '@/hooks/useProjectScope';
 import { api } from '@/services/api';
 import { queryKeys } from '@/services/queryKeys';
 import { useDatasetList } from '@/hooks/queries';
@@ -451,6 +453,7 @@ export const DatasetsListView: React.FC = () => {
     });
   });
 
+  const projectScope = useProjectScope();
   const filteredDatasets = useMemo(() => {
     return datasets.filter((ds) => {
       const matchesSearch =
@@ -461,9 +464,11 @@ export const DatasetsListView: React.FC = () => {
 
       const matchesType = filterType === 'all' || ds.repoType === filterType;
 
-      return matchesSearch && matchesType;
+      const matchesProject = projectScope.projectId === null || ds.projectId === projectScope.projectId;
+
+      return matchesSearch && matchesType && matchesProject;
     });
-  }, [datasets, search, filterType]);
+  }, [datasets, search, filterType, projectScope.projectId]);
 
   // Sortable by what a reader scans for (J2-F28, C4's Table); the actions stay pinned to the right
   // edge, which a 1280 px screen used to clip.
@@ -1329,6 +1334,7 @@ export const DatasetsListView: React.FC = () => {
         />
 
         <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10.5px]">
+          <ProjectScopeFilter noun="datasets" testIdPrefix="datasets" />
           <KindFilter value={filterType} onChange={setFilterType} noun="datasets" testIdPrefix="datasets" />
 
           {/* Why Register is disabled, tied to the button and announced when it changes. */}

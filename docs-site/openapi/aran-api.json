@@ -5040,7 +5040,7 @@
   "info": {
     "description": "The HTTP API of an Aran deployment, the one its web client uses. Paths are relative to the deployment's own address. An error answers a problem body (RFC 9457) whose detail is a sentence for a person. An error that has a code of its own carries it as errorCode, which is stable; a plain malformed request, refusal of access or missing resource carries none, so branch on the status there. The Iceberg catalog's routes answer the Iceberg REST error body instead.",
     "title": "Aran REST API",
-    "version": "0.1.0"
+    "version": "0.2.0-SNAPSHOT"
   },
   "openapi": "3.1.0",
   "paths": {

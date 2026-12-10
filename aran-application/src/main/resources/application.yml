@@ -31,7 +31,7 @@ spring:
   # Shared-schema multi-tenancy: a single database, tenant discrimination via
   # a column that every query in the persistence adapter names itself.
   datasource:
-    url: jdbc:postgresql://localhost:5432/aran
+    url: jdbc:postgresql://localhost:${ARAN_DB_PORT:5432}/aran
     username: ${ARAN_DB_USER:aran}
     password: ${ARAN_DB_PASSWORD:aran}
     hikari:

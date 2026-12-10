@@ -20,6 +20,7 @@ it('a health check still in flight when the bar unmounts asks nothing more', asy
       return HttpResponse.json({ issuer: 'test' })
     }),
     http.get('/api/jobs', () => HttpResponse.json([])),
+    http.get('/api/projects', () => HttpResponse.json([])),
   )
   const { unmount } = render(<MemoryRouter><TerminalTopBar /></MemoryRouter>)
   unmount()

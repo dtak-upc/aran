@@ -1,6 +1,8 @@
 import React, { useMemo, useState } from 'react';
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
 import useProjectsStore, { preferredProjectId } from '@/stores/projectsStore';
+import { ProjectScopeFilter } from '@/components/ProjectScopeFilter';
+import { useProjectScope } from '@/hooks/useProjectScope';
 import { api } from '@/services/api';
 import { emptyListClaim } from '@/lib/listLoads';
 import { useDatasets, useRepositoryList } from '@/hooks/queries';
@@ -139,6 +141,7 @@ export const RepositoriesListView: React.FC = () => {
   };
 
 
+  const projectScope = useProjectScope();
   const filteredRepos = useMemo(() => {
     return repositories.filter((r) => {
       const matchesSearch =
@@ -147,9 +150,11 @@ export const RepositoriesListView: React.FC = () => {
 
       const matchesType = filterType === 'all' || r.type === filterType;
 
-      return matchesSearch && matchesType;
+      const matchesProject = projectScope.projectId === null || r.projectId === projectScope.projectId;
+
+      return matchesSearch && matchesType && matchesProject;
     });
-  }, [repositories, search, filterType]);
+  }, [repositories, search, filterType, projectScope.projectId]);
 
   const rows = useMemo(() => {
     return filteredRepos.map((r, index) => {
@@ -377,6 +382,7 @@ export const RepositoriesListView: React.FC = () => {
         />
 
         <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10.5px]">
+          <ProjectScopeFilter noun="repositories" testIdPrefix="repos" />
           <KindFilter value={filterType} onChange={setFilterType} noun="repositories" testIdPrefix="repos" />
 
           {/* Why Register is disabled, tied to the button and announced when it changes. */}

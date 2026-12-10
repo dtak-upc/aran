@@ -90,7 +90,8 @@ describe('the Repositories list (UI Tier C7)', () => {
       http.get('/api/datasets', () => HttpResponse.json([])),
     )
     useProjectsStore.setState({ projects: PROJECTS, status: 'ready' })
-    render(withQueryClient(view()))
+    // Every project's rows: the row under test belongs to another project than the working one.
+    render(withQueryClient(<MemoryRouter initialEntries={['/repositories?scope=all']}><RepositoriesListView /></MemoryRouter>))
 
     await screen.findByTestId('repos-row-uploads')
     expect(screen.queryByTestId('repos-row-warehouse')).not.toBeInTheDocument()

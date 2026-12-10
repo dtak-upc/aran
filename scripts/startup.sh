@@ -25,11 +25,13 @@ STEP_DESC=(
   "Bootstrapping infra deps"
   "Compiling the backend"
   "Starting Spring Boot backend"
+  "Adding demo to Demo Org"
+  "Loading demo's sample data"
 )
 
 # Individual global arrays for script-specific steps
-STEP_STATUS=( "" "pending" "pending" "pending" "pending" "pending" "pending" "pending" "pending" "pending" )
-STEP_ELAPSED=( "" "" "" "" "" "" "" "" "" "" )
+STEP_STATUS=( "" "pending" "pending" "pending" "pending" "pending" "pending" "pending" "pending" "pending" "pending" "pending" )
+STEP_ELAPSED=( "" "" "" "" "" "" "" "" "" "" "" "" )
 
 render_final_dashboard() {
     if [ "$TUI_MODE" -eq 0 ]; then
@@ -137,6 +139,37 @@ echo ""
 # 5. Stop the previous dev stack's host processes, and nothing else (see stop_dev_processes)
 stop_dev_processes
 
+# 5b. The host port of Aran's Postgres. docker compose publishes it and the backend's datasource
+# URL reads it, both from ARAN_DB_PORT, so it is exported before either runs. A value the caller
+# set wins. Otherwise the port a running aran-postgres already publishes is kept, so a second
+# start does not recreate the container. Otherwise 5432, or, when another Postgres holds it, the
+# first free port from 5442 (5433 is the lake's Postgres and 5434 the demo sources').
+port_in_use() {
+    (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
+}
+if [ -z "${ARAN_DB_PORT:-}" ]; then
+    published=$(docker port aran-postgres 5432/tcp 2>/dev/null | head -n 1 || true)
+    if [ -n "$published" ]; then
+        ARAN_DB_PORT=${published##*:}
+    else
+        for candidate in 5432 $(seq 5442 5451); do
+            if ! port_in_use "$candidate"; then
+                ARAN_DB_PORT=$candidate
+                break
+            fi
+        done
+        if [ -z "${ARAN_DB_PORT:-}" ]; then
+            log_error "Ports 5432 and 5442-5451 are all in use. Set ARAN_DB_PORT to a free port."
+            exit 1
+        fi
+        if [ "$ARAN_DB_PORT" != "5432" ]; then
+            holder=$(lsof -nP -iTCP:5432 -sTCP:LISTEN -Fc 2>/dev/null | sed -n 's/^c//p' | head -n 1 || true)
+            log_info "Port 5432 is in use${holder:+ by $holder}. Aran's Postgres uses port $ARAN_DB_PORT (set ARAN_DB_PORT to choose)."
+        fi
+    fi
+fi
+export ARAN_DB_PORT
+
 # Draw initial box state
 if [ "$TUI_MODE" -eq 1 ]; then
     render_box 0 0 ""
@@ -204,9 +237,10 @@ if ! poll_endpoint "http://localhost:5173" "Vite dev server" 6 20; then
     exit 1
 fi
 
+# The `demo` profile adds the demo source Postgres (port 5434), which demo's sample data reads.
 # 12. Bootstrapping dev infrastructure (Docker compose). --wait returns once every container is
 # healthy, so the backend never starts against a Keycloak that is still booting.
-run_with_spinner "docker compose up -d --wait > docker-infra.log 2>&1" "Bootstrapping infrastructure dependencies (Postgres + Keycloak + Fuseki)" 7
+run_with_spinner "docker compose --profile demo up -d --wait > docker-infra.log 2>&1" "Bootstrapping infrastructure dependencies (Postgres + Keycloak + Fuseki)" 7
 
 # 13. Build everything bootRun runs, as its own step without a deadline: on a clean machine Gradle
 # downloads the dependencies (and a JDK when none is found) and compiles every module, which no
@@ -225,6 +259,16 @@ if ! poll_endpoint "http://127.0.0.1:8082/actuator/health" "Spring Boot backend"
     log_error "Spring Boot backend failed to start. Check backend.log for details."
     exit 1
 fi
+
+# 14b. The realm's `demo` account as an owner of the Demo Org, beside alice (scripts/dev-demo-member.sql
+# says why this is the launcher's and not a seed's). After the backend's health check, because the
+# backend is what migrates the database. A failure is reported and does not stop the stack.
+run_with_spinner "docker exec -i aran-postgres psql -q -v ON_ERROR_STOP=1 -U aran -d aran < scripts/dev-demo-member.sql > dev-demo-member.log 2>&1" "Adding the demo account to the Demo Org" 10 || true
+
+# 14c. demo's sample project: the seminar scenario of demo/seminar, built through the REST API as
+# demo, so it is real data behind real features. The script skips what is already there, so on
+# every start but the first it only looks. A failure is reported and does not stop the stack.
+run_with_spinner "python3 scripts/dev-sample-data.py > dev-sample-data.log 2>&1" "Loading demo's sample data (the first start compiles and builds it)" 11 || true
 
 # 15. Final UI Screen transition
 render_final_dashboard

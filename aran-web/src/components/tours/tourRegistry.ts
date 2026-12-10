@@ -390,11 +390,11 @@ export const TOURS: Record<string, TourDefinition> = {
         },
       },
       {
-        element: '#tour-products-project',
+        element: '#tour-project-switcher',
         popover: {
-          title: 'Pick a project',
+          title: 'The working project',
           description:
-            'Products are scoped to a project. To create one, run a query in the OQL workbench and choose "save as data product" in the result panel. (Creating and materializing are disabled for this read-only demo account — the two below are already saved and materialized.)',
+            'Products are scoped to a project: the one chosen here, in the top bar, for every page. To create one, run a query in the OQL workbench and choose "save as data product" in the result panel. (Creating and materializing are disabled for this read-only demo account — the two below are already saved and materialized.)',
         },
       },
       {

@@ -158,7 +158,7 @@ services:
 
   aran-lake:
     logging: *default-logging
-    image: ghcr.io/dtak-upc/aran-lake:${ARAN_VERSION:-0.1.0}
+    image: ghcr.io/dtak-upc/aran-lake:${ARAN_VERSION:-0.2.0-SNAPSHOT}
     build:
       context: ./aran-lake
       # The repository root, for the LICENSE and NOTICE the image carries in /licenses.
@@ -194,7 +194,7 @@ services:
   # defaults (S15-10). It reads snapshots from the lake over this network as its own caller.
   freyja:
     logging: *default-logging
-    image: ghcr.io/dtak-upc/aran-freyja:${ARAN_VERSION:-0.1.0}
+    image: ghcr.io/dtak-upc/aran-freyja:${ARAN_VERSION:-0.2.0-SNAPSHOT}
     build:
       context: ./freyja
       # The repository root, for the LICENSE and NOTICE the image carries in /licenses.
@@ -215,7 +215,7 @@ services:
 
   aran-app:
     logging: *default-logging
-    image: ghcr.io/dtak-upc/aran:${ARAN_VERSION:-0.1.0}
+    image: ghcr.io/dtak-upc/aran:${ARAN_VERSION:-0.2.0-SNAPSHOT}
     build:
       context: .
       args:

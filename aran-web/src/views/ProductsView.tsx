@@ -27,7 +27,7 @@ import { without } from '@/lib/records';
 import { Time } from '@/components/ui/Time';
 import { Table, type TableColumn } from '@/components/ui/Table';
 import { useProjectPermissions } from '@/hooks/useProjectPermissions';
-import { PRODUCTS_READ_ONLY_NOTE, projectChoiceLabel, readOnlyProps } from '@/lib/projectAccess';
+import { PRODUCTS_READ_ONLY_NOTE, readOnlyProps } from '@/lib/projectAccess';
 import { ReadOnlyNote } from '@/components/ReadOnlyNote';
 import { Toast } from '@/components/ui/Toast';
 import { useToast } from '@/hooks/useToast';
@@ -317,10 +317,8 @@ const ProductsList: React.FC<ProductsViewProps> = ({ cubesEnabled: cubesEnabledO
   // Global, not per-visit: arriving from the workbench right after saving a product
   // used to land on an empty "select a project" gate every time (redesign brief).
   const activeProjectId = useProjectsStore((s) => s.activeProjectId);
-  const setActiveProject = useProjectsStore((s) => s.setActiveProject);
   const projectId = activeProjectId ?? '';
   const { readOnlyReason } = useProjectPermissions(projectId);
-  const setProjectId = (id: string) => setActiveProject(id || null);
   // The project's products and the tenant's versions are server state in the query cache (UI
   // Tier C7): a return visit, or a switch back to a project already read, paints the last answer
   // and re-reads it underneath (J8-F18); a product created, deleted or materialized anywhere
@@ -470,18 +468,6 @@ const ProductsList: React.FC<ProductsViewProps> = ({ cubesEnabled: cubesEnabledO
           info={CONCEPTS.dataProduct}
           right={
             <>
-              <select
-                id="tour-products-project"
-                aria-label="Project"
-                className="bg-muted border border-border rounded px-2 py-1 text-[11px] font-mono text-foreground"
-                value={projectId}
-                onChange={e => setProjectId(e.target.value)}
-              >
-                <option value="">— select a project —</option>
-                {projects.map(p => (
-                  <option key={p.id} value={p.id}>{projectChoiceLabel(p, projects)}</option>
-                ))}
-              </select>
               {/* A count only from a read that answered: never "0 products" while loading or beside a failure. */}
               <span data-testid="products-count">
                 {productsQuery.data !== undefined ? `${products.length} product${products.length === 1 ? '' : 's'}` : '— products'}
@@ -510,7 +496,7 @@ const ProductsList: React.FC<ProductsViewProps> = ({ cubesEnabled: cubesEnabledO
         )}
         {!projectId ? (
           <div className="p-4 text-[11px] font-mono text-muted-foreground">
-            Select a project to list its data products.
+            Choose a working project in the top bar to list its data products.
           </div>
         ) : loading ? (
           <div className="p-4 text-[11px] font-mono text-muted-foreground">loading…</div>

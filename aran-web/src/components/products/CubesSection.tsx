@@ -147,7 +147,7 @@ export const CubesSection: React.FC<CubesSectionProps> = ({
         {cubesError && <ErrorBanner className="m-4 font-mono">{cubesError}</ErrorBanner>}
         {!projectId ? (
           <div className="p-4 text-[11px] font-mono text-muted-foreground">
-            Select a project to list its cubes.
+            Choose a working project in the top bar to list its cubes.
           </div>
         ) : cubes.length === 0 ? (
           <div className="p-4 text-[11px] font-mono text-muted-foreground">

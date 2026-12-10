@@ -77,7 +77,7 @@ fi
 run_with_spinner "stop_dev_processes" "Stopping background processes" 1
 
 # 3. Stop Dev infrastructure Docker compose
-run_with_spinner "docker compose down > docker-infra-shutdown.log 2>&1" "Stopping infrastructure Docker" 2
+run_with_spinner "docker compose --profile demo down > docker-infra-shutdown.log 2>&1" "Stopping infrastructure Docker" 2
 
 # 4. Stop Data lake Docker compose
 run_with_spinner "docker compose -f aran-lake/docker-compose.yml down > docker-lake-shutdown.log 2>&1" "Stopping data lake Docker" 3

@@ -215,7 +215,7 @@ describe('saving a worksheet to a project (W-B9)', () => {
     await user.click(within(dialog).getByTestId('wb-ws-save-confirm'))
 
     await waitFor(() => expect(state()).toBe('saved'))
-    expect(screen.getByTestId('wb-ws-project')).toHaveValue('p1')
+    expect(useProjectsStore.getState().activeProjectId).toBe('p1')
     await screen.findByTestId('wb-ws-empty')
     expect(screen.queryByTestId('wb-ws-item')).toBeNull()
   })
@@ -473,9 +473,9 @@ describe('a failed project load is said with a retry, never as an empty picker',
 
     await user.click(within(failed).getByRole('button', { name: /retry/ }))
     await waitFor(() => expect(screen.queryByTestId('wb-ws-projects-error')).toBeNull())
-    expect(within(screen.getByTestId('wb-ws-project')).getByRole('option', { name: 'Papers' })).toBeInTheDocument()
     // The caller is in that one project only, so it is chosen for them: nothing is left to pick.
-    expect(screen.getByTestId('wb-ws-project')).toHaveValue('p1')
+    expect(await screen.findByTestId('wb-ws-project')).toHaveTextContent('Papers')
+    expect(useProjectsStore.getState().activeProjectId).toBe('p1')
     expect(screen.queryByTestId('wb-ws-no-project')).toBeNull()
   })
 

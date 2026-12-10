@@ -18,7 +18,6 @@ export function WorksheetsPane(props: {
   projects: Project[];
   projectsLoad: ProjectsLoad;
   projectId: string | null;
-  onProjectChange: (id: string | null) => void;
   list: ListState;
   busy: boolean;
   onRetry: () => void;
@@ -98,14 +97,16 @@ export function WorksheetsPane(props: {
       <button type="button" className="btn btn-ghost sm" onClick={props.onNewTab} disabled={ws.tabs.length >= MAX_TABS}
         title={state === 'readonly' ? 'Starts a worksheet of your own — this one is read-only' : undefined}>+ new tab</button>
 
-      <h3 className="wb-ws-h">
-        <label htmlFor="wb-ws-project">Saved in</label>
-      </h3>
-      <select id="wb-ws-project" data-testid="wb-ws-project" className="wb-ws-project"
-        value={props.projectId ?? ''} onChange={(e) => props.onProjectChange(e.target.value || null)}>
-        <option value="">— select a project —</option>
-        {props.projects.map((p) => <option key={p.id} value={p.id}>{projectChoiceLabel(p, props.projects)}</option>)}
-      </select>
+      <h3 className="wb-ws-h">Saved in</h3>
+      {/* The working project, chosen in the top bar for every page; the pane lists its worksheets. */}
+      {props.projectId && (
+        <p className="wb-side-hint" data-testid="wb-ws-project">
+          {(() => {
+            const p = props.projects.find((x) => x.id === props.projectId);
+            return p ? projectChoiceLabel(p, props.projects) : '…';
+          })()}
+        </p>
+      )}
       {props.projectsLoad.status === 'error' && (
         <div className="wb-ws-error" role="alert" data-testid="wb-ws-projects-error">
           <span>{projectsLoadProblem(props.projectsLoad)}</span>
@@ -117,7 +118,7 @@ export function WorksheetsPane(props: {
           : props.projectsLoad.status !== 'ready' && props.projects.length === 0 ? (
             <p className="wb-side-hint" role="status" data-testid="wb-ws-projects-loading">Loading the projects…</p>
           ) : (
-            <p className="wb-side-hint" data-testid="wb-ws-no-project">Pick a project to see the worksheets saved in it.</p>
+            <p className="wb-side-hint" data-testid="wb-ws-no-project">Choose a working project in the top bar to see the worksheets saved in it.</p>
           )
       ) : list.status === 'error' ? (
         <div className="wb-ws-error" role="alert" data-testid="wb-ws-error">

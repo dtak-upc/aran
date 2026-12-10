@@ -13,6 +13,7 @@ import { INITIAL_SYSTEMS, overallHealth, systemsFromProbes, type SystemRow } fro
 import { DiagnosticsList } from './DiagnosticsList';
 import { shortcutLabel } from '../lib/commandPalette';
 import { SimulationBadge } from './SimulationBadge';
+import { ProjectSwitcher } from './ProjectSwitcher';
 import { Popover } from './ui/Popover';
 import { LAYER } from './ui/layers';
 import { crumbsFor } from '../lib/routes';
@@ -224,6 +225,7 @@ export const TerminalTopBar: React.FC = () => {
           <MenuIcon className="w-4 h-4" aria-hidden="true" />
         </button>
       )}
+      <ProjectSwitcher />
       <nav aria-label="Breadcrumb" data-testid="topbar-crumbs" className="min-w-0">
         <ol className="flex items-center gap-2 min-w-0">
           {crumbs.map((c, i) => {

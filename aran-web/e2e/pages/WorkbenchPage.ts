@@ -1,4 +1,5 @@
 import type { Download, Locator, Page } from '@playwright/test';
+import { chooseWorkingProject } from './ProjectSwitcher';
 import { expect } from '@playwright/test';
 
 export class WorkbenchPage {
@@ -476,33 +477,20 @@ export class WorkbenchPage {
   }
 
   /**
-   * Show the saved worksheets of `project`. The pane follows the app's active project, which a
-   * fresh browser context has not chosen yet.
+   * Show the saved worksheets of `project`. The pane lists the working project's, which a fresh
+   * browser context has not chosen yet.
    */
   async selectWorksheetProject(project: string): Promise<void> {
+    await chooseWorkingProject(this.page, project);
     await this.openWorksheets();
-    await this.page.getByTestId('wb-ws-project').selectOption({ label: project });
   }
 
   /**
    * Make `project` the one the workbench queries: each project has a schema of its own, and the
-   * workbench reads the working project's. Chosen under "Saved in", which sets the working project.
-   * Matched by name whatever the person's standing — a project they only read is labelled
-   * "<name> (viewer)" there.
+   * workbench reads the working project's, chosen in the top bar.
    */
   async useProject(project: string): Promise<void> {
-    await this.openWorksheets();
-    const select = this.page.getByTestId('wb-ws-project');
-    const named = (o: { text: string }) => o.text === project || o.text.startsWith(`${project} (`);
-    const options = () => select.locator('option').evaluateAll((els) =>
-      els.map((el) => ({ value: (el as HTMLOptionElement).value, text: el.textContent?.trim() ?? '' })));
-    // The list is read once the panel shows; until the projects arrive it holds only the prompt.
-    await expect.poll(async () => (await options()).map((o) => o.text), {
-      message: `a project named ${project} under "Saved in"`,
-    }).toContainEqual(expect.stringMatching(new RegExp(`^${project.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}( \\(|$)`)));
-    const option = (await options()).find(named);
-    await select.selectOption(option!.value);
-    await expect(select).toHaveValue(option!.value);
+    await chooseWorkingProject(this.page, project);
   }
 
   /** The result's "save as data product" button, and the sentence that says why it is disabled. */

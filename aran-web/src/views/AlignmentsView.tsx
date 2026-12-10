@@ -46,7 +46,6 @@ import { useJoinDiscovery } from '@/components/alignments/useJoinDiscovery';
 import { useSchemaSide } from '@/components/alignments/useSchemaSide';
 import { ReadOnlyContext, useProjectPermissions } from '@/hooks/useProjectPermissions';
 import { MembersLink, ReadOnlyNote } from '@/components/ReadOnlyNote';
-import { projectChoiceLabel } from '@/lib/projectAccess';
 
 /**
  * The Alignments page as a stage layout (UI Tier C2): Enroll →
@@ -380,6 +379,17 @@ export const AlignmentsView: React.FC = () => {
       })
       .catch((err: unknown) => setProjectsError(err));
   };
+
+  // The top bar's switcher changes the working project while this page is open: follow it, with
+  // the same reset a change of project always had here.
+  const workingProjectId = useProjectsStore((st) => st.activeProjectId);
+  useEffect(() => {
+    if (!projectsAnswered || (workingProjectId ?? null) === (selectedProjectId ?? null)) return;
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    void handleProjectChange(workingProjectId ?? '');
+    // handleProjectChange is re-created every render; the two ids are what this follows.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [workingProjectId, projectsAnswered]);
 
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -896,19 +906,13 @@ export const AlignmentsView: React.FC = () => {
 
       <div className="flex flex-col md:flex-row gap-4 items-start md:items-center bg-card border border-border p-4 rounded-lg shrink-0 justify-between">
         <div className="flex items-center gap-3">
-          <label htmlFor="align-project" className="font-mono text-xs font-semibold text-muted-foreground uppercase tracking-wider">Project:</label>
-          <select
-            id="align-project"
-            data-testid="align-project-select"
-            value={selectedProjectId || ''}
-            onChange={(e) => handleProjectChange(e.target.value)}
-            className="h-9 px-3 rounded-md border border-border bg-muted/40 font-mono text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary min-w-[200px]"
-          >
-            <option value="">-- select a project --</option>
-            {projects.map((p) => (
-              <option key={p.id} value={p.id}>{projectChoiceLabel(p, projects)}</option>
-            ))}
-          </select>
+          {/* The project is the top bar's working project (ProjectSwitcher): one control for every
+              page. This page had a chooser of its own, which wrote the same value. */}
+          {projectsAnswered && !selectedProjectId && (
+            <span data-testid="align-no-project" className="text-[12px] text-muted-foreground">
+              Choose a working project in the top bar to align its datasets.
+            </span>
+          )}
           {selectedProjectId && datasetsStatus === 'loading' && (
             <span role="status" className="text-[10px] font-mono text-muted-foreground">loading datasets…</span>
           )}

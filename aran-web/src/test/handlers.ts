@@ -117,6 +117,9 @@ export function topBarProbes(): HttpHandler[] {
     http.get('/api/health', () => HttpResponse.json({ status: 'UP', components: { db: { status: 'UP' } } })),
     http.get(IDENTITY_CONFIG_PATH, () => HttpResponse.json({ issuer: 'test' })),
     http.get('/api/jobs', () => HttpResponse.json([])),
+    // The bar's project switcher reads the list on every page. A test's own handler, listed after
+    // these in the same server.use, does not win: pass it first, or in a later server.use.
+    http.get('/api/projects', () => HttpResponse.json([])),
   ]
 }
 

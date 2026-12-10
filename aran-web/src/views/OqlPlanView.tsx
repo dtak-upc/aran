@@ -839,7 +839,6 @@ export function OqlPlanView() {
       projects={projects}
       projectsLoad={projectsLoad}
       projectId={activeProjectId}
-      onProjectChange={setActiveProject}
       list={saved.list}
       busy={saved.busy}
       onRetry={() => saved.refreshList()}
